@@ -1,0 +1,23 @@
+# 编译与中间构建产物
+build/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# 运行时便携数据与个人配置
+dist/data/
+dist/settings.ini
+
+# 大体积离线模型与二进制成品（建议使用 GitHub Releases 分发）
+dist/YGShot.exe
+dist/translate/
+assets/translate_zh_en.zip
+
+# IDE 与系统临时文件
+.vs/
+.vscode/
+*.user
+Thumbs.db
+Desktop.ini
