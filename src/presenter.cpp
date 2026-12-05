@@ -238,6 +238,20 @@ void drawVectorGlyphD2D(ID2D1RenderTarget* rt, const D2D1_RECT_F& rc, int iconTy
         rt->DrawLine(D2D1::Point2F(lx, ly - p), D2D1::Point2F(lx, ly + p), br.Get(), sw * 0.8f);
         break;
     }
+    case 9: // MaskBrush（圆形笔刷涂抹）
+        rt->DrawLine(D2D1::Point2F(cx - s * 0.85f, cy + s * 0.45f), D2D1::Point2F(cx - s * 0.15f, cy - s * 0.45f), br.Get(), sw * 1.15f);
+        rt->DrawLine(D2D1::Point2F(cx - s * 0.15f, cy - s * 0.45f), D2D1::Point2F(cx + s * 0.45f, cy + s * 0.35f), br.Get(), sw * 1.15f);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + s * 0.72f, cy - s * 0.25f), s * 0.34f, s * 0.34f), br.Get());
+        break;
+    case 10: { // MaskRect（虚线框选矩形打码）
+        ComPtr<ID2D1StrokeStyle> ds;
+        D2D1_STROKE_STYLE_PROPERTIES dsp = D2D1::StrokeStyleProperties();
+        dsp.dashStyle = D2D1_DASH_STYLE_DASH;
+        gfx().d2d->CreateStrokeStyle(dsp, nullptr, 0, &ds);
+        rt->DrawRectangle(D2D1::RectF(cx - s * 0.95f, cy - s * 0.78f, cx + s * 0.95f, cy + s * 0.78f), br.Get(), sw * 0.9f, ds.Get());
+        rt->FillRectangle(D2D1::RectF(cx - s * 0.42f, cy - s * 0.32f, cx + s * 0.42f, cy + s * 0.32f), br.Get());
+        break;
+    }
     default:
         break;
     }
@@ -811,15 +825,129 @@ bool PresenterSession::pickFontFamily(const std::wstring& currentFamily, POINT s
 }
 
 void PresenterSession::buildMaskPatch(PresItem& item) {
-    int x0 = static_cast<int>(std::floor(std::min(item.start.x, item.end.x)));
-    int y0 = static_cast<int>(std::floor(std::min(item.start.y, item.end.y)));
-    int x1 = static_cast<int>(std::ceil(std::max(item.start.x, item.end.x)));
-    int y1 = static_cast<int>(std::ceil(std::max(item.start.y, item.end.y)));
-    int w = std::clamp(x1 - x0, 0, rectW(virtualBounds_));
-    int h = std::clamp(y1 - y0, 0, rectH(virtualBounds_));
-    if (w < 4 || h < 4) return;
+    const int fullW = rectW(virtualBounds_);
+    const int fullH = rectH(virtualBounds_);
+    if (fullW <= 0 || fullH <= 0) return;
 
-    // 透明模式下将画布临时从合成树摘除或置 Alpha=0（不隐藏窗口，避免底部控制条闪烁）并等 1 帧再抓取真实底层桌面
+    const bool isBrush = !item.pts.empty();
+    const int block = std::clamp(static_cast<int>(item.width * 2.0f + 4.0f), 6, 44);
+    const int blurRadius = std::clamp(static_cast<int>(item.width * 1.4f + 3.0f), 4, 30);
+
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    if (isBrush) {
+        const float brushR = maskBrushDiameter(item.width) * dpi_ * 0.5f;
+        const float pad = brushR + ((item.tool == Tool::Blur) ? static_cast<float>(blurRadius) : 2.0f) + 2.0f;
+        float bx0 = item.pts[0].x, bx1 = bx0, by0 = item.pts[0].y, by1 = by0;
+        for (const auto& p : item.pts) {
+            bx0 = std::min(bx0, p.x); bx1 = std::max(bx1, p.x);
+            by0 = std::min(by0, p.y); by1 = std::max(by1, p.y);
+        }
+        x0 = std::clamp(static_cast<int>(std::floor(bx0 - pad)), 0, fullW);
+        y0 = std::clamp(static_cast<int>(std::floor(by0 - pad)), 0, fullH);
+        x1 = std::clamp(static_cast<int>(std::ceil(bx1 + pad)), x0, fullW);
+        y1 = std::clamp(static_cast<int>(std::ceil(by1 + pad)), y0, fullH);
+    } else {
+        x0 = std::clamp(static_cast<int>(std::floor(std::min(item.start.x, item.end.x))), 0, fullW);
+        y0 = std::clamp(static_cast<int>(std::floor(std::min(item.start.y, item.end.y))), 0, fullH);
+        x1 = std::clamp(static_cast<int>(std::ceil(std::max(item.start.x, item.end.x))), x0, fullW);
+        y1 = std::clamp(static_cast<int>(std::ceil(std::max(item.start.y, item.end.y))), y0, fullH);
+    }
+
+    const int w = x1 - x0;
+    const int h = y1 - y0;
+    if (w < 2 || h < 2) {
+        item.maskImg.reset();
+        return;
+    }
+
+    // 优先直接复用整屏缓存 desktopSnap_（零窗口闪烁、拖动实时涂抹亚毫秒响应）
+    if (board_ == BoardMode::Transparent) {
+        if (desktopSnap_.width != fullW || desktopSnap_.height != fullH) {
+            ensureDesktopSnap();
+        }
+    }
+
+    item.maskOrigin = D2D1::Point2F(static_cast<float>(x0), static_cast<float>(y0));
+    item.maskScaleX = 1.0f;
+    item.maskScaleY = 1.0f;
+
+    if (board_ == BoardMode::Transparent && desktopSnap_.width == fullW && desktopSnap_.height == fullH) {
+        if (item.tool == Tool::Mosaic) {
+            // 世界像素网格对齐，涂抹扩大包围盒时马赛克格子纹丝不动不抖动
+            item.maskImg.width = w;
+            item.maskImg.height = h;
+            item.maskImg.pixels.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+            const int gy0 = (y0 / block) * block;
+            const int gx0 = (x0 / block) * block;
+            for (int gy = gy0; gy < y1; gy += block) {
+                int gyEnd = std::min(fullH, gy + block);
+                int dy0 = std::max(y0, gy);
+                int dy1 = std::min(y1, gyEnd);
+                for (int gx = gx0; gx < x1; gx += block) {
+                    int gxEnd = std::min(fullW, gx + block);
+                    int dx0 = std::max(x0, gx);
+                    int dx1 = std::min(x1, gxEnd);
+                    uint64_t sb = 0, sg = 0, sr = 0, cnt = 0;
+                    for (int py = gy; py < gyEnd; ++py) {
+                        const uint8_t* srcRow = desktopSnap_.pixels.data() + (static_cast<size_t>(py) * fullW + gx) * 4;
+                        for (int px = 0; px < gxEnd - gx; ++px) {
+                            sb += srcRow[px * 4 + 0];
+                            sg += srcRow[px * 4 + 1];
+                            sr += srcRow[px * 4 + 2];
+                            ++cnt;
+                        }
+                    }
+                    if (cnt == 0) continue;
+                    uint8_t b = static_cast<uint8_t>(sb / cnt);
+                    uint8_t g = static_cast<uint8_t>(sg / cnt);
+                    uint8_t r = static_cast<uint8_t>(sr / cnt);
+                    for (int py = dy0; py < dy1; ++py) {
+                        uint8_t* dstRow = item.maskImg.pixels.data() + (static_cast<size_t>(py - y0) * w + (dx0 - x0)) * 4;
+                        for (int px = 0; px < dx1 - dx0; ++px) {
+                            dstRow[px * 4 + 0] = b;
+                            dstRow[px * 4 + 1] = g;
+                            dstRow[px * 4 + 2] = r;
+                            dstRow[px * 4 + 3] = 255;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        // 高斯模糊：从整屏缓存裁切；尺寸较大时 2x 降采样再模糊，速度提升 4 倍
+        item.maskImg = cropImage(desktopSnap_, RECT{ x0, y0, x1, y1 });
+        if (item.maskImg.empty()) return;
+        if (item.maskImg.width >= 64 && item.maskImg.height >= 64) {
+            ImageBuffer half;
+            half.width = std::max(2, item.maskImg.width / 2);
+            half.height = std::max(2, item.maskImg.height / 2);
+            half.pixels.resize(static_cast<size_t>(half.width) * static_cast<size_t>(half.height) * 4);
+            for (int y = 0; y < half.height; ++y) {
+                int sy0 = std::min(item.maskImg.height - 1, y * 2);
+                int sy1 = std::min(item.maskImg.height - 1, sy0 + 1);
+                const uint8_t* r0 = item.maskImg.pixels.data() + static_cast<size_t>(sy0) * item.maskImg.width * 4;
+                const uint8_t* r1 = item.maskImg.pixels.data() + static_cast<size_t>(sy1) * item.maskImg.width * 4;
+                uint8_t* out = half.pixels.data() + static_cast<size_t>(y) * half.width * 4;
+                for (int x = 0; x < half.width; ++x) {
+                    int sx0 = std::min(item.maskImg.width - 1, x * 2) * 4;
+                    int sx1 = std::min(item.maskImg.width - 1, x * 2 + 1) * 4;
+                    out[x * 4 + 0] = static_cast<uint8_t>((r0[sx0 + 0] + r0[sx1 + 0] + r1[sx0 + 0] + r1[sx1 + 0]) >> 2);
+                    out[x * 4 + 1] = static_cast<uint8_t>((r0[sx0 + 1] + r0[sx1 + 1] + r1[sx0 + 1] + r1[sx1 + 1]) >> 2);
+                    out[x * 4 + 2] = static_cast<uint8_t>((r0[sx0 + 2] + r0[sx1 + 2] + r1[sx0 + 2] + r1[sx1 + 2]) >> 2);
+                    out[x * 4 + 3] = 255;
+                }
+            }
+            applyBoxBlurInPlace(half, std::max(2, blurRadius / 2));
+            item.maskScaleX = static_cast<float>(w) / static_cast<float>(half.width);
+            item.maskScaleY = static_cast<float>(h) / static_cast<float>(half.height);
+            item.maskImg = std::move(half);
+        } else {
+            applyBoxBlurInPlace(item.maskImg, blurRadius);
+        }
+        return;
+    }
+
+    // 白板/黑板或抓屏缓存不可用时的 GDI 兜底路径
     setCanvasHiddenForCapture(true);
     HDC scr = GetDC(nullptr);
     HDC dc = CreateCompatibleDC(scr);
@@ -852,9 +980,9 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
 
     if (item.maskImg.empty()) return;
     if (item.tool == Tool::Mosaic) {
-        applyMosaicInPlace(item.maskImg, static_cast<int>(item.width * 2.0f + 4.0f));
+        applyMosaicInPlace(item.maskImg, block);
     } else if (item.tool == Tool::Blur) {
-        applyBoxBlurInPlace(item.maskImg, static_cast<int>(item.width * 1.4f + 3.0f));
+        applyBoxBlurInPlace(item.maskImg, blurRadius);
     }
 }
 
@@ -916,6 +1044,15 @@ D2D1_RECT_F PresenterSession::boundsOfItem(const PresItem& it) const {
     case Tool::Arrow:
     case Tool::Mosaic:
     case Tool::Blur:
+        if (!it.pts.empty()) {
+            float rad = maskBrushDiameter(it.width) * dpi_ * 0.5f;
+            float x0 = it.pts[0].x, x1 = x0, y0 = it.pts[0].y, y1 = y0;
+            for (const auto& p : it.pts) {
+                x0 = std::min(x0, p.x); x1 = std::max(x1, p.x);
+                y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+            }
+            return D2D1::RectF(x0 - rad, y0 - rad, x1 + rad, y1 + rad);
+        }
         return D2D1::RectF(std::min(it.start.x, it.end.x), std::min(it.start.y, it.end.y),
                            std::max(it.start.x, it.end.x), std::max(it.start.y, it.end.y));
     case Tool::Magnifier: {
@@ -1003,7 +1140,25 @@ int PresenterSession::hitTestItem(POINT localPt) const {
             break;
         }
         case Tool::Mosaic:
-        case Tool::Blur:
+        case Tool::Blur: {
+            if (!it.pts.empty()) {
+                float ptol = maskBrushDiameter(it.width) * dpi_ * 0.5f + 4.0f * dpi_;
+                if (it.pts.size() == 1) {
+                    if (std::hypot(pt.x - it.pts[0].x, pt.y - it.pts[0].y) <= ptol) return i;
+                } else {
+                    for (size_t k = 1; k < it.pts.size(); ++k) {
+                        if (distPointToSegment2D(pt, it.pts[k - 1], it.pts[k]) <= ptol) return i;
+                    }
+                }
+                break;
+            }
+            auto r = boundsOfItem(it);
+            float pad = 4.0f * dpi_;
+            if (pt.x >= r.left - pad && pt.x <= r.right + pad && pt.y >= r.top - pad && pt.y <= r.bottom + pad) {
+                return i;
+            }
+            break;
+        }
         case Tool::Step:
         case Tool::Text: {
             auto r = boundsOfItem(it);
@@ -1025,6 +1180,8 @@ void PresenterSession::moveItem(int idx, float dx, float dy) {
     auto& it = items_[idx];
     it.start.x += dx; it.start.y += dy;
     it.end.x += dx;   it.end.y += dy;
+    it.maskOrigin.x += dx;
+    it.maskOrigin.y += dy;
     for (auto& p : it.pts) {
         p.x += dx;
         p.y += dy;
@@ -1269,8 +1426,10 @@ void PresenterSession::layoutSubBar() {
         subBtns_.push_back(SubBtn{ SubBtnId::ToolPen,         RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolPen),         0 }); x += itemS + gap;
         subBtns_.push_back(SubBtn{ SubBtnId::ToolHighlighter, RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolHighlighter), 0 }); x += itemS;
     } else if (inMask) {
-        subBtns_.push_back(SubBtn{ SubBtnId::ToolMosaic, RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolMosaic), 0 }); x += itemS + gap;
-        subBtns_.push_back(SubBtn{ SubBtnId::ToolBlur,   RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolBlur),   0 }); x += itemS;
+        subBtns_.push_back(SubBtn{ SubBtnId::ToolMosaic, RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolMosaic),    0 }); x += itemS + gap;
+        subBtns_.push_back(SubBtn{ SubBtnId::ToolBlur,   RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolBlur),      0 }); x += itemS + groupGap - px(2.0f);
+        subBtns_.push_back(SubBtn{ SubBtnId::MaskBrush,  RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolMaskBrush), 0 }); x += itemS + gap;
+        subBtns_.push_back(SubBtn{ SubBtnId::MaskRect,   RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolMaskRect),  0 }); x += itemS;
     } else if (inText) {
         const int fontBtnW = px(88.0f);
         subBtns_.push_back(SubBtn{ SubBtnId::TextFont,    RECT{ x, iy, x + fontBtnW, iy + itemS }, tr(StrId::ToolSelectFont),    0 }); x += fontBtnW + gap + px(2.0f);
@@ -1469,16 +1628,41 @@ void PresenterSession::renderCanvas() {
         auto normR = D2D1::RectF(std::min(it.start.x, it.end.x), std::min(it.start.y, it.end.y),
                                  std::max(it.start.x, it.end.x), std::max(it.start.y, it.end.y));
         if (it.tool == Tool::Mosaic || it.tool == Tool::Blur) {
-            if (!isDraft && !it.maskImg.empty()) {
+            if (!it.maskImg.empty()) {
                 D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
                 ComPtr<ID2D1Bitmap> bmp;
                 if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(it.maskImg.width, it.maskImg.height),
                                                it.maskImg.pixels.data(), static_cast<UINT32>(it.maskImg.stride()),
                                                bp, &bmp))) {
-                    rt->DrawBitmap(bmp.Get(), normR, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    if (!it.pts.empty()) {
+                        D2D1_BITMAP_BRUSH_PROPERTIES bbp = D2D1::BitmapBrushProperties(
+                            D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                        ComPtr<ID2D1BitmapBrush> mBr;
+                        if (SUCCEEDED(rt->CreateBitmapBrush(bmp.Get(), bbp, &mBr))) {
+                            mBr->SetTransform(D2D1::Matrix3x2F::Scale(it.maskScaleX, it.maskScaleY) *
+                                              D2D1::Matrix3x2F::Translation(it.maskOrigin.x, it.maskOrigin.y));
+                            const float brushDiam = maskBrushDiameter(it.width) * dpi_;
+                            if (it.pts.size() == 1) {
+                                float r = brushDiam * 0.5f;
+                                rt->FillEllipse(D2D1::Ellipse(it.pts[0], r, r), mBr.Get());
+                            } else {
+                                ComPtr<ID2D1PathGeometry> geo;
+                                ComPtr<ID2D1GeometrySink> sink;
+                                if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+                                    sink->BeginFigure(it.pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                                    for (size_t k = 1; k < it.pts.size(); ++k) sink->AddLine(it.pts[k]);
+                                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                                    sink->Close();
+                                    rt->DrawGeometry(geo.Get(), mBr.Get(), brushDiam, roundStyle);
+                                }
+                            }
+                        }
+                    } else {
+                        rt->DrawBitmap(bmp.Get(), normR, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    }
                 }
-            } else if (isDraft) {
+            } else if (isDraft && it.pts.empty()) {
                 ComPtr<ID2D1SolidColorBrush> fillBr, rimBr;
                 if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.35f), &fillBr)) &&
                     SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.95f), &rimBr))) {
@@ -1678,6 +1862,18 @@ void PresenterSession::renderCanvas() {
                     }
                 }
             }
+        }
+    }
+
+    // 马赛克/模糊涂抹模式：在画布光标处绘制圆形笔刷大小预览圈
+    if (!clickThrough_ && !textEditing_ && (tool_ == Tool::Mosaic || tool_ == Tool::Blur) && maskBrushMode_) {
+        float r = maskBrushDiameter(activeStrokeW_) * dpi_ * 0.5f;
+        D2D1_ELLIPSE el = D2D1::Ellipse(D2D1::Point2F((float)cursorLocal_.x, (float)cursorLocal_.y), r, r);
+        ComPtr<ID2D1SolidColorBrush> outerBr, innerBr;
+        if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.60f), &outerBr)) &&
+            SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f), &innerBr))) {
+            rt->DrawEllipse(el, outerBr.Get(), 2.4f * dpi_);
+            rt->DrawEllipse(el, innerBr.Get(), 1.2f * dpi_);
         }
     }
 
@@ -2140,7 +2336,9 @@ void PresenterSession::drawSubBar(HDC dc) {
             if (b.id == SubBtnId::ToolRect || b.id == SubBtnId::ToolEllipse ||
                 b.id == SubBtnId::ToolLine || b.id == SubBtnId::ToolArrow ||
                 b.id == SubBtnId::ToolPen || b.id == SubBtnId::ToolHighlighter ||
-                b.id == SubBtnId::ToolMosaic || b.id == SubBtnId::ToolBlur) {
+                b.id == SubBtnId::ToolMosaic || b.id == SubBtnId::ToolBlur ||
+                b.id == SubBtnId::MaskBrush || b.id == SubBtnId::MaskRect) {
+                bool curBrush = hasSel ? !items_[selectedItem_].pts.empty() : maskBrushMode_;
                 bool on = (b.id == SubBtnId::ToolRect        && effTool == Tool::Rect) ||
                           (b.id == SubBtnId::ToolEllipse     && effTool == Tool::Ellipse) ||
                           (b.id == SubBtnId::ToolLine        && effTool == Tool::Line) ||
@@ -2148,7 +2346,9 @@ void PresenterSession::drawSubBar(HDC dc) {
                           (b.id == SubBtnId::ToolPen         && effTool == Tool::Pen) ||
                           (b.id == SubBtnId::ToolHighlighter && effTool == Tool::Highlighter) ||
                           (b.id == SubBtnId::ToolMosaic      && effTool == Tool::Mosaic) ||
-                          (b.id == SubBtnId::ToolBlur        && effTool == Tool::Blur);
+                          (b.id == SubBtnId::ToolBlur        && effTool == Tool::Blur) ||
+                          (b.id == SubBtnId::MaskBrush       && curBrush) ||
+                          (b.id == SubBtnId::MaskRect        && !curBrush);
                 if (on) uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), activeBr.Get());
                 else if (hov) uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), hoverBr.Get());
 
@@ -2158,7 +2358,9 @@ void PresenterSession::drawSubBar(HDC dc) {
                           : (b.id == SubBtnId::ToolArrow) ? 2
                           : (b.id == SubBtnId::ToolPen) ? 3
                           : (b.id == SubBtnId::ToolHighlighter) ? 4
-                          : (b.id == SubBtnId::ToolMosaic) ? 5 : 6;
+                          : (b.id == SubBtnId::ToolMosaic) ? 5
+                          : (b.id == SubBtnId::ToolBlur) ? 6
+                          : (b.id == SubBtnId::MaskBrush) ? 9 : 10;
                 drawVectorGlyphD2D(uiRt_.Get(), br, glyph, D2D1::ColorF(0xF1F5F9), dpi_);
             } else if (b.id == SubBtnId::TextFont) {
                 ComPtr<ID2D1SolidColorBrush> boxBg, boxBd, arrowBr;
@@ -2564,6 +2766,18 @@ void PresenterSession::onSubButtonClick(SubBtnId id) {
         } else {
             selectedItem_ = -1;
         }
+        relayout = true;
+        break;
+    case SubBtnId::MaskBrush:
+        maskBrushMode_ = true;
+        if (tool_ != Tool::Mosaic && tool_ != Tool::Blur) tool_ = lastMaskTool_;
+        selectedItem_ = -1;
+        relayout = true;
+        break;
+    case SubBtnId::MaskRect:
+        maskBrushMode_ = false;
+        if (tool_ != Tool::Mosaic && tool_ != Tool::Blur) tool_ = lastMaskTool_;
+        selectedItem_ = -1;
         relayout = true;
         break;
     case SubBtnId::TextFont: {
@@ -2992,12 +3206,13 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
         }
 
-        // 非激光笔/非聚光灯模式下：点中已有图元直接选中/拖动/Delete 删除（与截图模式完全一致）
-        if (tool_ != Tool::Laser && tool_ != Tool::Spotlight) {
+        // 非激光笔/非聚光灯/非涂抹打码模式下：点中已有图元直接选中/拖动/Delete 删除
+        const bool paintingMaskNow = (tool_ == Tool::Mosaic || tool_ == Tool::Blur) && maskBrushMode_;
+        if (!paintingMaskNow && tool_ != Tool::Laser && tool_ != Tool::Spotlight) {
             int hit = hitTestItem(pt);
             if (hit >= 0) {
                 selectedItem_ = hit;
-                if (items_[hit].tool == Tool::Magnifier) {
+                if (items_[hit].tool == Tool::Magnifier || items_[hit].tool == Tool::Mosaic || items_[hit].tool == Tool::Blur) {
                     ensureDesktopSnap();
                 }
                 itemDragLast_ = pt;
@@ -3044,7 +3259,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             dirty_ = true;
             renderCanvas();
         } else if (tool_ != Tool::Spotlight) {
-            if (tool_ == Tool::Magnifier) {
+            if (tool_ == Tool::Magnifier || tool_ == Tool::Mosaic || tool_ == Tool::Blur) {
                 ensureDesktopSnap();
             }
             drawing_ = true;
@@ -3055,11 +3270,18 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             draftItem_.zoom = activeZoom_;
             draftItem_.start = D2D1::Point2F((float)pt.x, (float)pt.y);
             draftItem_.end = draftItem_.start;
-            if (tool_ == Tool::Pen || tool_ == Tool::Highlighter) {
+            if (tool_ == Tool::Pen || tool_ == Tool::Highlighter ||
+                ((tool_ == Tool::Mosaic || tool_ == Tool::Blur) && maskBrushMode_)) {
                 draftItem_.pts.push_back(draftItem_.start);
+                if (tool_ == Tool::Mosaic || tool_ == Tool::Blur) {
+                    buildMaskPatch(draftItem_);
+                }
             }
             SetCapture(hwnd);
             dirty_ = true;
+            if (tool_ == Tool::Mosaic || tool_ == Tool::Blur) {
+                renderCanvas();
+            }
         }
         return 0;
     }
@@ -3139,12 +3361,21 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 laserTrail_.push_back(LaserPoint{ D2D1::Point2F(ex, ey), GetTickCount64() });
                 if (laserTrail_.size() > 160) laserTrail_.erase(laserTrail_.begin());
                 dirty_ = true;
-            } else if (tool_ == Tool::Pen || tool_ == Tool::Highlighter) {
+            } else if (tool_ == Tool::Pen || tool_ == Tool::Highlighter ||
+                       ((tool_ == Tool::Mosaic || tool_ == Tool::Blur) && !draftItem_.pts.empty())) {
                 D2D1_POINT_2F p{ ex, ey };
                 if (draftItem_.pts.empty() ||
                     std::hypot(p.x - draftItem_.pts.back().x, p.y - draftItem_.pts.back().y) >= 2.0f) {
                     draftItem_.pts.push_back(p);
                     dirty_ = true;
+                    if (tool_ == Tool::Mosaic || tool_ == Tool::Blur) {
+                        ULONGLONG nowMs = GetTickCount64();
+                        if (nowMs - lastDragRenderMs_ >= 12) {
+                            lastDragRenderMs_ = nowMs;
+                            buildMaskPatch(draftItem_);
+                            renderCanvas();
+                        }
+                    }
                 }
             } else {
                 if (GetKeyState(VK_SHIFT) & 0x8000) {
@@ -3166,7 +3397,14 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 }
                 draftItem_.end = D2D1::Point2F(ex, ey);
                 dirty_ = true;
-                if (tool_ == Tool::Magnifier || useGpuCanvas_) {
+                if (tool_ == Tool::Mosaic || tool_ == Tool::Blur) {
+                    ULONGLONG nowMs = GetTickCount64();
+                    if (nowMs - lastDragRenderMs_ >= 12) {
+                        lastDragRenderMs_ = nowMs;
+                        buildMaskPatch(draftItem_);
+                        renderCanvas();
+                    }
+                } else if (tool_ == Tool::Magnifier || useGpuCanvas_) {
                     const ULONGLONG minInterval = useGpuCanvas_ ? 6 : 12;
                     ULONGLONG nowMs = GetTickCount64();
                     if (nowMs - lastDragRenderMs_ >= minInterval) {
@@ -3175,7 +3413,8 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     }
                 }
             }
-        } else if (tool_ == Tool::Spotlight) {
+        } else if (tool_ == Tool::Spotlight || ((tool_ == Tool::Mosaic || tool_ == Tool::Blur) && maskBrushMode_)) {
+            hoverItem_ = -1;
             dirty_ = true;
         } else if (!textEditing_ && tool_ != Tool::Laser) {
             hoverItem_ = hitTestItem(pt);
@@ -3225,9 +3464,11 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     draftItem_.end   = D2D1::Point2F(c.x + defR, c.y + defR);
                     span = defR * 2.0f;
                 }
+                const bool isMaskBrush = (draftItem_.tool == Tool::Mosaic || draftItem_.tool == Tool::Blur) &&
+                                         !draftItem_.pts.empty();
                 bool valid = (draftItem_.tool == Tool::Pen || draftItem_.tool == Tool::Highlighter)
                            ? (draftItem_.pts.size() >= 2)
-                           : (span >= 4.0f);
+                           : (isMaskBrush ? true : (span >= 4.0f));
                 if (valid) {
                     const bool needPatch = (draftItem_.tool == Tool::Mosaic || draftItem_.tool == Tool::Blur);
                     if (needPatch) {

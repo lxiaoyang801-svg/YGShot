@@ -18,6 +18,11 @@ enum class ToolType {
     Text,
 };
 
+// 马赛克/模糊画笔涂抹模式的统一笔刷直径（逻辑像素，随滑块 1..20 平滑变化）
+inline float maskBrushDiameter(float strokeWidth) {
+    return std::clamp(strokeWidth * 3.8f + 12.0f, 16.0f, 96.0f);
+}
+
 struct Annotation {
     ToolType type = ToolType::Rect;
     uint32_t colorRgb = 0xEF4444;

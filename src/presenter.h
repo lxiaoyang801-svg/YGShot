@@ -54,8 +54,11 @@ private:
         bool outline = false;
         uint32_t outlineColorRgb = 0xFFFFFF;
         float outlineWidth = 3.0f;
-        // 马赛克/高斯模糊专用局部处理后像素块（BGRA 32bpp）
+        // 马赛克/高斯模糊专用局部处理后像素块（BGRA 32bpp）及在画布上的左上角原点与缩放比
         ImageBuffer maskImg;
+        D2D1_POINT_2F maskOrigin{ 0.0f, 0.0f };
+        float maskScaleX = 1.0f;
+        float maskScaleY = 1.0f;
     };
 
     struct LaserPoint {
@@ -92,7 +95,7 @@ private:
     enum class SubBtnId {
         ToolRect, ToolEllipse, ToolLine, ToolArrow,
         ToolPen, ToolHighlighter,
-        ToolMosaic, ToolBlur,
+        ToolMosaic, ToolBlur, MaskBrush, MaskRect,
         TextFont, TextBold, TextItalic, TextOutline,
         Color0, Color1, Color2, Color3, Color4, Color5, Color6, CustomColor,
         OutlineColor0, OutlineColor1, OutlineColor2, OutlineColor3,
@@ -226,6 +229,7 @@ private:
     Tool lastShapeTool_ = Tool::Arrow;
     Tool lastBrushTool_ = Tool::Pen;
     Tool lastMaskTool_  = Tool::Mosaic;
+    bool maskBrushMode_ = true; // 马赛克/模糊默认使用画笔自由涂抹，可切回矩形框选
     BoardMode board_ = BoardMode::Transparent;
     bool clickThrough_ = false;
     bool showRipple_ = true;

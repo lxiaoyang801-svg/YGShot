@@ -96,46 +96,176 @@ void boxBlurBGRA(std::vector<uint8_t>& buf, int w, int h, int radius) {
     }
 }
 
-void drawMosaicRect(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
-                    const D2D1_RECT_F& worldRc, float strokeWidth, D2D1_POINT_2F off) {
-    int x0 = std::clamp<int>(static_cast<int>(worldRc.left), 0, fullImg.width);
-    int y0 = std::clamp<int>(static_cast<int>(worldRc.top), 0, fullImg.height);
-    int x1 = std::clamp<int>(static_cast<int>(worldRc.right), x0, fullImg.width);
-    int y1 = std::clamp<int>(static_cast<int>(worldRc.bottom), y0, fullImg.height);
-    if (x1 <= x0 || y1 <= y0) return;
+// 构建按世界像素网格对齐的局部马赛克图块（避免涂抹扩大包围盒时方块网格抖动）
+ImageBuffer buildWorldAlignedMosaicPatch(const ImageBuffer& fullImg, const RECT& worldRc, int block) {
+    ImageBuffer patch;
+    int x0 = std::clamp<int>(worldRc.left, 0, fullImg.width);
+    int y0 = std::clamp<int>(worldRc.top, 0, fullImg.height);
+    int x1 = std::clamp<int>(worldRc.right, x0, fullImg.width);
+    int y1 = std::clamp<int>(worldRc.bottom, y0, fullImg.height);
+    int w = x1 - x0;
+    int h = y1 - y0;
+    if (w <= 0 || h <= 0) return patch;
 
-    const int block = std::clamp<int>(static_cast<int>(strokeWidth * 2.0f + 4.0f), 6, 44);
-    ComPtr<ID2D1SolidColorBrush> brush;
-    if (FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &brush))) return;
+    block = std::clamp(block, 6, 44);
+    patch.width = w;
+    patch.height = h;
+    patch.pixels.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
 
-    for (int by = y0; by < y1; by += block) {
-        int bh = std::min(block, y1 - by);
-        for (int bx = x0; bx < x1; bx += block) {
-            int bw = std::min(block, x1 - bx);
+    int gy0 = (y0 / block) * block;
+    int gx0 = (x0 / block) * block;
+    for (int gy = gy0; gy < y1; gy += block) {
+        int gyEnd = std::min(fullImg.height, gy + block);
+        int dy0 = std::max(y0, gy);
+        int dy1 = std::min(y1, gyEnd);
+        for (int gx = gx0; gx < x1; gx += block) {
+            int gxEnd = std::min(fullImg.width, gx + block);
+            int dx0 = std::max(x0, gx);
+            int dx1 = std::min(x1, gxEnd);
             uint64_t sb = 0, sg = 0, sr = 0;
-            int cnt = 0;
-            for (int py = by; py < by + bh; ++py) {
-                const uint8_t* row = fullImg.pixels.data() + (static_cast<size_t>(py) * fullImg.width + bx) * 4;
-                for (int px = 0; px < bw; ++px) {
-                    sb += row[px * 4 + 0];
-                    sg += row[px * 4 + 1];
-                    sr += row[px * 4 + 2];
+            uint64_t cnt = 0;
+            for (int py = gy; py < gyEnd; ++py) {
+                const uint8_t* srcRow = fullImg.pixels.data() + (static_cast<size_t>(py) * fullImg.width + gx) * 4;
+                for (int px = 0; px < gxEnd - gx; ++px) {
+                    sb += srcRow[px * 4 + 0];
+                    sg += srcRow[px * 4 + 1];
+                    sr += srcRow[px * 4 + 2];
                     ++cnt;
                 }
             }
-            if (cnt > 0) {
-                brush->SetColor(D2D1::ColorF(
-                    static_cast<float>(sr) / (cnt * 255.0f),
-                    static_cast<float>(sg) / (cnt * 255.0f),
-                    static_cast<float>(sb) / (cnt * 255.0f),
-                    1.0f));
-                rt->FillRectangle(D2D1::RectF(
-                    static_cast<float>(bx) + off.x, static_cast<float>(by) + off.y,
-                    static_cast<float>(bx + bw) + off.x, static_cast<float>(by + bh) + off.y),
-                    brush.Get());
+            if (cnt == 0) continue;
+            uint8_t b = static_cast<uint8_t>(sb / cnt);
+            uint8_t g = static_cast<uint8_t>(sg / cnt);
+            uint8_t r = static_cast<uint8_t>(sr / cnt);
+            for (int py = dy0; py < dy1; ++py) {
+                uint8_t* dstRow = patch.pixels.data() + (static_cast<size_t>(py - y0) * w + (dx0 - x0)) * 4;
+                for (int px = 0; px < dx1 - dx0; ++px) {
+                    dstRow[px * 4 + 0] = b;
+                    dstRow[px * 4 + 1] = g;
+                    dstRow[px * 4 + 2] = r;
+                    dstRow[px * 4 + 3] = 255;
+                }
             }
         }
     }
+    return patch;
+}
+
+// 2x 降采样辅助（大区域高斯模糊降采样后处理提速 4 倍且边缘柔和）
+ImageBuffer downsampleHalfBGRA(const ImageBuffer& src) {
+    ImageBuffer dst;
+    if (src.width < 4 || src.height < 4) return src;
+    dst.width = std::max(2, src.width / 2);
+    dst.height = std::max(2, src.height / 2);
+    dst.pixels.resize(static_cast<size_t>(dst.width) * static_cast<size_t>(dst.height) * 4);
+    for (int y = 0; y < dst.height; ++y) {
+        int sy0 = std::min(src.height - 1, y * 2);
+        int sy1 = std::min(src.height - 1, sy0 + 1);
+        const uint8_t* r0 = src.pixels.data() + static_cast<size_t>(sy0) * src.width * 4;
+        const uint8_t* r1 = src.pixels.data() + static_cast<size_t>(sy1) * src.width * 4;
+        uint8_t* out = dst.pixels.data() + static_cast<size_t>(y) * dst.width * 4;
+        for (int x = 0; x < dst.width; ++x) {
+            int sx0 = std::min(src.width - 1, x * 2) * 4;
+            int sx1 = std::min(src.width - 1, x * 2 + 1) * 4;
+            out[x * 4 + 0] = static_cast<uint8_t>((r0[sx0 + 0] + r0[sx1 + 0] + r1[sx0 + 0] + r1[sx1 + 0]) >> 2);
+            out[x * 4 + 1] = static_cast<uint8_t>((r0[sx0 + 1] + r0[sx1 + 1] + r1[sx0 + 1] + r1[sx1 + 1]) >> 2);
+            out[x * 4 + 2] = static_cast<uint8_t>((r0[sx0 + 2] + r0[sx1 + 2] + r1[sx0 + 2] + r1[sx1 + 2]) >> 2);
+            out[x * 4 + 3] = 255;
+        }
+    }
+    return dst;
+}
+
+// 使用 D2D BitmapBrush 沿自由画笔路径无锯齿圆角描边渲染局部马赛克/模糊图块
+void strokePatchAlongPoints(ID2D1RenderTarget* rt, const ImageBuffer& patch,
+                            float worldX, float worldY, float scaleX, float scaleY,
+                            const std::vector<D2D1_POINT_2F>& points, float brushDiam, D2D1_POINT_2F off) {
+    if (patch.empty() || points.empty()) return;
+    D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
+    ComPtr<ID2D1Bitmap> bmp;
+    if (FAILED(rt->CreateBitmap(D2D1::SizeU(patch.width, patch.height),
+                                patch.pixels.data(), static_cast<UINT32>(patch.stride()), bmpProps, &bmp))) {
+        return;
+    }
+    D2D1_BITMAP_BRUSH_PROPERTIES bbp = D2D1::BitmapBrushProperties(
+        D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    ComPtr<ID2D1BitmapBrush> brush;
+    if (FAILED(rt->CreateBitmapBrush(bmp.Get(), bbp, &brush))) return;
+    brush->SetTransform(D2D1::Matrix3x2F::Scale(scaleX, scaleY) *
+                        D2D1::Matrix3x2F::Translation(worldX + off.x, worldY + off.y));
+
+    if (points.size() == 1) {
+        float r = brushDiam * 0.5f;
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(points[0].x + off.x, points[0].y + off.y), r, r), brush.Get());
+        return;
+    }
+
+    ComPtr<ID2D1PathGeometry> geo;
+    ComPtr<ID2D1StrokeStyle> style;
+    D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+    gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &style);
+    if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo))) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(points[0].x + off.x, points[0].y + off.y), D2D1_FIGURE_BEGIN_HOLLOW);
+            for (size_t i = 1; i < points.size(); ++i) {
+                sink->AddLine(D2D1::Point2F(points[i].x + off.x, points[i].y + off.y));
+            }
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            rt->DrawGeometry(geo.Get(), brush.Get(), brushDiam, style.Get());
+        }
+    }
+}
+
+void drawMosaicRect(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
+                    const D2D1_RECT_F& worldRc, float strokeWidth, D2D1_POINT_2F off) {
+    RECT rc{
+        std::clamp<int>(static_cast<int>(worldRc.left), 0, fullImg.width),
+        std::clamp<int>(static_cast<int>(worldRc.top), 0, fullImg.height),
+        std::clamp<int>(static_cast<int>(worldRc.right), 0, fullImg.width),
+        std::clamp<int>(static_cast<int>(worldRc.bottom), 0, fullImg.height),
+    };
+    if (rectW(rc) <= 0 || rectH(rc) <= 0) return;
+
+    const int block = std::clamp<int>(static_cast<int>(strokeWidth * 2.0f + 4.0f), 6, 44);
+    ImageBuffer patch = buildWorldAlignedMosaicPatch(fullImg, rc, block);
+    if (patch.empty()) return;
+
+    D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
+    ComPtr<ID2D1Bitmap> bmp;
+    if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(patch.width, patch.height),
+                                   patch.pixels.data(), static_cast<UINT32>(patch.stride()), bmpProps, &bmp))) {
+        D2D1_RECT_F dst = D2D1::RectF(
+            static_cast<float>(rc.left) + off.x, static_cast<float>(rc.top) + off.y,
+            static_cast<float>(rc.right) + off.x, static_cast<float>(rc.bottom) + off.y);
+        rt->DrawBitmap(bmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    }
+}
+
+void drawMosaicStroke(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
+                      const std::vector<D2D1_POINT_2F>& points, float strokeWidth, D2D1_POINT_2F off) {
+    if (fullImg.empty() || points.empty()) return;
+    const float brushDiam = maskBrushDiameter(strokeWidth);
+    const float rad = brushDiam * 0.5f + 2.0f;
+    float x0 = points[0].x, x1 = x0, y0 = points[0].y, y1 = y0;
+    for (const auto& p : points) {
+        x0 = std::min(x0, p.x); x1 = std::max(x1, p.x);
+        y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+    }
+    RECT rc{
+        std::clamp<int>(static_cast<int>(std::floor(x0 - rad)), 0, fullImg.width),
+        std::clamp<int>(static_cast<int>(std::floor(y0 - rad)), 0, fullImg.height),
+        std::clamp<int>(static_cast<int>(std::ceil(x1 + rad)), 0, fullImg.width),
+        std::clamp<int>(static_cast<int>(std::ceil(y1 + rad)), 0, fullImg.height),
+    };
+    const int block = std::clamp<int>(static_cast<int>(strokeWidth * 2.0f + 4.0f), 6, 44);
+    ImageBuffer patch = buildWorldAlignedMosaicPatch(fullImg, rc, block);
+    strokePatchAlongPoints(rt, patch, static_cast<float>(rc.left), static_cast<float>(rc.top),
+                           1.0f, 1.0f, points, brushDiam, off);
 }
 
 void drawBlurRect(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
@@ -151,9 +281,13 @@ void drawBlurRect(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
     ImageBuffer patch = cropImage(fullImg, rc);
     if (patch.empty()) return;
 
-    // 缩小到 1/2 做模糊再双线性放大，速度快 4 倍且观感柔和
     const int radius = std::clamp<int>(static_cast<int>(strokeWidth * 1.4f + 3.0f), 4, 30);
-    boxBlurBGRA(patch.pixels, patch.width, patch.height, radius);
+    if (patch.width >= 64 && patch.height >= 64) {
+        patch = downsampleHalfBGRA(patch);
+        boxBlurBGRA(patch.pixels, patch.width, patch.height, std::max(2, radius / 2));
+    } else {
+        boxBlurBGRA(patch.pixels, patch.width, patch.height, radius);
+    }
 
     D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
@@ -165,6 +299,44 @@ void drawBlurRect(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
             static_cast<float>(rc.right) + off.x, static_cast<float>(rc.bottom) + off.y);
         rt->DrawBitmap(bmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
+}
+
+void drawBlurStroke(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
+                    const std::vector<D2D1_POINT_2F>& points, float strokeWidth, D2D1_POINT_2F off) {
+    if (fullImg.empty() || points.empty()) return;
+    const float brushDiam = maskBrushDiameter(strokeWidth);
+    const int radius = std::clamp<int>(static_cast<int>(strokeWidth * 1.4f + 3.0f), 4, 30);
+    const float pad = brushDiam * 0.5f + static_cast<float>(radius) + 2.0f;
+
+    float x0 = points[0].x, x1 = x0, y0 = points[0].y, y1 = y0;
+    for (const auto& p : points) {
+        x0 = std::min(x0, p.x); x1 = std::max(x1, p.x);
+        y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+    }
+    RECT rc{
+        std::clamp<int>(static_cast<int>(std::floor(x0 - pad)), 0, fullImg.width),
+        std::clamp<int>(static_cast<int>(std::floor(y0 - pad)), 0, fullImg.height),
+        std::clamp<int>(static_cast<int>(std::ceil(x1 + pad)), 0, fullImg.width),
+        std::clamp<int>(static_cast<int>(std::ceil(y1 + pad)), 0, fullImg.height),
+    };
+    const int origW = rectW(rc);
+    const int origH = rectH(rc);
+    if (origW < 2 || origH < 2) return;
+
+    ImageBuffer patch = cropImage(fullImg, rc);
+    if (patch.empty()) return;
+
+    if (patch.width >= 64 && patch.height >= 64) {
+        patch = downsampleHalfBGRA(patch);
+        boxBlurBGRA(patch.pixels, patch.width, patch.height, std::max(2, radius / 2));
+    } else {
+        boxBlurBGRA(patch.pixels, patch.width, patch.height, radius);
+    }
+
+    float sx = static_cast<float>(origW) / static_cast<float>(patch.width);
+    float sy = static_cast<float>(origH) / static_cast<float>(patch.height);
+    strokePatchAlongPoints(rt, patch, static_cast<float>(rc.left), static_cast<float>(rc.top),
+                           sx, sy, points, brushDiam, off);
 }
 
 void drawMagnifierCircle(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
@@ -298,6 +470,16 @@ D2D1_RECT_F AnnotationDocument::boundsOf(const Annotation& a) const {
     case ToolType::Ellipse:
     case ToolType::Mosaic:
     case ToolType::Blur:
+        if (!a.points.empty()) {
+            float rad = maskBrushDiameter(a.strokeWidth) * 0.5f;
+            float x0 = a.points[0].x, x1 = x0, y0 = a.points[0].y, y1 = y0;
+            for (const auto& p : a.points) {
+                x0 = std::min(x0, p.x); x1 = std::max(x1, p.x);
+                y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+            }
+            return D2D1::RectF(x0 - rad, y0 - rad, x1 + rad, y1 + rad);
+        }
+        return makeNormRectF(a.start, a.end);
     case ToolType::Line:
     case ToolType::Arrow:
         return makeNormRectF(a.start, a.end);
@@ -377,7 +559,24 @@ int AnnotationDocument::hitTest(D2D1_POINT_2F pt) const {
             break;
         }
         case ToolType::Mosaic:
-        case ToolType::Blur:
+        case ToolType::Blur: {
+            if (!a.points.empty()) {
+                float tol = maskBrushDiameter(a.strokeWidth) * 0.5f + 4.0f;
+                if (a.points.size() == 1) {
+                    if (std::hypot(pt.x - a.points[0].x, pt.y - a.points[0].y) <= tol) return i;
+                } else {
+                    for (size_t k = 1; k < a.points.size(); ++k) {
+                        if (distPointToSegment(pt, a.points[k - 1], a.points[k]) <= tol) return i;
+                    }
+                }
+                break;
+            }
+            auto r = boundsOf(a);
+            if (pt.x >= r.left - 4 && pt.x <= r.right + 4 && pt.y >= r.top - 4 && pt.y <= r.bottom + 4) {
+                return i;
+            }
+            break;
+        }
         case ToolType::Step:
         case ToolType::Text: {
             auto r = boundsOf(a);
@@ -536,11 +735,19 @@ void AnnotationDocument::drawItem(ID2D1RenderTarget* rt, const ImageBuffer& full
         break;
     }
     case ToolType::Mosaic: {
-        drawMosaicRect(rt, fullImg, makeNormRectF(a.start, a.end), a.strokeWidth, off);
+        if (!a.points.empty()) {
+            drawMosaicStroke(rt, fullImg, a.points, a.strokeWidth, off);
+        } else {
+            drawMosaicRect(rt, fullImg, makeNormRectF(a.start, a.end), a.strokeWidth, off);
+        }
         break;
     }
     case ToolType::Blur: {
-        drawBlurRect(rt, fullImg, makeNormRectF(a.start, a.end), a.strokeWidth, off);
+        if (!a.points.empty()) {
+            drawBlurStroke(rt, fullImg, a.points, a.strokeWidth, off);
+        } else {
+            drawBlurRect(rt, fullImg, makeNormRectF(a.start, a.end), a.strokeWidth, off);
+        }
         break;
     }
     case ToolType::Magnifier: {

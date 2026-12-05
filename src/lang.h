@@ -242,6 +242,9 @@ enum class StrId : int {
     QrTextPromptFmt,
     MoreSystemFonts,
     ClipboardEmptyHint,
+    ToolMaskBrush,
+    ToolMaskRect,
+    MagColorHint,
 
     Count
 };

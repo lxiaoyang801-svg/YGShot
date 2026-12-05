@@ -37,7 +37,7 @@ private:
     enum class ActionId {
         GroupShape, GroupBrush, GroupMask,
         ToolRect, ToolEllipse, ToolLine, ToolArrow, ToolPen, ToolHighlighter,
-        ToolMosaic, ToolBlur, ToolMagnifier, ToolStep, ToolText,
+        ToolMosaic, ToolBlur, MaskBrush, MaskRect, ToolMagnifier, ToolStep, ToolText,
         Undo, Redo, Ocr, Translate, QrScan, ScrollCapture, Pin, Save, Cancel, CopyOk,
         TextFont, TextBold, TextItalic, TextOutline,
         Color0, Color1, Color2, Color3, Color4, Color5, Color6, CustomColor,
@@ -127,6 +127,8 @@ private:
     ToolType lastShapeTool_ = ToolType::Rect;
     ToolType lastBrushTool_ = ToolType::Pen;
     ToolType lastMaskTool_  = ToolType::Mosaic;
+    bool maskBrushMode_ = true; // 马赛克/模糊默认采用画笔自由涂抹，可随时切回矩形框选
+    bool colorPickerRgb_ = false; // 取色放大镜格式：false=HEX, true=RGB（按 Shift 切换）
     Annotation draftItem_;
     bool hasDraft_ = false;
     int selectedItem_ = -1;

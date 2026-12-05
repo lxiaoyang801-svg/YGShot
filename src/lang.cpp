@@ -436,6 +436,12 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     { L"更多系统字体...", L"更多系統字型...", L"More System Fonts...", L"その他のシステムフォント...", L"더 많은 시스템 글꼴...", L"Plus de polices système...", L"Weitere Systemschriftarten...", L"Más fuentes del sistema..." },
     // ClipboardEmptyHint
     { L"剪贴板中没有可贴图的图片或文字", L"剪貼簿中沒有可貼圖的圖片或文字", L"No image or text in clipboard to pin", L"クリップボードに固定できる画像や文字がありません", L"클립보드에 고정할 이미지나 텍스트가 없습니다", L"Aucune image ou texte à épingler", L"Kein Bild oder Text in der Zwischenablage", L"No hay imagen o texto en el portapapeles" },
+    // ToolMaskBrush
+    { L"画笔涂抹", L"畫筆塗抹", L"Brush Paint", L"ブラシ塗り", L"브러시 칠하기", L"Pinceau", L"Pinsel", L"Pincel" },
+    // ToolMaskRect
+    { L"矩形框选", L"矩形框選", L"Rectangle Area", L"矩形選択", L"사각형 영역", L"Zone rectangulaire", L"Rechteck", L"Rectángulo" },
+    // MagColorHint
+    { L"C 复制 · Shift 切换", L"C 複製 · Shift 切換", L"C Copy · Shift Switch", L"C コピー · Shift 切替", L"C 복사 · Shift 전환", L"C Copier · Maj Basculer", L"C Kopieren · Shift Wechseln", L"C Copiar · Shift Cambiar" },
 };
 
 static_assert(std::size(kStrings) == static_cast<size_t>(StrId::Count), "kStrings must match StrId::Count");

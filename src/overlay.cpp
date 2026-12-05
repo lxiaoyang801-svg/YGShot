@@ -492,8 +492,10 @@ void OverlayWindow::layoutToolbars(float dpi) {
             tmp.push_back(BarButton{ ActionId::ToolPen,         D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolPen),         0 }); x += itemS + itemGap;
             tmp.push_back(BarButton{ ActionId::ToolHighlighter, D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolHighlighter), 0 }); x += itemS;
         } else if (inMaskGroup) {
-            tmp.push_back(BarButton{ ActionId::ToolMosaic, D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolMosaic), 0 }); x += itemS + itemGap;
-            tmp.push_back(BarButton{ ActionId::ToolBlur,   D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolBlur),   0 }); x += itemS;
+            tmp.push_back(BarButton{ ActionId::ToolMosaic, D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolMosaic),    0 }); x += itemS + itemGap;
+            tmp.push_back(BarButton{ ActionId::ToolBlur,   D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolBlur),      0 }); x += itemS + groupGap * 0.7f;
+            tmp.push_back(BarButton{ ActionId::MaskBrush,  D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolMaskBrush), 0 }); x += itemS + itemGap;
+            tmp.push_back(BarButton{ ActionId::MaskRect,   D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolMaskRect),  0 }); x += itemS;
         } else if (showTextStyle) {
             const float fontBtnW = 88.0f * dpi;
             tmp.push_back(BarButton{ ActionId::TextFont,    D2D1::RectF(x, 0, x + fontBtnW, itemS), tr(StrId::ToolSelectFont),    0 }); x += fontBtnW + itemGap + 2.0f * dpi;
@@ -658,6 +660,22 @@ void OverlayWindow::drawToolIcon(ActionId id, const D2D1_RECT_F& rc, D2D1_COLOR_
         rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.9f, s * 0.9f), br.Get(), sw * 0.8f);
         rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.45f, s * 0.45f), br.Get());
         break;
+    case ActionId::MaskBrush:
+        // 圆形笔刷涂抹图标
+        rt_->DrawLine(D2D1::Point2F(cx - s * 0.85f, cy + s * 0.45f), D2D1::Point2F(cx - s * 0.15f, cy - s * 0.45f), br.Get(), sw * 1.15f);
+        rt_->DrawLine(D2D1::Point2F(cx - s * 0.15f, cy - s * 0.45f), D2D1::Point2F(cx + s * 0.45f, cy + s * 0.35f), br.Get(), sw * 1.15f);
+        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + s * 0.72f, cy - s * 0.25f), s * 0.34f, s * 0.34f), br.Get());
+        break;
+    case ActionId::MaskRect: {
+        // 矩形框选打码图标（虚线矩形 + 内部小方块）
+        ComPtr<ID2D1StrokeStyle> ds;
+        D2D1_STROKE_STYLE_PROPERTIES dsp = D2D1::StrokeStyleProperties();
+        dsp.dashStyle = D2D1_DASH_STYLE_DASH;
+        gfx().d2d->CreateStrokeStyle(dsp, nullptr, 0, &ds);
+        rt_->DrawRectangle(D2D1::RectF(cx - s * 0.95f, cy - s * 0.78f, cx + s * 0.95f, cy + s * 0.78f), br.Get(), sw * 0.9f, ds.Get());
+        rt_->FillRectangle(D2D1::RectF(cx - s * 0.42f, cy - s * 0.32f, cx + s * 0.42f, cy + s * 0.32f), br.Get());
+        break;
+    }
     case ActionId::ToolMagnifier: {
         float lx = cx - s * 0.18f;
         float ly = cy - s * 0.18f;
@@ -724,9 +742,9 @@ void OverlayWindow::drawMagnifier(float dpi) {
     if (hasSelection_ && dragMode_ != DragMode::NewSelection && dragMode_ != DragMode::ResizeSelection) return;
 
     constexpr int kCells = 11;
-    const float cellPx = std::round(10.0f * dpi);
-    const float magW = kCells * cellPx;
-    const float infoH = 44.0f * dpi;
+    const float cellPx = std::round(12.0f * dpi);
+    const float magW = kCells * cellPx; // 132px @100% DPI，足够舒适展示 HEX/RGB 与提示
+    const float infoH = 56.0f * dpi;
     const float totalH = magW + infoH;
     const float offset = 18.0f * dpi;
 
@@ -738,10 +756,11 @@ void OverlayWindow::drawMagnifier(float dpi) {
     if (mx + magW > mon.right - 8) mx = lastMousePt_.x - offset - magW;
     if (my + totalH > mon.bottom - 8) my = lastMousePt_.y - offset - totalH;
 
-    ComPtr<ID2D1SolidColorBrush> bgBr, borderBr, textBr, accentBr;
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0x111827, 0.92f), &bgBr);
+    ComPtr<ID2D1SolidColorBrush> bgBr, borderBr, textBr, dimBr, accentBr, swatchBr;
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0x111827, 0.94f), &bgBr);
     rt_->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF, 0.85f), &borderBr);
     rt_->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &textBr);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0x94A3B8, 0.95f), &dimBr);
     rt_->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.95f), &accentBr);
 
     D2D1_RECT_F box = D2D1::RectF(mx, my, mx + magW, my + totalH);
@@ -762,20 +781,54 @@ void OverlayWindow::drawMagnifier(float dpi) {
     rt_->DrawRectangle(D2D1::RectF(cx, cy, cx + cellPx, cy + cellPx), accentBr.Get(), 1.5f * dpi);
     rt_->DrawRectangle(box, borderBr.Get(), 1.0f * dpi);
 
-    // 像素颜色与坐标信息
+    // 像素颜色与坐标信息（支持按 Shift 在 HEX / RGB 之间实时切换）
     uint32_t px = screenImg_.pixelAt(lastMousePt_.x, lastMousePt_.y);
     int b = px & 0xFF, g = (px >> 8) & 0xFF, r = (px >> 16) & 0xFF;
-    wchar_t info[128]{};
-    swprintf_s(info, tr(StrId::MagColorCopyFmt),
-               lastMousePt_.x, lastMousePt_.y, r, g, b, r, g, b);
+    uint32_t rgbVal = (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+    rt_->CreateSolidColorBrush(colorFromRGB(rgbVal), &swatchBr);
 
-    ComPtr<IDWriteTextFormat> fmt;
-    if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+    const float padX = 7.0f * dpi;
+    const float yBase = my + magW + 4.0f * dpi;
+
+    // 1) 当前取色实心色块 + 坐标
+    D2D1_RECT_F swRc = D2D1::RectF(mx + padX, yBase + 2.0f * dpi, mx + padX + 11.0f * dpi, yBase + 13.0f * dpi);
+    if (swatchBr) {
+        rt_->FillRectangle(swRc, swatchBr.Get());
+        rt_->DrawRectangle(swRc, borderBr.Get(), 0.8f * dpi);
+    }
+
+    ComPtr<IDWriteTextFormat> monoFmt, hintFmt;
+    if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                                  DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                 10.5f * dpi, L"en-US", &fmt))) {
-        rt_->DrawTextW(info, static_cast<UINT32>(wcslen(info)), fmt.Get(),
-                       D2D1::RectF(mx + 6.0f * dpi, my + magW + 4.0f * dpi, mx + magW - 4.0f * dpi, my + totalH),
+                                                 10.5f * dpi, L"en-US", &monoFmt))) {
+        monoFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        wchar_t posBuf[48]{};
+        swprintf_s(posBuf, L"%d, %d", lastMousePt_.x, lastMousePt_.y);
+        rt_->DrawTextW(posBuf, static_cast<UINT32>(wcslen(posBuf)), monoFmt.Get(),
+                       D2D1::RectF(swRc.right + 6.0f * dpi, yBase, mx + magW - padX, yBase + 16.0f * dpi),
+                       dimBr.Get());
+
+        // 2) 当前选中格式色值（HEX 或 RGB）
+        wchar_t colBuf[48]{};
+        if (colorPickerRgb_) {
+            swprintf_s(colBuf, L"RGB: %d,%d,%d", r, g, b);
+        } else {
+            swprintf_s(colBuf, L"HEX: #%02X%02X%02X", r, g, b);
+        }
+        rt_->DrawTextW(colBuf, static_cast<UINT32>(wcslen(colBuf)), monoFmt.Get(),
+                       D2D1::RectF(mx + padX, yBase + 17.0f * dpi, mx + magW - padX, yBase + 34.0f * dpi),
                        textBr.Get());
+    }
+
+    // 3) 底部快捷提示：C 复制 · Shift 切换
+    if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                 9.5f * dpi, L"zh-CN", &hintFmt))) {
+        hintFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        const wchar_t* hint = tr(StrId::MagColorHint);
+        rt_->DrawTextW(hint, static_cast<UINT32>(wcslen(hint)), hintFmt.Get(),
+                       D2D1::RectF(mx + padX, yBase + 35.0f * dpi, mx + magW - padX, my + totalH - 2.0f * dpi),
+                       accentBr.Get());
     }
 }
 
@@ -985,9 +1038,13 @@ void OverlayWindow::drawToolbar(float dpi) {
             if (b.id == ActionId::ToolRect || b.id == ActionId::ToolEllipse ||
                 b.id == ActionId::ToolLine || b.id == ActionId::ToolArrow ||
                 b.id == ActionId::ToolPen || b.id == ActionId::ToolHighlighter ||
-                b.id == ActionId::ToolMosaic || b.id == ActionId::ToolBlur) {
+                b.id == ActionId::ToolMosaic || b.id == ActionId::ToolBlur ||
+                b.id == ActionId::MaskBrush || b.id == ActionId::MaskRect) {
                 ToolType curT = (activeTool_ != ToolType::None) ? activeTool_
                               : (hasSel ? doc_.items()[selectedItem_].type : ToolType::None);
+                bool curBrush = (activeTool_ != ToolType::None || !hasSel)
+                              ? maskBrushMode_
+                              : !doc_.items()[selectedItem_].points.empty();
                 bool on = (b.id == ActionId::ToolRect        && curT == ToolType::Rect) ||
                           (b.id == ActionId::ToolEllipse     && curT == ToolType::Ellipse) ||
                           (b.id == ActionId::ToolLine        && curT == ToolType::Line) ||
@@ -995,7 +1052,9 @@ void OverlayWindow::drawToolbar(float dpi) {
                           (b.id == ActionId::ToolPen         && curT == ToolType::Pen) ||
                           (b.id == ActionId::ToolHighlighter && curT == ToolType::Highlighter) ||
                           (b.id == ActionId::ToolMosaic      && curT == ToolType::Mosaic) ||
-                          (b.id == ActionId::ToolBlur        && curT == ToolType::Blur);
+                          (b.id == ActionId::ToolBlur        && curT == ToolType::Blur) ||
+                          (b.id == ActionId::MaskBrush       && curBrush) ||
+                          (b.id == ActionId::MaskRect        && !curBrush);
                 if (on) rt_->FillRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi), activeBg.Get());
                 else if (hov) rt_->FillRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi), hoverBg.Get());
                 drawToolIcon(b.id, b.rect, D2D1::ColorF(0xF1F5F9), dpi);
@@ -1239,6 +1298,19 @@ void OverlayWindow::render() {
         }
         if (textEditing_) {
             drawActiveTextEdit(dpi);
+        }
+        // 马赛克/模糊涂抹模式：在选区内实时绘制圆形笔刷预览圈
+        if ((activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur) && maskBrushMode_ &&
+            !textEditing_ && hoverBtnIdx_ < 0 && hoverSlider_ == ActiveSlider::None &&
+            PtInRect(&selRect_, lastMousePt_)) {
+            float r = maskBrushDiameter(activeStrokeWidth_) * 0.5f;
+            D2D1_ELLIPSE el = D2D1::Ellipse(D2D1::Point2F((float)lastMousePt_.x, (float)lastMousePt_.y), r, r);
+            ComPtr<ID2D1SolidColorBrush> outerBr, innerBr;
+            if (SUCCEEDED(rt_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.60f), &outerBr)) &&
+                SUCCEEDED(rt_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f), &innerBr))) {
+                rt_->DrawEllipse(el, outerBr.Get(), 2.4f * dpi);
+                rt_->DrawEllipse(el, innerBr.Get(), 1.2f * dpi);
+            }
         }
         rt_->PopAxisAlignedClip();
     }
@@ -1784,6 +1856,16 @@ void OverlayWindow::handleButtonClick(ActionId id) {
     case ActionId::ToolHighlighter: selectSubTool(ToolType::Highlighter, lastBrushTool_); break;
     case ActionId::ToolMosaic:      selectSubTool(ToolType::Mosaic, lastMaskTool_); break;
     case ActionId::ToolBlur:        selectSubTool(ToolType::Blur, lastMaskTool_); break;
+    case ActionId::MaskBrush:
+        maskBrushMode_ = true;
+        if (activeTool_ != ToolType::Mosaic && activeTool_ != ToolType::Blur) activeTool_ = lastMaskTool_;
+        selectedItem_ = -1;
+        break;
+    case ActionId::MaskRect:
+        maskBrushMode_ = false;
+        if (activeTool_ != ToolType::Mosaic && activeTool_ != ToolType::Blur) activeTool_ = lastMaskTool_;
+        selectedItem_ = -1;
+        break;
     case ActionId::ToolMagnifier:   toggleTool(ToolType::Magnifier); break;
     case ActionId::ToolStep:        toggleTool(ToolType::Step); break;
     case ActionId::ToolText:        toggleTool(ToolType::Text); break;
@@ -2497,9 +2579,9 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
         }
 
-        // 优先检测是否点中已有标注图元：无论当前处于什么工具（含画笔/荧光笔），
-        // 点中已有标注即可直接选中、拖动移动或按 Delete 删除，点空白处继续新建绘制
-        if (PtInRect(&selRect_, pt)) {
+        // 优先检测是否点中已有标注图元（涂抹打码模式下直接继续补涂不抢选旧马赛克，右键退回指针即可随时拖动/删除）
+        const bool paintingMaskNow = (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur) && maskBrushMode_;
+        if (!paintingMaskNow && PtInRect(&selRect_, pt)) {
             int hit = doc_.hitTest(D2D1::Point2F((float)pt.x, (float)pt.y));
             if (hit >= 0) {
                 selectedItem_ = hit;
@@ -2538,7 +2620,8 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             draftItem_.zoom = activeZoom_;
             draftItem_.start = D2D1::Point2F((float)pt.x, (float)pt.y);
             draftItem_.end = draftItem_.start;
-            if (activeTool_ == ToolType::Pen || activeTool_ == ToolType::Highlighter) {
+            if (activeTool_ == ToolType::Pen || activeTool_ == ToolType::Highlighter ||
+                ((activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur) && maskBrushMode_)) {
                 draftItem_.points.push_back(draftItem_.start);
             }
             hasDraft_ = true;
@@ -2649,7 +2732,8 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
             }
             draftItem_.end = D2D1::Point2F(ex, ey);
-            if (draftItem_.type == ToolType::Pen || draftItem_.type == ToolType::Highlighter) {
+            if (draftItem_.type == ToolType::Pen || draftItem_.type == ToolType::Highlighter ||
+                ((draftItem_.type == ToolType::Mosaic || draftItem_.type == ToolType::Blur) && !draftItem_.points.empty())) {
                 if (draftItem_.points.empty() ||
                     std::hypot(ex - draftItem_.points.back().x, ey - draftItem_.points.back().y) >= 2.0f) {
                     draftItem_.points.push_back(draftItem_.end);
@@ -2703,8 +2787,9 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     hoverSlider_ = ActiveSlider::OutlineWidth;
                 }
             }
-            // 更新已有标注图元的悬停命中态（所有工具统一支持悬停选中/移动/删除）
-            if (hoverBtnIdx_ < 0 && hoverSlider_ == ActiveSlider::None && !textEditing_ && PtInRect(&selRect_, pt)) {
+            // 更新已有标注图元的悬停命中态（涂抹打码时不触发移动光标，保持专心连续涂抹）
+            const bool paintingMask = (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur) && maskBrushMode_;
+            if (!paintingMask && hoverBtnIdx_ < 0 && hoverSlider_ == ActiveSlider::None && !textEditing_ && PtInRect(&selRect_, pt)) {
                 hoverItem_ = doc_.hitTest(D2D1::Point2F((float)pt.x, (float)pt.y));
             } else {
                 hoverItem_ = -1;
@@ -2746,7 +2831,9 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 draftItem_.end   = D2D1::Point2F(c.x + defR, c.y + defR);
                 span = defR * 2.0f;
             }
-            if (span >= 3.0f || draftItem_.points.size() >= 2) {
+            bool isMaskBrushDraft = (draftItem_.type == ToolType::Mosaic || draftItem_.type == ToolType::Blur) &&
+                                    !draftItem_.points.empty();
+            if (span >= 3.0f || draftItem_.points.size() >= 2 || isMaskBrushDraft) {
                 doc_.pushUndoSnapshot();
                 selectedItem_ = doc_.add(std::move(draftItem_));
             }
@@ -2916,12 +3003,19 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             return 0;
         }
-        if (!hasSelection_ && wp == 'C' && !ctrl) {
+        // 取色放大镜显示期间：按 Shift 一键切换 HEX / RGB 格式，按 C 复制当前格式色值
+        const bool magVisible = !hasSelection_ || dragMode_ == DragMode::NewSelection || dragMode_ == DragMode::ResizeSelection;
+        if (magVisible && wp == VK_SHIFT && ((lp & 0x40000000) == 0)) {
+            colorPickerRgb_ = !colorPickerRgb_;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (magVisible && wp == 'C' && !ctrl) {
             uint32_t px = screenImg_.pixelAt(lastMousePt_.x, lastMousePt_.y);
             int b = px & 0xFF, g = (px >> 8) & 0xFF, r = (px >> 16) & 0xFF;
             wchar_t buf[64]{};
-            if (shift) swprintf_s(buf, L"rgb(%d, %d, %d)", r, g, b);
-            else       swprintf_s(buf, L"#%02X%02X%02X", r, g, b);
+            if (colorPickerRgb_) swprintf_s(buf, L"rgb(%d, %d, %d)", r, g, b);
+            else                 swprintf_s(buf, L"#%02X%02X%02X", r, g, b);
             copyTextToClipboard(hwnd_, buf);
             wchar_t tbuf[96]{};
             swprintf_s(tbuf, tr(StrId::ToastCopiedFmt), buf);
