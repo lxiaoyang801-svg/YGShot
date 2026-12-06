@@ -8,10 +8,11 @@ namespace {
 
 constexpr wchar_t kPanelClass[] = L"YGShot_OcrPanel";
 enum : UINT {
-    IDC_OCR_EDIT  = 4001,
-    IDC_OCR_COPY  = 4002,
-    IDC_OCR_TABLE = 4003,
-    IDC_OCR_MD    = 4004,
+    IDC_OCR_EDIT      = 4001,
+    IDC_OCR_COPY      = 4002,
+    IDC_OCR_TABLE     = 4003,
+    IDC_OCR_MD        = 4004,
+    IDC_OCR_BILINGUAL = 4005,
 };
 
 struct PanelState {
@@ -22,6 +23,7 @@ struct PanelState {
     HWND btnCopy = nullptr;
     HWND btnTable = nullptr;
     HWND btnMd = nullptr;
+    HWND btnBilingual = nullptr;
     HFONT font = nullptr;
     HBRUSH whiteBrush = nullptr;
 
@@ -32,6 +34,7 @@ struct PanelState {
     int tablePx = 0;   // 表格所有列合计像素宽
 
     std::wstring plainText;
+    std::wstring bilingualText;
     std::wstring tabText;
     std::wstring mdText;
     std::wstring statusText;
@@ -154,11 +157,12 @@ void layoutPanel(PanelState* st) {
     int by = h - barH + (barH - bh) / 2;
     int gap = px(st, 8.0f);
 
-    int copyW = px(st, 78.0f);
-    int tblW  = px(st, st->isTranslateMode ? 84.0f : 66.0f);
-    int mdW   = px(st, 92.0f);
+    int copyW = px(st, 74.0f);
+    int tblW  = px(st, 62.0f);
+    int mdW   = px(st, 88.0f);
+    int biW   = px(st, 78.0f);
 
-    HDWP hdwp = BeginDeferWindowPos(4);
+    HDWP hdwp = BeginDeferWindowPos(5);
     auto placeChild = [&](HWND child, int x, int y, int cw, int ch) {
         if (!child) return;
         const UINT fl = SWP_NOZORDER | SWP_NOACTIVATE;
@@ -174,11 +178,15 @@ void layoutPanel(PanelState* st) {
     int rx = w - padX;
     rx -= copyW;
     placeChild(st->btnCopy, rx, by, copyW, bh);
-    if (st->btnTable) {
+    if (st->btnBilingual && IsWindowVisible(st->btnBilingual)) {
+        rx -= gap + biW;
+        placeChild(st->btnBilingual, rx, by, biW, bh);
+    }
+    if (st->btnTable && IsWindowVisible(st->btnTable)) {
         rx -= gap + tblW;
         placeChild(st->btnTable, rx, by, tblW, bh);
     }
-    if (st->btnMd) {
+    if (st->btnMd && IsWindowVisible(st->btnMd)) {
         rx -= gap + mdW;
         placeChild(st->btnMd, rx, by, mdW, bh);
     }
@@ -315,7 +323,7 @@ void rebuildEditControl(PanelState* st, const wchar_t* overrideText = nullptr) {
     }
 
     DWORD style = WS_CHILD | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL;
-    if (!st->isTranslateMode && st->asTable) {
+    if (st->asTable) {
         style |= WS_HSCROLL | ES_AUTOHSCROLL;
     }
 
@@ -332,7 +340,7 @@ void rebuildEditControl(PanelState* st, const wchar_t* overrideText = nullptr) {
 
     SendMessageW(st->edit, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), FALSE);
     SendMessageW(st->edit, EM_SETLIMITTEXT, 0, 0);
-    if (!st->isTranslateMode && st->asTable) {
+    if (st->asTable) {
         applyTableTabStops(st);
     } else {
         st->tablePx = 0;
@@ -341,9 +349,9 @@ void rebuildEditControl(PanelState* st, const wchar_t* overrideText = nullptr) {
     if (overrideText) {
         SetWindowTextW(st->edit, overrideText);
     } else {
-        const std::wstring& content = st->isTranslateMode
-            ? (st->asBilingual ? st->tabText : st->plainText)
-            : ((!st->asTable) ? st->plainText : (st->asMd ? st->mdText : st->tabText));
+        const std::wstring& content = st->asTable
+            ? (st->asMd ? st->mdText : st->tabText)
+            : ((st->isTranslateMode && st->asBilingual) ? st->bilingualText : st->plainText);
         SetWindowTextW(st->edit, content.c_str());
     }
     layoutPanel(st);
@@ -377,9 +385,10 @@ void paintPanel(PanelState* st, HWND hwnd) {
         HGDIOBJ old = SelectObject(dc, st->font);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(110, 118, 129));
-        int rightReserve = px(st, 10.0f) + px(st, 78.0f) + px(st, 12.0f);
-        if (st->btnTable && IsWindowVisible(st->btnTable)) rightReserve += px(st, st->isTranslateMode ? 84.0f : 66.0f) + px(st, 8.0f);
-        if (st->btnMd && IsWindowVisible(st->btnMd)) rightReserve += px(st, 92.0f) + px(st, 8.0f);
+        int rightReserve = px(st, 10.0f) + px(st, 74.0f) + px(st, 12.0f);
+        if (st->btnBilingual && IsWindowVisible(st->btnBilingual)) rightReserve += px(st, 78.0f) + px(st, 8.0f);
+        if (st->btnTable && IsWindowVisible(st->btnTable)) rightReserve += px(st, 62.0f) + px(st, 8.0f);
+        if (st->btnMd && IsWindowVisible(st->btnMd)) rightReserve += px(st, 88.0f) + px(st, 8.0f);
         RECT tr{ px(st, 12.0f), bar.top, std::max<LONG>(px(st, 12.0f), rc.right - rightReserve), bar.bottom };
         DrawTextW(dc, st->statusText.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         SelectObject(dc, old);
@@ -454,26 +463,38 @@ LRESULT CALLBACK panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case IDC_OCR_TABLE:
-        case IDC_OCR_MD: {
-            if (st->isTranslateMode) {
-                st->asBilingual = (SendMessageW(st->btnTable, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        case IDC_OCR_MD:
+        case IDC_OCR_BILINGUAL: {
+            const UINT cmd = LOWORD(wp);
+            if (cmd == IDC_OCR_BILINGUAL) {
+                st->asBilingual = (SendMessageW(st->btnBilingual, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 gLastBilingualPref = st->asBilingual;
+                if (st->asBilingual && st->asTable) {
+                    st->asTable = false;
+                    SendMessageW(st->btnTable, BM_SETCHECK, BST_UNCHECKED, 0);
+                    ShowWindow(st->btnMd, SW_HIDE);
+                }
             } else {
                 st->asTable = (SendMessageW(st->btnTable, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 st->asMd    = (SendMessageW(st->btnMd, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 gLastMdPref = st->asMd;
+                if (st->asTable && st->isTranslateMode && st->asBilingual) {
+                    st->asBilingual = false;
+                    gLastBilingualPref = false;
+                    if (st->btnBilingual) SendMessageW(st->btnBilingual, BM_SETCHECK, BST_UNCHECKED, 0);
+                }
                 ShowWindow(st->btnMd, st->asTable ? SW_SHOW : SW_HIDE);
                 if (st->asTable && st->asMd && st->mdText.empty()) {
                     st->mdText = buildMarkdownTable(st->tabText);
                 }
             }
             rebuildEditControl(st);
-            if (!st->isTranslateMode) {
-                st->wantW = (st->asTable && st->tablePx > 0)
-                    ? std::min(st->tablePx + px(st, 10.0f) + GetSystemMetrics(SM_CXVSCROLL) + px(st, 16.0f), px(st, 680.0f))
-                    : 0;
-                panelMove(st, false);
-            }
+            int baseW = st->isTranslateMode ? px(st, 440.0f) : 0;
+            int minBarW = (st->isTranslateMode && st->hasTable) ? px(st, 480.0f) : baseW;
+            st->wantW = (st->asTable && st->tablePx > 0)
+                ? std::max(minBarW, std::min(st->tablePx + px(st, 10.0f) + GetSystemMetrics(SM_CXVSCROLL) + px(st, 16.0f), px(st, 720.0f)))
+                : minBarW;
+            panelMove(st, false);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -567,17 +588,21 @@ PanelState* ensurePanel(HINSTANCE hInst, HWND owner, RECT anchorRectScreen,
         st->btnCopy = CreateWindowExW(
             0, L"BUTTON", tr(StrId::OcrBtnCopy),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-            0, 0, 78, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_OCR_COPY)), hInst, nullptr);
-        st->btnTable = CreateWindowExW(
-            0, L"BUTTON", isTranslateMode ? tr(StrId::OcrBtnBilingual) : tr(StrId::OcrBtnTable),
+            0, 0, 74, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_OCR_COPY)), hInst, nullptr);
+        st->btnBilingual = CreateWindowExW(
+            0, L"BUTTON", tr(StrId::OcrBtnBilingual),
             WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX | BS_PUSHLIKE,
-            0, 0, 66, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_OCR_TABLE)), hInst, nullptr);
+            0, 0, 78, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_OCR_BILINGUAL)), hInst, nullptr);
+        st->btnTable = CreateWindowExW(
+            0, L"BUTTON", tr(StrId::OcrBtnTable),
+            WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX | BS_PUSHLIKE,
+            0, 0, 62, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_OCR_TABLE)), hInst, nullptr);
         st->btnMd = CreateWindowExW(
             0, L"BUTTON", L"Markdown",
             WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX | BS_PUSHLIKE,
-            0, 0, 92, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_OCR_MD)), hInst, nullptr);
+            0, 0, 88, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_OCR_MD)), hInst, nullptr);
 
-        for (HWND c : { st->btnCopy, st->btnTable, st->btnMd }) {
+        for (HWND c : { st->btnCopy, st->btnBilingual, st->btnTable, st->btnMd }) {
             if (c) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), FALSE);
         }
         return st;
@@ -587,8 +612,9 @@ PanelState* ensurePanel(HINSTANCE hInst, HWND owner, RECT anchorRectScreen,
     st->anchorRect = anchorRectScreen;
     st->onCopied = std::move(onCopied);
     if (st->btnCopy) SetWindowTextW(st->btnCopy, tr(StrId::OcrBtnCopy));
+    if (st->btnBilingual) SetWindowTextW(st->btnBilingual, tr(StrId::OcrBtnBilingual));
+    if (st->btnTable) SetWindowTextW(st->btnTable, tr(StrId::OcrBtnTable));
     st->isTranslateMode = isTranslateMode;
-    if (st->btnTable) SetWindowTextW(st->btnTable, isTranslateMode ? tr(StrId::OcrBtnBilingual) : tr(StrId::OcrBtnTable));
     return st;
 }
 
@@ -626,10 +652,12 @@ void placeOcrPanelForRect(HINSTANCE hInst, HWND owner, RECT anchorRectScreen,
     if (!wasOpen) {
         st->wantW = isTranslateMode ? px(st, 420.0f) : 0;
         st->plainText.clear();
+        st->bilingualText.clear();
         st->tabText.clear();
         st->mdText.clear();
         st->hasTable = false;
         st->asTable = false;
+        ShowWindow(st->btnBilingual, SW_HIDE);
         ShowWindow(st->btnTable, SW_HIDE);
         ShowWindow(st->btnMd, SW_HIDE);
         rebuildEditControl(st, L"");
@@ -652,11 +680,14 @@ void showOcrResultPanel(HINSTANCE hInst, HWND owner, const OcrResult& res, RECT 
 
     st->loading = false;
     st->plainText = res.plainText;
+    st->bilingualText.clear();
     st->tabText = res.tableText;
     st->mdText.clear();
     st->hasTable = res.ok && res.isTable && !res.tableText.empty();
     st->asTable = st->hasTable;
     st->asMd = st->hasTable ? gLastMdPref : false;
+    st->asBilingual = false;
+    ShowWindow(st->btnBilingual, SW_HIDE);
 
     if (!res.ok) {
         st->statusText = tr(StrId::OcrStatusFail);
@@ -708,17 +739,21 @@ void showTranslateResultPanel(HINSTANCE hInst, HWND owner,
                               size_t lineCount, double totalMs,
                               RECT anchorRectScreen,
                               bool autoCloseOnBlur,
-                              std::function<void()> onCopied) {
+                              std::function<void()> onCopied,
+                              const std::wstring& translatedTableText) {
     PanelState* st = ensurePanel(hInst, owner, anchorRectScreen, true, autoCloseOnBlur, std::move(onCopied));
     if (!st) return;
 
     st->loading = false;
     st->plainText = translatedText;
-    st->tabText = bilingualText;
+    st->bilingualText = bilingualText;
+    st->tabText = translatedTableText;
     st->mdText.clear();
-    st->hasTable = false;
-    st->asTable = false;
+    st->hasTable = (lineCount > 0 && !translatedTableText.empty());
     st->asBilingual = gLastBilingualPref;
+    // 若识别为表格且用户当前未开启双语对照，默认展示译文表格（与 OCR 侧边栏体验 100% 对齐）
+    st->asTable = (st->hasTable && !st->asBilingual);
+    st->asMd = st->asTable ? gLastMdPref : false;
 
     if (lineCount == 0 && translatedText.empty()) {
         st->statusText = tr(StrId::ErrNoTransText);
@@ -726,23 +761,37 @@ void showTranslateResultPanel(HINSTANCE hInst, HWND owner,
         st->statusText = tr(StrId::OcrStatusTransNotReady);
     } else {
         const wchar_t* dirLabel = (_wcsicmp(direction.c_str(), L"zh-en") == 0) ? tr(StrId::OcrDirZhEn) : tr(StrId::OcrDirEnZh);
-        wchar_t status[128]{};
+        wchar_t status[160]{};
         swprintf_s(status, tr(StrId::OcrTransStatusFmt), dirLabel, lineCount, totalMs);
         st->statusText = status;
+        if (st->hasTable) st->statusText += tr(StrId::OcrStatusTableSuffix);
     }
 
-    ShowWindow(st->btnMd, SW_HIDE);
     if (lineCount > 0) {
+        ShowWindow(st->btnBilingual, SW_SHOW);
+        SendMessageW(st->btnBilingual, BM_SETCHECK, st->asBilingual ? BST_CHECKED : BST_UNCHECKED, 0);
+    } else {
+        ShowWindow(st->btnBilingual, SW_HIDE);
+    }
+
+    if (st->hasTable) {
         ShowWindow(st->btnTable, SW_SHOW);
-        SendMessageW(st->btnTable, BM_SETCHECK, st->asBilingual ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(st->btnTable, BM_SETCHECK, st->asTable ? BST_CHECKED : BST_UNCHECKED, 0);
+        ShowWindow(st->btnMd, st->asTable ? SW_SHOW : SW_HIDE);
+        SendMessageW(st->btnMd, BM_SETCHECK, st->asMd ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (st->asTable && st->asMd) st->mdText = buildMarkdownTable(st->tabText);
     } else {
         ShowWindow(st->btnTable, SW_HIDE);
+        ShowWindow(st->btnMd, SW_HIDE);
     }
 
     rebuildEditControl(st, nullptr);
     if (st->btnCopy) EnableWindow(st->btnCopy, (lineCount > 0 && !st->plainText.empty()) ? TRUE : FALSE);
 
-    st->wantW = px(st, 440.0f);
+    int minW = st->hasTable ? px(st, 480.0f) : px(st, 440.0f);
+    st->wantW = (st->asTable && st->tablePx > 0)
+        ? std::max(minW, std::min(st->tablePx + px(st, 10.0f) + GetSystemMetrics(SM_CXVSCROLL) + px(st, 16.0f), px(st, 720.0f)))
+        : minW;
     panelMove(st, autoCloseOnBlur);
     if (autoCloseOnBlur) SetForegroundWindow(st->hwnd);
 }
@@ -754,10 +803,81 @@ void showTranslateResultPanel(HINSTANCE hInst, HWND owner,
                               size_t lineCount, double totalMs,
                               POINT anchorScreen,
                               bool autoCloseOnBlur,
-                              std::function<void()> onCopied) {
+                              std::function<void()> onCopied,
+                              const std::wstring& translatedTableText) {
     showTranslateResultPanel(hInst, owner, direction, translatedText, bilingualText,
                              lineCount, totalMs, rectFromAnchorPoint(anchorScreen),
-                             autoCloseOnBlur, std::move(onCopied));
+                             autoCloseOnBlur, std::move(onCopied), translatedTableText);
+}
+
+std::vector<std::wstring> extractTsvNonEmptyCells(const std::wstring& tsv) {
+    std::vector<std::wstring> cells;
+    if (tsv.empty()) return cells;
+    const size_t n = tsv.size();
+    size_t p = 0;
+    while (p < n) {
+        size_t q = p;
+        while (q < n && tsv[q] != L'\t' && tsv[q] != L'\r' && tsv[q] != L'\n') ++q;
+        if (q > p) {
+            std::wstring cell = tsv.substr(p, q - p);
+            bool hasNonSpace = false;
+            for (wchar_t ch : cell) {
+                if (ch != L' ' && ch != L'\u3000') { hasNonSpace = true; break; }
+            }
+            if (hasNonSpace) cells.push_back(std::move(cell));
+        }
+        p = q;
+        if (p < n && tsv[p] == L'\t') {
+            ++p;
+        } else {
+            while (p < n && (tsv[p] == L'\r' || tsv[p] == L'\n')) ++p;
+        }
+    }
+    return cells;
+}
+
+std::wstring rebuildTsvWithTranslatedCells(const std::wstring& srcTsv,
+                                           const std::vector<std::wstring>& translatedCells) {
+    if (srcTsv.empty()) return {};
+    std::wstring out;
+    out.reserve(srcTsv.size() * 2);
+    const size_t n = srcTsv.size();
+    size_t p = 0;
+    size_t cellIdx = 0;
+    while (p < n) {
+        size_t q = p;
+        while (q < n && srcTsv[q] != L'\t' && srcTsv[q] != L'\r' && srcTsv[q] != L'\n') ++q;
+        if (q > p) {
+            std::wstring cell = srcTsv.substr(p, q - p);
+            bool hasNonSpace = false;
+            for (wchar_t ch : cell) {
+                if (ch != L' ' && ch != L'\u3000') { hasNonSpace = true; break; }
+            }
+            if (hasNonSpace && cellIdx < translatedCells.size()) {
+                // 清理译文中偶发的制表符/换行，保证严格单格对齐
+                for (wchar_t ch : translatedCells[cellIdx]) {
+                    if (ch == L'\t' || ch == L'\r' || ch == L'\n') out.push_back(L' ');
+                    else out.push_back(ch);
+                }
+                ++cellIdx;
+            } else {
+                out += cell;
+            }
+        }
+        p = q;
+        if (p < n && srcTsv[p] == L'\t') {
+            out.push_back(L'\t');
+            ++p;
+        } else {
+            bool hadNl = false;
+            while (p < n && (srcTsv[p] == L'\r' || srcTsv[p] == L'\n')) {
+                hadNl = true;
+                ++p;
+            }
+            if (hadNl && p < n) out += L"\r\n";
+        }
+    }
+    return out;
 }
 
 } // namespace yg

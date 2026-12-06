@@ -159,11 +159,11 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     { L"取消", L"取消", L"Cancel", L"キャンセル", L"취소", L"Annuler", L"Abbrechen", L"Cancelar" },
 
     // ToolGroupShape
-    { L"形状 (矩形 / 椭圆 / 直线 / 箭头)", L"形狀 (矩形 / 橢圓 / 直線 / 箭頭)", L"Shapes (Rect / Ellipse / Line / Arrow)", L"図形 (四角 / 楕円 / 直線 / 矢印)", L"도형 (사각형 / 타원 / 직선 / 화살표)", L"Formes (Rect / Ellipse / Ligne / Flèche)", L"Formen (Rechteck / Ellipse / Linie / Pfeil)", L"Formas (Rect / Elipse / Línea / Flecha)" },
+    { L"形状 (矩形 / 椭圆 / 三角形 / 直线 / 箭头 / 距离 / 角度)", L"形狀 (矩形 / 橢圓 / 三角形 / 直線 / 箭頭 / 距離 / 角度)", L"Shapes (Rect / Ellipse / Triangle / Line / Arrow / Distance / Angle)", L"図形 (四角 / 楕円 / 三角 / 直線 / 矢印 / 距離 / 角度)", L"도형 (사각형 / 타원 / 삼각형 / 직선 / 화살표 / 거리 / 각도)", L"Formes (Rect / Ellipse / Triangle / Ligne / Flèche / Distance / Angle)", L"Formen (Rechteck / Ellipse / Dreieck / Linie / Pfeil / Distanz / Winkel)", L"Formas (Rect / Elipse / Triángulo / Línea / Flecha / Distancia / Ángulo)" },
     // ToolGroupBrush
     { L"画笔 (画笔 / 荧光笔)", L"畫筆 (畫筆 / 螢光筆)", L"Brush (Pen / Highlighter)", L"ブラシ (ペン / マーカー)", L"브러시 (펜 / 형광펜)", L"Pinceau (Stylo / Surligneur)", L"Pinsel (Stift / Textmarker)", L"Pincel (Pluma / Resaltador)" },
     // ToolGroupMask
-    { L"遮挡 (马赛克 / 高斯模糊)", L"遮擋 (馬賽克 / 高斯模糊)", L"Redact (Mosaic / Gaussian Blur)", L"隠し (モザイク / ぼかし)", L"가리기 (모자이크 / 흐리게)", L"Masquer (Mosaïque / Flou)", L"Verdecken (Mosaik / Weichzeichnen)", L"Ocultar (Mosaico / Desenfoque)" },
+    { L"遮挡 (马赛克 / 高斯模糊 / 智能橡皮擦)", L"遮擋 (馬賽克 / 高斯模糊 / 智慧橡皮擦)", L"Redact (Mosaic / Blur / Smart Eraser)", L"隠し (モザイク / ぼかし / 消しゴム)", L"가리기 (모자이크 / 흐리게 / 스마트 지우개)", L"Masquer (Mosaïque / Flou / Gomme)", L"Verdecken (Mosaik / Weichzeichnen / Radierer)", L"Ocultar (Mosaico / Desenfoque / Borrador)" },
     // ToolMagnifier
     { L"放大镜", L"放大鏡", L"Magnifier", L"拡大鏡", L"돋보기", L"Loupe", L"Lupe", L"Lupa" },
     // ToolStep
@@ -323,7 +323,7 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     // PresPass
     { L"鼠标穿透开关", L"滑鼠穿透開關", L"Click-Through Toggle", L"クリック透過切替", L"마우스 통과 전환", L"Clic traversant", L"Durchklicken umschalten", L"Clic transparente" },
     // PresLaser
-    { L"激光笔", L"雷射筆", L"Laser Pointer", L"レーザーポインター", L"레이저 포인터", L"Pointeur laser", L"Laserpointer", L"Puntero láser" },
+    { L"激光笔开关", L"雷射筆開關", L"Laser Pointer Toggle", L"レーザー切替", L"레이저 포인터 전환", L"Pointeur laser", L"Laserpointer umschalten", L"Puntero láser" },
     // PresMagnifier
     { L"放大镜 (可拖动与调节倍率)", L"放大鏡 (可拖曳與調整倍率)", L"Magnifier (Drag & Zoom)", L"拡大鏡 (ドラッグ＆倍率調整)", L"돋보기 (드래그 및 배율 조절)", L"Loupe (Glisser et zoomer)", L"Lupe (Ziehen & Zoomen)", L"Lupa (Arrastrar y zoom)" },
     // PresStep
@@ -412,7 +412,7 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     // ScrollStatusAuto
     { L"自动滚动中...", L"自動捲動中...", L"Auto-scrolling...", L"自動スクロール中...", L"자동 스크롤 중...", L"Défilement auto...", L"Auto-Scroll...", L"Desplazamiento auto..." },
     // ScrollStatusManual
-    { L"向下滚动页面...", L"向下捲動頁面...", L"Scroll down the page...", L"下にスクロールしてください...", L"페이지를 아래로 스크롤하세요...", L"Faites défiler vers le bas...", L"Nach unten scrollen...", L"Desplace hacia abajo..." },
+    { L"上下滚动页面...", L"上下捲動頁面...", L"Scroll up/down the page...", L"上下にスクロールしてください...", L"페이지를 위아래로 스크롤하세요...", L"Faites défiler la page...", L"Hoch-/Runterscrollen...", L"Desplace arriba/abajo..." },
     // ScrollStatusAutoSuffix
     { L" · 自动", L" · 自動", L" · Auto", L" · 自動", L" · 자동", L" · Auto", L" · Auto", L" · Auto" },
     // GlyphScrollAuto
@@ -440,8 +440,90 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     { L"画笔涂抹", L"畫筆塗抹", L"Brush Paint", L"ブラシ塗り", L"브러시 칠하기", L"Pinceau", L"Pinsel", L"Pincel" },
     // ToolMaskRect
     { L"矩形框选", L"矩形框選", L"Rectangle Area", L"矩形選択", L"사각형 영역", L"Zone rectangulaire", L"Rechteck", L"Rectángulo" },
+    // ToolMagCircle
+    { L"圆形放大镜", L"圓形放大鏡", L"Circle Magnifier", L"円形拡大鏡", L"원형 돋보기", L"Loupe circulaire", L"Kreis-Lupe", L"Lupa circular" },
+    // ToolMagRect
+    { L"方形放大镜", L"方形放大鏡", L"Rectangle Magnifier", L"矩形拡大鏡", L"사각형 돋보기", L"Loupe rectangulaire", L"Rechteck-Lupe", L"Lupa rectangular" },
+    // ToolTriangle
+    { L"三角形", L"三角形", L"Triangle", L"三角形", L"삼각형", L"Triangle", L"Dreieck", L"Triángulo" },
+    // ToolDistance
+    { L"距离测量", L"距離測量", L"Distance Measure", L"距離測定", L"거리 측정", L"Mesure de distance", L"Abstandsmessung", L"Medición de distancia" },
+    // DistAuto
+    { L"自动", L"自動", L"Auto", L"自動", L"자동", L"Auto", L"Auto", L"Auto" },
+    // DistDec0
+    { L"整数", L"整數", L"Integer", L"整数", L"정수", L"Entier", L"Ganzzahl", L"Entero" },
+    // DistDec1
+    { L"1 位小数", L"1 位小數", L"1 Decimal", L"小数1位", L"소수 1자리", L"1 décimale", L"1 Dezimalstelle", L"1 decimal" },
+    // DistDec2
+    { L"2 位小数", L"2 位小數", L"2 Decimals", L"小数2位", L"소수 2자리", L"2 décimales", L"2 Dezimalstellen", L"2 decimales" },
+    // DistDec3
+    { L"3 位小数", L"3 位小數", L"3 Decimals", L"小数3位", L"소수 3자리", L"3 décimales", L"3 Dezimalstellen", L"3 decimales" },
+    // DistMoreUnits
+    { L"更多单位 (px / pt / in / ft / μm)", L"更多單位 (px / pt / in / ft / μm)", L"More units (px / pt / in / ft / μm)", L"その他の単位 (px / pt / in / ft / μm)", L"추가 단위 (px / pt / in / ft / μm)", L"Plus d'unités (px / pt / in / ft / μm)", L"Weitere Einheiten (px / pt / in / ft / μm)", L"Más unidades (px / pt / in / ft / μm)" },
+    // DistCustomTip
+    { L"点击填写自定义数值（双击距离标注也可修改）", L"點擊填寫自訂數值（雙擊距離標註也可修改）", L"Click to enter custom value (or double-click measure)", L"クリックでカスタム値を入力（ダブルクリック可）", L"클릭하여 사용자 값 입력 (더블클릭 가능)", L"Cliquer pour saisir une valeur personnalisée", L"Klicken für eigenen Wert (oder Doppelklick)", L"Clic para valor personalizado (o doble clic)" },
+    // DistDecTip
+    { L"小数位数", L"小數位數", L"Decimal Places", L"小数点以下桁数", L"소수 자릿수", L"Décimales", L"Nachkommastellen", L"Decimales" },
+    // DistInputTitle
+    { L"设置距离数值", L"設定距離數值", L"Set Distance Value", L"距離の数値を設定", L"거리 값 설정", L"Définir la distance", L"Distanzwert festlegen", L"Establecer valor de distancia" },
+    // DistInputHint
+    { L"输入数字（留空则恢复自动测量）：", L"輸入數字（留空則恢復自動測量）：", L"Enter a number (leave blank for auto):", L"数値を入力（空欄で自動計算に戻す）：", L"숫자 입력 (비우면 자동 측정):", L"Saisir un nombre (vide = auto) :", L"Zahl eingeben (leer = automatisch):", L"Ingrese un número (vacío = automático):" },
     // MagColorHint
     { L"C 复制 · Shift 切换", L"C 複製 · Shift 切換", L"C Copy · Shift Switch", L"C コピー · Shift 切替", L"C 복사 · Shift 전환", L"C Copier · Maj Basculer", L"C Kopieren · Shift Wechseln", L"C Copiar · Shift Cambiar" },
+    // OptHkCanvasPass
+    { L"画布鼠标穿透", L"畫布滑鼠穿透", L"Canvas Click-Through", L"キャンバス透過切替", L"캔버스 마우스 통과", L"Clic traversant du tableau", L"Leinwand-Durchklicken", L"Clic transparente del lienzo" },
+    // OptHkCanvasPassDesc
+    { L"演示画布开启时一键切换鼠标穿透与标注状态（默认 Tab）", L"簡報畫布開啟時一鍵切換滑鼠穿透與標註狀態（預設 Tab）", L"Toggle click-through while canvas is active (default: Tab)", L"キャンバス起動中にクリック透過と描画を切替（既定 Tab）", L"캔버스 활성화 시 마우스 통과와 필기 전환 (기본 Tab)", L"Basculer le clic traversant sur le tableau (défaut : Tab)", L"Durchklicken auf aktiver Leinwand umschalten (Standard: Tab)", L"Alternar clic transparente en lienzo activo (por defecto: Tab)" },
+    // ToolAngle
+    { L"角度测量", L"角度測量", L"Angle Measure", L"角度測定", L"각도 측정", L"Mesure d'angle", L"Winkelmessung", L"Medición de ángulo" },
+    // AngleRange360
+    { L"360° 完整角模式", L"360° 完整角模式", L"360° Full Angle", L"360° フル角度", L"360° 전체 각도", L"Angle complet 360°", L"360°-Vollwinkel", L"Ángulo completo 360°" },
+    // AngleRange180
+    { L"180° 劣角模式", L"180° 劣角模式", L"180° Minor Angle", L"180° 内角モード", L"180° 내각 모드", L"Angle 180°", L"180°-Winkel", L"Ángulo 180°" },
+    // AngleUnitDeg
+    { L"角度单位：度 (°)", L"角度單位：度 (°)", L"Unit: Degree (°)", L"単位：度 (°)", L"단위: 도 (°)", L"Unité : degré (°)", L"Einheit: Grad (°)", L"Unidad: grados (°)" },
+    // AngleUnitRad
+    { L"角度单位：弧度 (rad)", L"角度單位：弧度 (rad)", L"Unit: Radian (rad)", L"単位：ラジアン (rad)", L"단위: 라디안 (rad)", L"Unité : radian (rad)", L"Einheit: Radiant (rad)", L"Unidad: radianes (rad)" },
+    // ToolWatermark
+    { L"水印", L"浮水印", L"Watermark", L"透かし", L"워터마크", L"Filigrane", L"Wasserzeichen", L"Marca de agua" },
+    // WatermarkTextTip
+    { L"点击直接修改水印文字", L"點擊直接修改浮水印文字", L"Click to edit watermark text", L"クリックして透かし文字を編集", L"클릭하여 워터마크 텍스트 편집", L"Cliquer pour modifier le filigrane", L"Klicken zum Bearbeiten des Wasserzeichens", L"Clic para editar el texto" },
+    // LblAngle
+    { L"角度", L"角度", L"Angle", L"角度", L"각도", L"Angle", L"Winkel", L"Ángulo" },
+    // LblOpacity
+    { L"透明", L"透明", L"Alpha", L"透明", L"투명", L"Opac.", L"Deck.", L"Opac." },
+    // WatermarkClear
+    { L"清除水印", L"清除浮水印", L"Clear Watermark", L"透かしをクリア", L"워터마크 지우기", L"Effacer le filigrane", L"Wasserzeichen löschen", L"Borrar marca" },
+    // KeyMouseLeft
+    { L"左键", L"左鍵", L"LMB", L"左クリック", L"좌클릭", L"ClicG", L"LMT", L"ClicIzq" },
+    // KeyMouseRight
+    { L"右键", L"右鍵", L"RMB", L"右クリック", L"우클릭", L"ClicD", L"RMT", L"ClicDer" },
+    // OptOcrDisplayMode
+    { L"OCR / 翻译结果显示方式", L"OCR / 翻譯結果顯示方式", L"OCR / Translation Display", L"OCR・翻訳の結果表示", L"OCR / 번역 결과 표시 방식", L"Affichage OCR / Traduction", L"OCR- / Übersetzungsanzeige", L"Vista de OCR / Traducción" },
+    // OptOcrDisplayModeDesc
+    { L"默认侧边面板展示；可切换为原图覆盖直接在图上划词复制与显示译文", L"預設側邊面板顯示；可切換為原圖覆蓋直接在圖上劃詞複製與顯示譯文", L"Side Panel by default; or Overlay to select text & view translation on image", L"既定はサイドパネル；画像上表示では直接テキスト選択や翻訳表示が可能", L"기본은 측면 패널; 원본 덮어쓰기로 이미지에서 바로 텍스트 선택 가능", L"Panneau latéral par défaut ou superposition directe sur l'image", L"Standardmäßig Seitenpanel oder direktes Overlay auf dem Bild", L"Panel lateral por defecto o superpuesto directamente en la imagen" },
+    // OcrModePanel
+    { L"侧边面板", L"側邊面板", L"Side Panel", L"サイドパネル", L"측면 패널", L"Panneau", L"Seitenpanel", L"Panel" },
+    // OcrModeOverlay
+    { L"原图覆盖", L"原圖覆蓋", L"Overlay", L"画像上表示", L"원본 덮어쓰기", L"Superposé", L"Overlay", L"Superpuesto" },
+    // OcrOvCopyAll
+    { L"复制文本", L"複製文字", L"Copy Text", L"テキストコピー", L"텍스트 복사", L"Copier", L"Kopieren", L"Copiar" },
+    // OcrOvShowTrans
+    { L"译文", L"譯文", L"Trans", L"訳文", L"번역", L"Trad", L"Übers", L"Trad" },
+    // OcrOvShowSrc
+    { L"原文", L"原文", L"Orig", L"原文", L"원문", L"Orig", L"Orig", L"Orig" },
+    // OcrOvFillSolid
+    { L"纯色", L"純色", L"Solid", L"塗り", L"단색", L"Uni", L"Farbe", L"Sólido" },
+    // OcrOvFillBlur
+    { L"模糊", L"模糊", L"Blur", L"ぼかし", L"흐림", L"Flou", L"Weich", L"Difum" },
+    // OcrOvToPanel
+    { L"侧边栏", L"側邊欄", L"Panel", L"パネル", L"패널", L"Panneau", L"Panel", L"Panel" },
+    // OcrOvOrigTitle
+    { L"原图对照", L"原圖對照", L"Original", L"元画像", L"원본 비교", L"Original", L"Original", L"Original" },
+    // ToastTransFallbackPanel
+    { L"版面较复杂，已自动在侧边栏显示译文", L"版面較複雜，已自動在側邊欄顯示譯文", L"Complex layout — showing translation in side panel", L"レイアウトが複雑なためサイドパネルに表示しました", L"레이아웃이 복잡하여 사이드 패널에 번역을 표시합니다", L"Mise en page complexe — traduction affichée dans le panneau", L"Komplexes Layout — Übersetzung im Seitenpanel", L"Diseño complejo — traducción mostrada en el panel lateral" },
+    // ToolSmartErase
+    { L"智能橡皮擦（抹除并填充背景）", L"智慧橡皮擦（抹除並填充背景）", L"Smart Eraser (Content-Aware Fill)", L"スマート消しゴム（背景補完消去）", L"스마트 지우개 (배경 채우기)", L"Gomme intelligente (Remplissage)", L"Smart-Radierer (Inhaltsbasiert)", L"Borrador inteligente (Relleno)" },
 };
 
 static_assert(std::size(kStrings) == static_cast<size_t>(StrId::Count), "kStrings must match StrId::Count");

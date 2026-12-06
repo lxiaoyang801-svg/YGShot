@@ -1,5 +1,6 @@
 #include "overlay.h"
 #include "lang.h"
+#include "settings.h"
 #include "overlay_pack.h"
 #include "ocr_worker.h"
 #include "ocr_panel.h"
@@ -14,6 +15,7 @@ namespace {
 
 constexpr UINT WM_OCR_DONE       = WM_APP + 201;
 constexpr UINT WM_TRANSLATE_DONE = WM_APP + 202;
+constexpr UINT WM_SMART_HIT      = WM_APP + 203;
 
 struct TranslatePanelPayload {
     bool ok = false;
@@ -22,10 +24,14 @@ struct TranslatePanelPayload {
     std::wstring ocrText;
     std::wstring translatedText;
     std::wstring bilingualText;
+    std::wstring translatedTableText;
     size_t lineCount = 0;
     double totalMs = 0.0;
+    OcrResult ocr;
+    std::vector<std::wstring> translatedParagraphs;
 };
 constexpr UINT_PTR kTimerCaret = 1;
+constexpr UINT_PTR kTimerHoverAnim = 2;
 constexpr wchar_t kOverlayClass[] = L"YGShot_OverlayWindow";
 constexpr uint32_t kPalette[7] = {
     0xEF4444, // 红
@@ -95,6 +101,12 @@ bool OverlayWindow::start(HINSTANCE hInst, HWND ownerMsgHwnd, OverlayCallbacks c
     hasSelection_ = false;
     selRect_ = {};
     hasHoverWin_ = false;
+    hoverChain_.clear();
+    hoverChainIdx_ = 0;
+    smartQuerySeq_ = 0;
+    hoverLevelManual_ = false;
+    animHoverRect_ = {};
+    hasAnimHover_ = false;
     dragMode_ = DragMode::None;
     resizeHandle_ = -1;
     doc_.clear();
@@ -102,6 +114,7 @@ bool OverlayWindow::start(HINSTANCE hInst, HWND ownerMsgHwnd, OverlayCallbacks c
     hasDraft_ = false;
     selectedItem_ = -1;
     hoverItem_ = -1;
+    pendingSelectIdx_ = -1;
     movedAnnotation_ = false;
     hoverBtnIdx_ = -1;
     subSliderTrack_ = {};
@@ -122,6 +135,23 @@ bool OverlayWindow::start(HINSTANCE hInst, HWND ownerMsgHwnd, OverlayCallbacks c
     ocrPanelSyncPending_ = false;
     lastOcrText_.clear();
     lastTransText_.clear();
+    ocrOverlay_.clear();
+    lastOcrCrop_.reset();
+    ocrOverlayReqMode_ = false;
+    transOverlayReqMode_ = false;
+    ocrOverlayDragging_ = false;
+    lastTransDir_.clear();
+    lastTransBilingual_.clear();
+    lastTransTable_.clear();
+    lastTransLineCount_ = 0;
+    lastTransMs_ = 0.0;
+    origPreviewVisible_ = false;
+    origPreviewCustomPos_ = false;
+    origPreviewDragging_ = false;
+    origPreviewCardRect_ = {};
+    origPreviewImgRect_ = {};
+    origPreviewCloseRect_ = {};
+    origPreviewCloseHover_ = false;
     textEditing_ = false;
     textBuf_.clear();
     imeCompStr_.clear();
@@ -187,6 +217,9 @@ bool OverlayWindow::start(HINSTANCE hInst, HWND ownerMsgHwnd, OverlayCallbacks c
     savedImc_ = ImmAssociateContext(hwnd_, nullptr);
     open_ = true;
 
+    // 启动后台三层智能选区会话（顶层/子 HWND + UIA + 视觉补盲）
+    smartSelector_.beginSession(virtualBounds_, &screenImg_, windows_, hwnd_, WM_SMART_HIT);
+
     POINT cursor{};
     GetCursorPos(&cursor);
     lastMousePt_ = POINT{ cursor.x - virtualBounds_.left, cursor.y - virtualBounds_.top };
@@ -206,13 +239,20 @@ bool OverlayWindow::start(HINSTANCE hInst, HWND ownerMsgHwnd, OverlayCallbacks c
 void OverlayWindow::close() {
     if (!open_) return;
     open_ = false;
+    smartSelector_.endSession();
     closeOcrResultPanel();
     commitTextEdit(false);
+    commitDistEdit(false);
+    commitWmTextEdit(false);
+    angleWaitingSecondArm_ = false;
+    angleDragHandle_ = -1;
+    hasDraft_ = false;
     // 保留 hwnd_ 与轻量 ID2D1HwndRenderTarget 以实现下次秒开，仅释放大图位图与会话内存
     screenBmp_.Reset();
     if (hwnd_) {
         if (GetCapture() == hwnd_) ReleaseCapture();
         KillTimer(hwnd_, kTimerCaret);
+        KillTimer(hwnd_, kTimerHoverAnim);
         if (savedImc_) {
             ImmAssociateContext(hwnd_, savedImc_);
             savedImc_ = nullptr;
@@ -246,6 +286,23 @@ void OverlayWindow::close() {
     ocrPanelSyncPending_ = false;
     lastOcrText_.clear();
     lastTransText_.clear();
+    ocrOverlay_.clear();
+    lastOcrCrop_.reset();
+    ocrOverlayReqMode_ = false;
+    transOverlayReqMode_ = false;
+    ocrOverlayDragging_ = false;
+    lastTransDir_.clear();
+    lastTransBilingual_.clear();
+    lastTransTable_.clear();
+    lastTransLineCount_ = 0;
+    lastTransMs_ = 0.0;
+    origPreviewVisible_ = false;
+    origPreviewCustomPos_ = false;
+    origPreviewDragging_ = false;
+    origPreviewCardRect_ = {};
+    origPreviewImgRect_ = {};
+    origPreviewCloseRect_ = {};
+    origPreviewCloseHover_ = false;
     textEditing_ = false;
     textBuf_.clear();
     imeCompStr_.clear();
@@ -323,19 +380,71 @@ void OverlayWindow::discardRenderTarget() {
     rt_.Reset();
 }
 
-void OverlayWindow::updateHoverWindow(POINT pt) {
-    hasHoverWin_ = false;
-    for (const auto& w : windows_) {
-        if (PtInRect(&w.rect, pt)) {
-            hoverWinRect_ = w.rect;
-            hasHoverWin_ = true;
-            return;
-        }
+void OverlayWindow::applyHoverTarget(const RECT& target, bool instant) {
+    hoverWinRect_ = target;
+    hasHoverWin_ = (rectW(target) > 0 && rectH(target) > 0);
+    if (!hasHoverWin_) {
+        hasAnimHover_ = false;
+        if (hwnd_) KillTimer(hwnd_, kTimerHoverAnim);
+        return;
     }
-    // 兜底：当前鼠标所在显示器全屏
-    POINT screenPt{ pt.x + virtualBounds_.left, pt.y + virtualBounds_.top };
-    hoverWinRect_ = getMonitorRectForPoint(screenPt, virtualBounds_);
-    hasHoverWin_ = true;
+    D2D1_RECT_F dst = D2D1::RectF(
+        static_cast<float>(target.left), static_cast<float>(target.top),
+        static_cast<float>(target.right), static_cast<float>(target.bottom));
+    if (instant || !hasAnimHover_) {
+        animHoverRect_ = dst;
+        hasAnimHover_ = true;
+        if (hwnd_) KillTimer(hwnd_, kTimerHoverAnim);
+    } else if (hwnd_) {
+        SetTimer(hwnd_, kTimerHoverAnim, 16, nullptr);
+    }
+}
+
+void OverlayWindow::stepHoverAnim() {
+    if (hasSelection_ || !hasHoverWin_ || !hasAnimHover_) {
+        if (hwnd_) KillTimer(hwnd_, kTimerHoverAnim);
+        return;
+    }
+    const float tl = static_cast<float>(hoverWinRect_.left);
+    const float tt = static_cast<float>(hoverWinRect_.top);
+    const float tr = static_cast<float>(hoverWinRect_.right);
+    const float tb = static_cast<float>(hoverWinRect_.bottom);
+    constexpr float kAlpha = 0.36f;
+    animHoverRect_.left   += (tl - animHoverRect_.left)   * kAlpha;
+    animHoverRect_.top    += (tt - animHoverRect_.top)    * kAlpha;
+    animHoverRect_.right  += (tr - animHoverRect_.right)  * kAlpha;
+    animHoverRect_.bottom += (tb - animHoverRect_.bottom) * kAlpha;
+
+    if (std::fabs(animHoverRect_.left - tl) < 0.6f &&
+        std::fabs(animHoverRect_.top - tt) < 0.6f &&
+        std::fabs(animHoverRect_.right - tr) < 0.6f &&
+        std::fabs(animHoverRect_.bottom - tb) < 0.6f) {
+        animHoverRect_ = D2D1::RectF(tl, tt, tr, tb);
+        if (hwnd_) KillTimer(hwnd_, kTimerHoverAnim);
+    }
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void OverlayWindow::cycleHoverLevel(int step) {
+    if (hasSelection_ || hoverChain_.size() <= 1) return;
+    int next = std::clamp(hoverChainIdx_ + step, 0, static_cast<int>(hoverChain_.size()) - 1);
+    if (next == hoverChainIdx_) return;
+    hoverChainIdx_ = next;
+    hoverLevelManual_ = true;
+    applyHoverTarget(hoverChain_[static_cast<size_t>(hoverChainIdx_)], false);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void OverlayWindow::updateHoverWindow(POINT pt) {
+    hoverLevelManual_ = false;
+    hoverChain_ = smartSelector_.queryAsync(pt, smartQuerySeq_);
+    hoverChainIdx_ = 0;
+    if (!hoverChain_.empty()) {
+        applyHoverTarget(hoverChain_[0], !hasAnimHover_);
+    } else {
+        POINT screenPt{ pt.x + virtualBounds_.left, pt.y + virtualBounds_.top };
+        applyHoverTarget(getMonitorRectForPoint(screenPt, virtualBounds_), !hasAnimHover_);
+    }
 }
 
 void OverlayWindow::clampSelection() {
@@ -389,7 +498,8 @@ void OverlayWindow::layoutToolbars(float dpi) {
         { ActionId::GroupMask,       tr(StrId::ToolGroupMask),     false },
         { ActionId::ToolMagnifier,   tr(StrId::ToolMagnifier),     false },
         { ActionId::ToolStep,        tr(StrId::ToolStep),          false },
-        { ActionId::ToolText,        tr(StrId::ToolText),          true  },
+        { ActionId::ToolText,        tr(StrId::ToolText),          false },
+        { ActionId::ToolWatermark,   tr(StrId::ToolWatermark),     true  },
         { ActionId::Undo,            tr(StrId::ToolUndo),          false },
         { ActionId::Redo,            tr(StrId::ToolRedo),          true  },
         { ActionId::Ocr,             tr(StrId::ToolOcr),           false },
@@ -423,6 +533,19 @@ void OverlayWindow::layoutToolbars(float dpi) {
                                            : (selectedIsText ? doc_.items()[selectedItem_].outline : activeOutline_);
     const bool showSub = (activeTool_ != ToolType::None || showTextStyle || hasSel);
     const bool showOutlineBar = showTextStyle && curOutlineOn;
+    const bool showDistBar = !showOutlineBar && !textEditing_ &&
+                             ((hasSel && selType == ToolType::Distance) ||
+                              (!hasSel && activeTool_ == ToolType::Distance));
+    const bool showAngleBar = !showOutlineBar && !showDistBar && !textEditing_ &&
+                              ((hasSel && selType == ToolType::Angle) ||
+                               (!hasSel && activeTool_ == ToolType::Angle));
+    const bool showWmBar = !showOutlineBar && !showDistBar && !showAngleBar && !textEditing_ &&
+                           (activeTool_ == ToolType::Watermark);
+    thirdBarIsDist_ = showDistBar;
+    thirdBarIsAngle_ = showAngleBar;
+    thirdBarIsWm_ = showWmBar;
+    wmAngleTrack_ = wmAngleHit_ = {};
+    wmOpacityTrack_ = wmOpacityHit_ = {};
     const float subH = 34.0f * dpi;
     const float rowGap = 6.0f * dpi;
     const float margin = 8.0f * dpi;
@@ -436,7 +559,7 @@ void OverlayWindow::layoutToolbars(float dpi) {
 
     float extraH = 0.0f;
     if (showSub) extraH += rowGap + subH;
-    if (showOutlineBar) extraH += rowGap + subH;
+    if (showOutlineBar || showDistBar || showAngleBar || showWmBar) extraH += rowGap + subH;
     float needH = barH + extraH;
 
     float by = static_cast<float>(selRect_.bottom) + margin;
@@ -473,35 +596,49 @@ void OverlayWindow::layoutToolbars(float dpi) {
         const ToolType effTool = showTextStyle ? ToolType::Text
                                                : (hasSel && activeTool_ == ToolType::None ? selType : activeTool_);
         const bool inShapeGroup = (effTool == ToolType::Rect || effTool == ToolType::Ellipse ||
-                                   effTool == ToolType::Line || effTool == ToolType::Arrow);
+                                   effTool == ToolType::Triangle || effTool == ToolType::Line ||
+                                   effTool == ToolType::Arrow || effTool == ToolType::Distance ||
+                                   effTool == ToolType::Angle);
         const bool inBrushGroup = (effTool == ToolType::Pen || effTool == ToolType::Highlighter);
-        const bool inMaskGroup  = (effTool == ToolType::Mosaic || effTool == ToolType::Blur);
+        const bool inMaskGroup  = (effTool == ToolType::Mosaic || effTool == ToolType::Blur || effTool == ToolType::SmartErase);
         const bool needColor = !inMaskGroup;
-        subSliderIsFont_ = showTextStyle;
+        subSliderIsFont_ = (showTextStyle || effTool == ToolType::Watermark);
         subSliderIsMask_ = inMaskGroup;
         subSliderIsZoom_ = (effTool == ToolType::Magnifier);
 
         std::vector<BarButton> tmp;
         float x = subPadX;
         if (inShapeGroup) {
-            tmp.push_back(BarButton{ ActionId::ToolRect,    D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolRect), 0 }); x += itemS + itemGap;
-            tmp.push_back(BarButton{ ActionId::ToolEllipse, D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolEllipse), 0 }); x += itemS + itemGap;
-            tmp.push_back(BarButton{ ActionId::ToolLine,    D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolLine), 0 }); x += itemS + itemGap;
-            tmp.push_back(BarButton{ ActionId::ToolArrow,   D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolArrow), 0 }); x += itemS;
+            tmp.push_back(BarButton{ ActionId::ToolRect,     D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolRect),     0 }); x += itemS + itemGap;
+            tmp.push_back(BarButton{ ActionId::ToolEllipse,  D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolEllipse),  0 }); x += itemS + itemGap;
+            tmp.push_back(BarButton{ ActionId::ToolTriangle, D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolTriangle), 0 }); x += itemS + itemGap;
+            tmp.push_back(BarButton{ ActionId::ToolLine,     D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolLine),     0 }); x += itemS + itemGap;
+            tmp.push_back(BarButton{ ActionId::ToolArrow,    D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolArrow),    0 }); x += itemS + itemGap;
+            tmp.push_back(BarButton{ ActionId::ToolDistance, D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolDistance), 0 }); x += itemS + itemGap;
+            tmp.push_back(BarButton{ ActionId::ToolAngle,    D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolAngle),    0 }); x += itemS;
         } else if (inBrushGroup) {
             tmp.push_back(BarButton{ ActionId::ToolPen,         D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolPen),         0 }); x += itemS + itemGap;
             tmp.push_back(BarButton{ ActionId::ToolHighlighter, D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolHighlighter), 0 }); x += itemS;
         } else if (inMaskGroup) {
-            tmp.push_back(BarButton{ ActionId::ToolMosaic, D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolMosaic),    0 }); x += itemS + itemGap;
-            tmp.push_back(BarButton{ ActionId::ToolBlur,   D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolBlur),      0 }); x += itemS + groupGap * 0.7f;
-            tmp.push_back(BarButton{ ActionId::MaskBrush,  D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolMaskBrush), 0 }); x += itemS + itemGap;
-            tmp.push_back(BarButton{ ActionId::MaskRect,   D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolMaskRect),  0 }); x += itemS;
+            tmp.push_back(BarButton{ ActionId::ToolMosaic,     D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolMosaic),     0 }); x += itemS + itemGap;
+            tmp.push_back(BarButton{ ActionId::ToolBlur,       D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolBlur),       0 }); x += itemS + itemGap;
+            tmp.push_back(BarButton{ ActionId::ToolSmartErase, D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolSmartErase), 0 }); x += itemS + groupGap * 0.7f;
+            tmp.push_back(BarButton{ ActionId::MaskBrush,      D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolMaskBrush),  0 }); x += itemS + itemGap;
+            tmp.push_back(BarButton{ ActionId::MaskRect,       D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolMaskRect),   0 }); x += itemS;
+        } else if (effTool == ToolType::Magnifier) {
+            tmp.push_back(BarButton{ ActionId::MagCircle, D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolMagCircle), 0 }); x += itemS + itemGap;
+            tmp.push_back(BarButton{ ActionId::MagRect,   D2D1::RectF(x, 0, x + itemS, itemS), tr(StrId::ToolMagRect),   0 }); x += itemS;
         } else if (showTextStyle) {
             const float fontBtnW = 88.0f * dpi;
             tmp.push_back(BarButton{ ActionId::TextFont,    D2D1::RectF(x, 0, x + fontBtnW, itemS), tr(StrId::ToolSelectFont),    0 }); x += fontBtnW + itemGap + 2.0f * dpi;
             tmp.push_back(BarButton{ ActionId::TextBold,    D2D1::RectF(x, 0, x + itemS, itemS),    tr(StrId::ToolBold),          0 }); x += itemS + itemGap;
             tmp.push_back(BarButton{ ActionId::TextItalic,  D2D1::RectF(x, 0, x + itemS, itemS),    tr(StrId::ToolItalic),        0 }); x += itemS + itemGap;
             tmp.push_back(BarButton{ ActionId::TextOutline, D2D1::RectF(x, 0, x + itemS, itemS),    tr(StrId::ToolOutlineToggle), 0 }); x += itemS;
+        } else if (effTool == ToolType::Watermark) {
+            const float wmTxtW = 92.0f * dpi;
+            const float fontBtnW = 72.0f * dpi;
+            tmp.push_back(BarButton{ ActionId::WatermarkText, D2D1::RectF(x, 0, x + wmTxtW, itemS),   tr(StrId::WatermarkTextTip), 0 }); x += wmTxtW + itemGap + 2.0f * dpi;
+            tmp.push_back(BarButton{ ActionId::TextFont,      D2D1::RectF(x, 0, x + fontBtnW, itemS), tr(StrId::ToolSelectFont),   0 }); x += fontBtnW;
         }
         if (needColor) {
             if (!tmp.empty()) x += groupGap;
@@ -587,6 +724,103 @@ void OverlayWindow::layoutToolbars(float dpi) {
         const float trackHalfH = 2.2f * dpi;
         outlineSliderTrack_ = D2D1::RectF(ox + sliderRelL, midY - trackHalfH, ox + sliderRelR, midY + trackHalfH);
         outlineSliderHit_   = D2D1::RectF(ox + sliderRelL - 8.0f * dpi, oy, ox + sliderRelR + 8.0f * dpi, oy + subH);
+    } else if (showDistBar) {
+        // 距离工具第三行设置条：[自定义数值框] | [mm | cm | m | km | ⋮] | [2 位小数 ▾]
+        std::vector<BarButton> tmp;
+        float x = subPadX;
+        const float valW = 58.0f * dpi;
+        tmp.push_back(BarButton{ ActionId::DistCustom, D2D1::RectF(x, 0, x + valW, itemS), tr(StrId::DistCustomTip), 0 });
+        x += valW + groupGap;
+
+        const float uMmW = 30.0f * dpi, uCmW = 30.0f * dpi, uMW = 24.0f * dpi, uKmW = 30.0f * dpi, uMoreW = 28.0f * dpi;
+        const float uGap = 2.0f * dpi;
+        tmp.push_back(BarButton{ ActionId::DistUnitMm,   D2D1::RectF(x, 0, x + uMmW,   itemS), L"mm", 0 }); x += uMmW + uGap;
+        tmp.push_back(BarButton{ ActionId::DistUnitCm,   D2D1::RectF(x, 0, x + uCmW,   itemS), L"cm", 0 }); x += uCmW + uGap;
+        tmp.push_back(BarButton{ ActionId::DistUnitM,    D2D1::RectF(x, 0, x + uMW,    itemS), L"m",  0 }); x += uMW  + uGap;
+        tmp.push_back(BarButton{ ActionId::DistUnitKm,   D2D1::RectF(x, 0, x + uKmW,   itemS), L"km", 0 }); x += uKmW + uGap;
+        tmp.push_back(BarButton{ ActionId::DistUnitMore, D2D1::RectF(x, 0, x + uMoreW, itemS), tr(StrId::DistMoreUnits), 0 });
+        x += uMoreW + groupGap;
+
+        const float decW = 78.0f * dpi;
+        tmp.push_back(BarButton{ ActionId::DistDecimals, D2D1::RectF(x, 0, x + decW, itemS), tr(StrId::DistDecTip), 0 });
+        x += decW;
+
+        const float ow = x + subPadX;
+        float ox = std::clamp(subBarRect_.left, static_cast<float>(mon.left) + margin,
+                              std::max(static_cast<float>(mon.left) + margin, static_cast<float>(mon.right) - ow - margin));
+        float oy = subAbove ? (subBarRect_.top - rowGap - subH) : (subBarRect_.bottom + rowGap);
+        outlineBarRect_ = D2D1::RectF(ox, oy, ox + ow, oy + subH);
+        const float iy = oy + (subH - itemS) * 0.5f;
+        for (auto& b : tmp) {
+            b.rect.left += ox; b.rect.right += ox;
+            b.rect.top  = iy;  b.rect.bottom = iy + itemS;
+            outlineButtons_.push_back(b);
+        }
+    } else if (showAngleBar) {
+        // 角度工具第三行设置条：[360° | 180°] | [° | rad] | [整数 ▾]
+        std::vector<BarButton> tmp;
+        float x = subPadX;
+        const float uGap = 2.0f * dpi;
+        const float rW = 42.0f * dpi;
+        tmp.push_back(BarButton{ ActionId::Angle360, D2D1::RectF(x, 0, x + rW, itemS), tr(StrId::AngleRange360), 0 }); x += rW + uGap;
+        tmp.push_back(BarButton{ ActionId::Angle180, D2D1::RectF(x, 0, x + rW, itemS), tr(StrId::AngleRange180), 0 }); x += rW + groupGap;
+
+        const float degW = 30.0f * dpi, radW = 36.0f * dpi;
+        tmp.push_back(BarButton{ ActionId::AngleDeg, D2D1::RectF(x, 0, x + degW, itemS), tr(StrId::AngleUnitDeg), 0 }); x += degW + uGap;
+        tmp.push_back(BarButton{ ActionId::AngleRad, D2D1::RectF(x, 0, x + radW, itemS), tr(StrId::AngleUnitRad), 0 }); x += radW + groupGap;
+
+        const float decW = 78.0f * dpi;
+        tmp.push_back(BarButton{ ActionId::AngleDecimals, D2D1::RectF(x, 0, x + decW, itemS), tr(StrId::DistDecTip), 0 });
+        x += decW;
+
+        const float ow = x + subPadX;
+        float ox = std::clamp(subBarRect_.left, static_cast<float>(mon.left) + margin,
+                              std::max(static_cast<float>(mon.left) + margin, static_cast<float>(mon.right) - ow - margin));
+        float oy = subAbove ? (subBarRect_.top - rowGap - subH) : (subBarRect_.bottom + rowGap);
+        outlineBarRect_ = D2D1::RectF(ox, oy, ox + ow, oy + subH);
+        const float iy = oy + (subH - itemS) * 0.5f;
+        for (auto& b : tmp) {
+            b.rect.left += ox; b.rect.right += ox;
+            b.rect.top  = iy;  b.rect.bottom = iy + itemS;
+            outlineButtons_.push_back(b);
+        }
+    } else if (showWmBar) {
+        // 水印第三行专属参数条：[角度 滑块 -180°..180°] | [透明 滑块 5%..100%] | [清除]
+        float x = subPadX;
+        const float lblW = 30.0f * dpi;
+        const float slW = 92.0f * dpi;
+        const float valW = 36.0f * dpi;
+
+        x += lblW + 4.0f * dpi;
+        const float angRelL = x;
+        const float angRelR = angRelL + slW;
+        x = angRelR + 6.0f * dpi + valW + groupGap;
+
+        x += lblW + 4.0f * dpi;
+        const float opaRelL = x;
+        const float opaRelR = opaRelL + slW;
+        x = opaRelR + 6.0f * dpi + valW + groupGap;
+
+        const float clrW = 68.0f * dpi;
+        BarButton clrBtn{ ActionId::WatermarkClear, D2D1::RectF(x, 0, x + clrW, itemS), tr(StrId::WatermarkClear), 0 };
+        x += clrW;
+
+        const float ow = x + subPadX;
+        float ox = std::clamp(subBarRect_.left, static_cast<float>(mon.left) + margin,
+                              std::max(static_cast<float>(mon.left) + margin, static_cast<float>(mon.right) - ow - margin));
+        float oy = subAbove ? (subBarRect_.top - rowGap - subH) : (subBarRect_.bottom + rowGap);
+        outlineBarRect_ = D2D1::RectF(ox, oy, ox + ow, oy + subH);
+        const float iy = oy + (subH - itemS) * 0.5f;
+        clrBtn.rect.left += ox; clrBtn.rect.right += ox;
+        clrBtn.rect.top = iy; clrBtn.rect.bottom = iy + itemS;
+        outlineButtons_.push_back(clrBtn);
+
+        const float midY = oy + subH * 0.5f;
+        const float trackHalfH = 2.2f * dpi;
+        wmAngleTrack_   = D2D1::RectF(ox + angRelL, midY - trackHalfH, ox + angRelR, midY + trackHalfH);
+        wmAngleHit_     = D2D1::RectF(ox + angRelL - 8.0f * dpi, oy, ox + angRelR + 8.0f * dpi, oy + subH);
+        wmOpacityTrack_ = D2D1::RectF(ox + opaRelL, midY - trackHalfH, ox + opaRelR, midY + trackHalfH);
+        wmOpacityHit_   = D2D1::RectF(ox + opaRelL - 8.0f * dpi, oy, ox + opaRelR + 8.0f * dpi, oy + subH);
     }
 }
 
@@ -606,14 +840,19 @@ const OverlayWindow::BarButton* OverlayWindow::hitTestToolbar(POINT pt) const {
 void OverlayWindow::drawToolIcon(ActionId id, const D2D1_RECT_F& rc, D2D1_COLOR_F color, float dpi) {
     // 分组按钮动态显示当前记住的子工具图标
     if (id == ActionId::GroupShape) {
-        id = (lastShapeTool_ == ToolType::Ellipse) ? ActionId::ToolEllipse
-           : (lastShapeTool_ == ToolType::Line)    ? ActionId::ToolLine
-           : (lastShapeTool_ == ToolType::Arrow)   ? ActionId::ToolArrow
-                                                   : ActionId::ToolRect;
+        id = (lastShapeTool_ == ToolType::Ellipse)  ? ActionId::ToolEllipse
+           : (lastShapeTool_ == ToolType::Triangle) ? ActionId::ToolTriangle
+           : (lastShapeTool_ == ToolType::Line)     ? ActionId::ToolLine
+           : (lastShapeTool_ == ToolType::Arrow)    ? ActionId::ToolArrow
+           : (lastShapeTool_ == ToolType::Distance) ? ActionId::ToolDistance
+           : (lastShapeTool_ == ToolType::Angle)    ? ActionId::ToolAngle
+                                                    : ActionId::ToolRect;
     } else if (id == ActionId::GroupBrush) {
         id = (lastBrushTool_ == ToolType::Highlighter) ? ActionId::ToolHighlighter : ActionId::ToolPen;
     } else if (id == ActionId::GroupMask) {
-        id = (lastMaskTool_ == ToolType::Blur) ? ActionId::ToolBlur : ActionId::ToolMosaic;
+        id = (lastMaskTool_ == ToolType::Blur) ? ActionId::ToolBlur
+           : (lastMaskTool_ == ToolType::SmartErase) ? ActionId::ToolSmartErase
+           : ActionId::ToolMosaic;
     }
 
     ComPtr<ID2D1SolidColorBrush> br;
@@ -631,6 +870,78 @@ void OverlayWindow::drawToolIcon(ActionId id, const D2D1_RECT_F& rc, D2D1_COLOR_
     case ActionId::ToolEllipse:
         rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s, s * 0.78f), br.Get(), sw);
         break;
+    case ActionId::ToolTriangle: {
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        ComPtr<ID2D1StrokeStyle> st;
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &st);
+        if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(cx, cy - s * 0.82f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(cx - s * 0.94f, cy + s * 0.78f));
+            sink->AddLine(D2D1::Point2F(cx + s * 0.94f, cy + s * 0.78f));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            rt_->DrawGeometry(geo.Get(), br.Get(), sw, st.Get());
+        }
+        break;
+    }
+    case ActionId::ToolDistance: {
+        // 标尺测距图标：主轴 + 两端垂直端帽 + 中间短刻度
+        ComPtr<ID2D1StrokeStyle> st;
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &st);
+        D2D1_MATRIX_3X2_F oldXf{};
+        rt_->GetTransform(&oldXf);
+        rt_->SetTransform(D2D1::Matrix3x2F::Rotation(-45.0f, D2D1::Point2F(cx, cy)) * oldXf);
+        rt_->DrawLine(D2D1::Point2F(cx - s * 0.95f, cy), D2D1::Point2F(cx + s * 0.95f, cy), br.Get(), sw * 0.92f, st.Get());
+        rt_->DrawLine(D2D1::Point2F(cx - s * 0.95f, cy - s * 0.48f), D2D1::Point2F(cx - s * 0.95f, cy + s * 0.48f), br.Get(), sw * 0.92f, st.Get());
+        rt_->DrawLine(D2D1::Point2F(cx + s * 0.95f, cy - s * 0.48f), D2D1::Point2F(cx + s * 0.95f, cy + s * 0.48f), br.Get(), sw * 0.92f, st.Get());
+        rt_->DrawLine(D2D1::Point2F(cx, cy - s * 0.28f), D2D1::Point2F(cx, cy + s * 0.28f), br.Get(), sw * 0.80f, st.Get());
+        rt_->SetTransform(oldXf);
+        break;
+    }
+    case ActionId::ToolWatermark: {
+        // 斜排水印印记图标：圆角画框 + 斜向水印条纹
+        D2D1_RECT_F box = D2D1::RectF(cx - s * 0.92f, cy - s * 0.80f, cx + s * 0.92f, cy + s * 0.80f);
+        rt_->DrawRoundedRectangle(D2D1::RoundedRect(box, 2.2f * dpi, 2.2f * dpi), br.Get(), sw * 0.92f);
+        ComPtr<ID2D1StrokeStyle> st;
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &st);
+        rt_->DrawLine(D2D1::Point2F(cx - s * 0.56f, cy + s * 0.02f), D2D1::Point2F(cx + s * 0.08f, cy - s * 0.44f), br.Get(), sw * 0.9f, st.Get());
+        rt_->DrawLine(D2D1::Point2F(cx - s * 0.14f, cy + s * 0.44f), D2D1::Point2F(cx + s * 0.56f, cy - s * 0.06f), br.Get(), sw * 0.9f, st.Get());
+        break;
+    }
+    case ActionId::ToolAngle: {
+        // 角度测量图标：两条锐角射线 + 内侧圆弧
+        ComPtr<ID2D1StrokeStyle> st;
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &st);
+        D2D1_POINT_2F v{ cx - s * 0.85f, cy + s * 0.72f };
+        D2D1_POINT_2F a1{ cx + s * 0.90f, cy + s * 0.72f };
+        D2D1_POINT_2F a2{ cx + s * 0.55f, cy - s * 0.80f };
+        rt_->DrawLine(v, a1, br.Get(), sw, st.Get());
+        rt_->DrawLine(v, a2, br.Get(), sw, st.Get());
+        float ar = s * 0.82f;
+        float ang2 = std::atan2(a2.y - v.y, a2.x - v.x);
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(v.x + ar, v.y), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(v.x + std::cos(ang2) * ar, v.y + std::sin(ang2) * ar),
+                D2D1::SizeF(ar, ar), 0.0f,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            rt_->DrawGeometry(geo.Get(), br.Get(), sw * 0.82f, st.Get());
+        }
+        break;
+    }
     case ActionId::ToolLine:
         rt_->DrawLine(D2D1::Point2F(cx - s, cy + s * 0.7f), D2D1::Point2F(cx + s, cy - s * 0.7f), br.Get(), sw);
         break;
@@ -639,11 +950,38 @@ void OverlayWindow::drawToolIcon(ActionId id, const D2D1_RECT_F& rc, D2D1_COLOR_
         rt_->DrawLine(D2D1::Point2F(cx + s, cy - s * 0.7f), D2D1::Point2F(cx + s * 0.1f, cy - s * 0.7f), br.Get(), sw);
         rt_->DrawLine(D2D1::Point2F(cx + s, cy - s * 0.7f), D2D1::Point2F(cx + s, cy + s * 0.2f), br.Get(), sw);
         break;
-    case ActionId::ToolPen:
-        rt_->DrawLine(D2D1::Point2F(cx - s, cy + s * 0.6f), D2D1::Point2F(cx - s * 0.2f, cy - s * 0.6f), br.Get(), sw);
-        rt_->DrawLine(D2D1::Point2F(cx - s * 0.2f, cy - s * 0.6f), D2D1::Point2F(cx + s * 0.3f, cy + s * 0.4f), br.Get(), sw);
-        rt_->DrawLine(D2D1::Point2F(cx + s * 0.3f, cy + s * 0.4f), D2D1::Point2F(cx + s, cy - s * 0.5f), br.Get(), sw);
+    case ActionId::ToolPen: {
+        // 45° 斜放铅笔轮廓图标（右上圆头橡皮擦 + 分隔杠 + 笔杆 + 左下笔尖）
+        D2D1_MATRIX_3X2_F oldXf{};
+        rt_->GetTransform(&oldXf);
+        rt_->SetTransform(D2D1::Matrix3x2F::Rotation(-45.0f, D2D1::Point2F(cx, cy)) * oldXf);
+        const float h = s * 0.36f;
+        const float tipX = cx - s * 1.02f;
+        const float shX  = cx - s * 0.48f;
+        const float capX = cx + s * 0.66f;
+        const float sepX = cx + s * 0.44f;
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        ComPtr<ID2D1StrokeStyle> st;
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &st);
+        if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(tipX, cy), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(shX, cy - h));
+            sink->AddLine(D2D1::Point2F(capX, cy - h));
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(capX, cy + h), D2D1::SizeF(h, h), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->AddLine(D2D1::Point2F(shX, cy + h));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            rt_->DrawGeometry(geo.Get(), br.Get(), sw * 0.92f, st.Get());
+        }
+        rt_->DrawLine(D2D1::Point2F(sepX, cy - h), D2D1::Point2F(sepX, cy + h), br.Get(), sw * 0.88f, st.Get());
+        rt_->SetTransform(oldXf);
         break;
+    }
     case ActionId::ToolHighlighter:
         rt_->DrawLine(D2D1::Point2F(cx - s, cy + s * 0.3f), D2D1::Point2F(cx + s, cy - s * 0.3f), br.Get(), 4.5f * dpi);
         break;
@@ -660,6 +998,31 @@ void OverlayWindow::drawToolIcon(ActionId id, const D2D1_RECT_F& rc, D2D1_COLOR_
         rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.9f, s * 0.9f), br.Get(), sw * 0.8f);
         rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.45f, s * 0.45f), br.Get());
         break;
+    case ActionId::ToolSmartErase: {
+        // 矢量斜放橡皮擦图标（斜切机身 + 中缝 + 底部擦除基线）
+        D2D1_POINT_2F p0{ cx - s * 0.10f, cy - s * 0.86f };
+        D2D1_POINT_2F p1{ cx + s * 0.88f, cy - s * 0.08f };
+        D2D1_POINT_2F p2{ cx + s * 0.06f, cy + s * 0.78f };
+        D2D1_POINT_2F p3{ cx - s * 0.56f, cy + s * 0.78f };
+        D2D1_POINT_2F p4{ cx - s * 0.88f, cy + s * 0.42f };
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(p1);
+            sink->AddLine(p2);
+            sink->AddLine(p3);
+            sink->AddLine(p4);
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            rt_->DrawGeometry(geo.Get(), br.Get(), sw * 0.95f);
+        }
+        rt_->DrawLine(D2D1::Point2F(cx - s * 0.48f, cy - s * 0.22f),
+                      D2D1::Point2F(cx + s * 0.46f, cy + s * 0.36f), br.Get(), sw * 0.85f);
+        rt_->DrawLine(D2D1::Point2F(cx - s * 0.86f, cy + s * 0.82f),
+                      D2D1::Point2F(cx + s * 0.86f, cy + s * 0.82f), br.Get(), sw * 0.9f);
+        break;
+    }
     case ActionId::MaskBrush:
         // 圆形笔刷涂抹图标
         rt_->DrawLine(D2D1::Point2F(cx - s * 0.85f, cy + s * 0.45f), D2D1::Point2F(cx - s * 0.15f, cy - s * 0.45f), br.Get(), sw * 1.15f);
@@ -676,6 +1039,16 @@ void OverlayWindow::drawToolIcon(ActionId id, const D2D1_RECT_F& rc, D2D1_COLOR_
         rt_->FillRectangle(D2D1::RectF(cx - s * 0.42f, cy - s * 0.32f, cx + s * 0.42f, cy + s * 0.32f), br.Get());
         break;
     }
+    case ActionId::MagCircle:
+        // 圆形放大镜图标
+        rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.84f, s * 0.84f), br.Get(), sw);
+        break;
+    case ActionId::MagRect:
+        // 方形放大镜图标（圆角矩形）
+        rt_->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(cx - s * 0.90f, cy - s * 0.72f, cx + s * 0.90f, cy + s * 0.72f), 2.5f * dpi, 2.5f * dpi),
+            br.Get(), sw);
+        break;
     case ActionId::ToolMagnifier: {
         float lx = cx - s * 0.18f;
         float ly = cy - s * 0.18f;
@@ -841,8 +1214,10 @@ void OverlayWindow::drawSelectionChrome(float dpi) {
     rt_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &whiteBr);
     rt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.86f), &pillBgBr);
 
-    D2D1_RECT_F r = D2D1::RectF((float)activeRc.left, (float)activeRc.top,
-                                (float)activeRc.right, (float)activeRc.bottom);
+    D2D1_RECT_F r = hasSelection_
+        ? D2D1::RectF((float)activeRc.left, (float)activeRc.top, (float)activeRc.right, (float)activeRc.bottom)
+        : (hasAnimHover_ ? animHoverRect_
+                         : D2D1::RectF((float)activeRc.left, (float)activeRc.top, (float)activeRc.right, (float)activeRc.bottom));
     rt_->DrawRectangle(r, borderBr.Get(), (hasSelection_ ? 1.5f : 2.5f) * dpi);
 
     // 8 个缩放控制点
@@ -861,10 +1236,16 @@ void OverlayWindow::drawSelectionChrome(float dpi) {
         }
     }
 
-    // 顶部尺寸胶囊
+    // 顶部尺寸胶囊（智能选区存在多层级时附带 [当前/总层] 指示，滚轮可切换父/子层级）
     wchar_t sizeText[64]{};
-    swprintf_s(sizeText, L"%d × %d", rectW(activeRc), rectH(activeRc));
-    const float pillW = 96.0f * dpi;
+    const bool showLayerBadge = (!hasSelection_ && hoverChain_.size() > 1);
+    if (showLayerBadge) {
+        swprintf_s(sizeText, L"%d × %d  [%d/%zu]", rectW(activeRc), rectH(activeRc),
+                   hoverChainIdx_ + 1, hoverChain_.size());
+    } else {
+        swprintf_s(sizeText, L"%d × %d", rectW(activeRc), rectH(activeRc));
+    }
+    const float pillW = (showLayerBadge ? 142.0f : 96.0f) * dpi;
     const float pillH = 24.0f * dpi;
     float py = r.top - pillH - 6.0f * dpi;
     if (py < 4.0f) py = r.top + 6.0f * dpi;
@@ -892,20 +1273,27 @@ void OverlayWindow::drawToolbar(float dpi) {
 
     auto isToolActive = [&](ActionId id) -> bool {
         return (id == ActionId::GroupShape && (activeTool_ == ToolType::Rect || activeTool_ == ToolType::Ellipse ||
-                                               activeTool_ == ToolType::Line || activeTool_ == ToolType::Arrow)) ||
+                                               activeTool_ == ToolType::Triangle || activeTool_ == ToolType::Line ||
+                                               activeTool_ == ToolType::Arrow || activeTool_ == ToolType::Distance ||
+                                               activeTool_ == ToolType::Angle)) ||
                (id == ActionId::GroupBrush && (activeTool_ == ToolType::Pen || activeTool_ == ToolType::Highlighter)) ||
-               (id == ActionId::GroupMask  && (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur)) ||
+               (id == ActionId::GroupMask  && (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur || activeTool_ == ToolType::SmartErase)) ||
                (id == ActionId::ToolRect        && activeTool_ == ToolType::Rect) ||
                (id == ActionId::ToolEllipse     && activeTool_ == ToolType::Ellipse) ||
+               (id == ActionId::ToolTriangle    && activeTool_ == ToolType::Triangle) ||
                (id == ActionId::ToolLine        && activeTool_ == ToolType::Line) ||
                (id == ActionId::ToolArrow       && activeTool_ == ToolType::Arrow) ||
+               (id == ActionId::ToolDistance    && activeTool_ == ToolType::Distance) ||
+               (id == ActionId::ToolAngle       && activeTool_ == ToolType::Angle) ||
                (id == ActionId::ToolPen         && activeTool_ == ToolType::Pen) ||
                (id == ActionId::ToolHighlighter && activeTool_ == ToolType::Highlighter) ||
                (id == ActionId::ToolMosaic      && activeTool_ == ToolType::Mosaic) ||
                (id == ActionId::ToolBlur        && activeTool_ == ToolType::Blur) ||
+               (id == ActionId::ToolSmartErase  && activeTool_ == ToolType::SmartErase) ||
                (id == ActionId::ToolMagnifier   && activeTool_ == ToolType::Magnifier) ||
                (id == ActionId::ToolStep        && activeTool_ == ToolType::Step) ||
-               (id == ActionId::ToolText        && activeTool_ == ToolType::Text);
+               (id == ActionId::ToolText        && activeTool_ == ToolType::Text) ||
+               (id == ActionId::ToolWatermark   && activeTool_ == ToolType::Watermark);
     };
 
     rt_->FillRoundedRectangle(D2D1::RoundedRect(mainBarRect_, 8.0f * dpi, 8.0f * dpi), barBg.Get());
@@ -928,8 +1316,8 @@ void OverlayWindow::drawToolbar(float dpi) {
         D2D1_COLOR_F iconCol = D2D1::ColorF(0xF1F5F9);
         if (b.id == ActionId::CopyOk) iconCol = D2D1::ColorF(0x4ADE80);
         else if (b.id == ActionId::Cancel) iconCol = D2D1::ColorF(0xF87171);
-        else if (b.id == ActionId::Ocr && ocrBusy_) iconCol = D2D1::ColorF(0x38BDF8);
-        else if (b.id == ActionId::Translate && translateBusy_) iconCol = D2D1::ColorF(0x38BDF8);
+        else if (b.id == ActionId::Ocr && (ocrBusy_ || (ocrOverlay_.active() && !ocrOverlay_.isTranslateMode()))) iconCol = D2D1::ColorF(0x38BDF8);
+        else if (b.id == ActionId::Translate && (translateBusy_ || (ocrOverlay_.active() && ocrOverlay_.isTranslateMode()))) iconCol = D2D1::ColorF(0x38BDF8);
         else if (b.id == ActionId::Undo && !doc_.canUndo()) iconCol = D2D1::ColorF(0x64748B);
         else if (b.id == ActionId::Redo && !doc_.canRedo()) iconCol = D2D1::ColorF(0x64748B);
 
@@ -965,7 +1353,8 @@ void OverlayWindow::drawToolbar(float dpi) {
         bool curBold    = textEditing_ ? textBold_    : (selIsText ? doc_.items()[selectedItem_].bold    : activeBold_);
         bool curItalic  = textEditing_ ? textItalic_  : (selIsText ? doc_.items()[selectedItem_].italic  : activeItalic_);
         bool curOutline = textEditing_ ? textOutline_ : (selIsText ? doc_.items()[selectedItem_].outline : activeOutline_);
-        uint32_t curCol = textEditing_ ? textColor_   : (hasSel ? doc_.items()[selectedItem_].colorRgb : activeColor_);
+        uint32_t curCol = (activeTool_ == ToolType::Watermark) ? activeWmColor_
+                        : (textEditing_ ? textColor_ : (hasSel ? doc_.items()[selectedItem_].colorRgb : activeColor_));
 
         auto drawCustomColorWheel = [&](float cx, float cy, float r, uint32_t selectedRgb, bool isCustomSelected) {
             // 四色象限色环 + 中心显示当前色，直观辨识“自选颜色”
@@ -1036,28 +1425,105 @@ void OverlayWindow::drawToolbar(float dpi) {
             float cy = (b.rect.top + b.rect.bottom) * 0.5f;
             bool hov = (hoverBarIdx_ == 1 && hoverBtnIdx_ == static_cast<int>(i));
             if (b.id == ActionId::ToolRect || b.id == ActionId::ToolEllipse ||
-                b.id == ActionId::ToolLine || b.id == ActionId::ToolArrow ||
+                b.id == ActionId::ToolTriangle || b.id == ActionId::ToolLine ||
+                b.id == ActionId::ToolArrow || b.id == ActionId::ToolDistance ||
+                b.id == ActionId::ToolAngle ||
                 b.id == ActionId::ToolPen || b.id == ActionId::ToolHighlighter ||
-                b.id == ActionId::ToolMosaic || b.id == ActionId::ToolBlur ||
-                b.id == ActionId::MaskBrush || b.id == ActionId::MaskRect) {
+                b.id == ActionId::ToolMosaic || b.id == ActionId::ToolBlur || b.id == ActionId::ToolSmartErase ||
+                b.id == ActionId::MaskBrush || b.id == ActionId::MaskRect ||
+                b.id == ActionId::MagCircle || b.id == ActionId::MagRect) {
                 ToolType curT = (activeTool_ != ToolType::None) ? activeTool_
                               : (hasSel ? doc_.items()[selectedItem_].type : ToolType::None);
                 bool curBrush = (activeTool_ != ToolType::None || !hasSel)
                               ? maskBrushMode_
                               : !doc_.items()[selectedItem_].points.empty();
+                bool curMagRect = (hasSel && doc_.items()[selectedItem_].type == ToolType::Magnifier)
+                                ? doc_.items()[selectedItem_].magnifierRect
+                                : magnifierRectMode_;
                 bool on = (b.id == ActionId::ToolRect        && curT == ToolType::Rect) ||
                           (b.id == ActionId::ToolEllipse     && curT == ToolType::Ellipse) ||
+                          (b.id == ActionId::ToolTriangle    && curT == ToolType::Triangle) ||
                           (b.id == ActionId::ToolLine        && curT == ToolType::Line) ||
                           (b.id == ActionId::ToolArrow       && curT == ToolType::Arrow) ||
+                          (b.id == ActionId::ToolDistance    && curT == ToolType::Distance) ||
+                          (b.id == ActionId::ToolAngle       && curT == ToolType::Angle) ||
                           (b.id == ActionId::ToolPen         && curT == ToolType::Pen) ||
                           (b.id == ActionId::ToolHighlighter && curT == ToolType::Highlighter) ||
                           (b.id == ActionId::ToolMosaic      && curT == ToolType::Mosaic) ||
                           (b.id == ActionId::ToolBlur        && curT == ToolType::Blur) ||
+                          (b.id == ActionId::ToolSmartErase  && curT == ToolType::SmartErase) ||
                           (b.id == ActionId::MaskBrush       && curBrush) ||
-                          (b.id == ActionId::MaskRect        && !curBrush);
+                          (b.id == ActionId::MaskRect        && !curBrush) ||
+                          (b.id == ActionId::MagCircle       && !curMagRect) ||
+                          (b.id == ActionId::MagRect         && curMagRect);
                 if (on) rt_->FillRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi), activeBg.Get());
                 else if (hov) rt_->FillRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi), hoverBg.Get());
                 drawToolIcon(b.id, b.rect, D2D1::ColorF(0xF1F5F9), dpi);
+            } else if (b.id == ActionId::WatermarkText) {
+                ComPtr<ID2D1SolidColorBrush> boxBg, boxBd;
+                rt_->CreateSolidColorBrush(wmEditing_ ? D2D1::ColorF(0x0F172A, 0.94f)
+                                                      : (hov ? D2D1::ColorF(0x334155, 0.98f) : D2D1::ColorF(0x0F172A, 0.65f)), &boxBg);
+                rt_->CreateSolidColorBrush(wmEditing_ ? D2D1::ColorF(0x38BDF8, 1.0f)
+                                                      : (hov ? D2D1::ColorF(0x38BDF8, 0.90f) : D2D1::ColorF(0x64748B, 0.85f)), &boxBd);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi), boxBg.Get());
+                rt_->DrawRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi), boxBd.Get(), (wmEditing_ ? 1.5f : 1.0f) * dpi);
+
+                D2D1_RECT_F trc = D2D1::RectF(b.rect.left + 6.0f * dpi, b.rect.top, b.rect.right - 6.0f * dpi, b.rect.bottom);
+                std::wstring dispTxt;
+                if (wmEditing_) {
+                    size_t cp = std::min(wmEditCaret_, wmEditBuf_.size());
+                    dispTxt = wmEditBuf_.substr(0, cp) + wmImeComp_ + wmEditBuf_.substr(cp);
+                } else {
+                    dispTxt = activeWmText_;
+                }
+                ComPtr<IDWriteTextFormat> wf;
+                if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                                             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                             11.5f * dpi, L"zh-CN", &wf))) {
+                    wf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    wf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    wf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    float tw = std::max(4.0f, trc.right - trc.left);
+                    float th = std::max(4.0f, trc.bottom - trc.top);
+                    ComPtr<IDWriteTextLayout> wLayout;
+                    if (SUCCEEDED(gfx().dwrite->CreateTextLayout(dispTxt.c_str(), static_cast<UINT32>(dispTxt.size()),
+                                                                 wf.Get(), tw, th, &wLayout)) && wLayout) {
+                        if (wmEditing_ && wmImeComp_.empty() && wmEditAnchor_ != wmEditCaret_ && !dispTxt.empty()) {
+                            size_t s0 = std::min(std::min(wmEditAnchor_, wmEditCaret_), dispTxt.size());
+                            size_t s1 = std::min(std::max(wmEditAnchor_, wmEditCaret_), dispTxt.size());
+                            DWRITE_HIT_TEST_METRICS htm[4]{};
+                            UINT32 cnt = 0;
+                            if (s1 > s0 && SUCCEEDED(wLayout->HitTestTextRange(static_cast<UINT32>(s0), static_cast<UINT32>(s1 - s0),
+                                                                               trc.left, trc.top, htm, ARRAYSIZE(htm), &cnt)) && cnt > 0) {
+                                ComPtr<ID2D1SolidColorBrush> selBr;
+                                if (SUCCEEDED(rt_->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.38f), &selBr))) {
+                                    for (UINT32 k = 0; k < cnt; ++k) {
+                                        rt_->FillRectangle(D2D1::RectF(htm[k].left, htm[k].top + 1.0f * dpi,
+                                                                       htm[k].left + htm[k].width,
+                                                                       htm[k].top + htm[k].height - 1.0f * dpi), selBr.Get());
+                                    }
+                                }
+                            }
+                        }
+                        rt_->DrawTextLayout(D2D1::Point2F(trc.left, trc.top), wLayout.Get(), dotBr.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        if (wmEditing_ && caretVisible_) {
+                            float cxPos = 0.0f, cyPos = 0.0f;
+                            DWRITE_HIT_TEST_METRICS chm{};
+                            size_t vc = std::min(wmEditCaret_, wmEditBuf_.size()) + wmImeComp_.size();
+                            if (dispTxt.empty()) {
+                                cxPos = 1.0f * dpi;
+                                cyPos = th * 0.2f;
+                                chm.height = th * 0.6f;
+                            } else {
+                                wLayout->HitTestTextPosition(static_cast<UINT32>(vc), FALSE, &cxPos, &cyPos, &chm);
+                            }
+                            float x = std::clamp(trc.left + cxPos, trc.left + 1.0f * dpi, trc.right - 1.0f * dpi);
+                            float y0 = trc.top + std::max(3.0f * dpi, cyPos);
+                            float y1 = trc.top + std::min(th - 3.0f * dpi, cyPos + std::max(11.0f * dpi, chm.height));
+                            rt_->DrawLine(D2D1::Point2F(x, y0), D2D1::Point2F(x, y1), boxBd.Get(), std::max(1.5f, 1.6f * dpi));
+                        }
+                    }
+                }
             } else if (b.id == ActionId::TextFont) {
                 ComPtr<ID2D1SolidColorBrush> boxBg, boxBd, arrowBr;
                 rt_->CreateSolidColorBrush(hov ? D2D1::ColorF(0x334155, 0.98f) : D2D1::ColorF(0x0F172A, 0.60f), &boxBg);
@@ -1066,8 +1532,9 @@ void OverlayWindow::drawToolbar(float dpi) {
                 rt_->FillRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi), boxBg.Get());
                 rt_->DrawRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi), boxBd.Get(), 1.0f * dpi);
 
-                const std::wstring& curFam = textEditing_ ? textFontFamily_
-                                           : (selIsText ? doc_.items()[selectedItem_].fontFamily : activeFontFamily_);
+                const std::wstring& curFam = (activeTool_ == ToolType::Watermark) ? activeWmFontFamily_
+                                           : (textEditing_ ? textFontFamily_
+                                                           : (selIsText ? doc_.items()[selectedItem_].fontFamily : activeFontFamily_));
                 std::wstring lbl = friendlyFontLabel(curFam);
                 ComPtr<IDWriteTextFormat> ff;
                 if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
@@ -1134,8 +1601,9 @@ void OverlayWindow::drawToolbar(float dpi) {
         // 绘制二级栏粗细/字号/放大倍率拖动条
         const bool subSlActive = (draggingSlider_ == ActiveSlider::SubSize || hoverSlider_ == ActiveSlider::SubSize);
         if (subSliderIsFont_) {
-            float curFs = textEditing_ ? textFontSize_
-                                       : (selIsText ? doc_.items()[selectedItem_].fontSize : activeFontSize_);
+            float curFs = (activeTool_ == ToolType::Watermark) ? activeWmFontSize_
+                        : (textEditing_ ? textFontSize_
+                                        : (selIsText ? doc_.items()[selectedItem_].fontSize : activeFontSize_));
             drawSlider(subSliderTrack_, subBarRect_, curFs, kMinFontSize, kMaxFontSize, subSlActive);
         } else if (subSliderIsZoom_) {
             const bool selIsMag = hasSel && doc_.items()[selectedItem_].type == ToolType::Magnifier;
@@ -1146,42 +1614,293 @@ void OverlayWindow::drawToolbar(float dpi) {
             drawSlider(subSliderTrack_, subBarRect_, curSw, kMinStrokeW, kMaxStrokeW, subSlActive);
         }
 
-        // 三级描边专属属性栏（描边颜色 + 自选描边色 + 描边粗细拖动条）
+        // 三级专属属性栏（文字描边条 或 距离设置条）
         if (outlineBarRect_.right > outlineBarRect_.left) {
             rt_->FillRoundedRectangle(D2D1::RoundedRect(outlineBarRect_, 7.0f * dpi, 7.0f * dpi), barBg.Get());
             rt_->DrawRoundedRectangle(D2D1::RoundedRect(outlineBarRect_, 7.0f * dpi, 7.0f * dpi), barBorder.Get(), 1.0f * dpi);
 
-            if (lblFmt) {
-                D2D1_RECT_F lr = D2D1::RectF(outlineBarRect_.left + 6.0f * dpi, outlineBarRect_.top,
-                                             outlineBarRect_.left + 42.0f * dpi, outlineBarRect_.bottom);
-                const wchar_t* outLbl = tr(StrId::LblOutline);
-                rt_->DrawTextW(outLbl, static_cast<UINT32>(wcslen(outLbl)), lblFmt.Get(), lr, dotBr.Get());
-            }
+            if (thirdBarIsDist_) {
+                const bool selIsDist = hasSel && doc_.items()[selectedItem_].type == ToolType::Distance;
+                const DistanceUnit curUnit = selIsDist ? doc_.items()[selectedItem_].distUnit : activeDistUnit_;
+                const int curDec = selIsDist ? doc_.items()[selectedItem_].distDecimals : activeDistDecimals_;
+                const bool curHasVal = selIsDist ? doc_.items()[selectedItem_].distHasCustom : activeDistHasCustom_;
+                const double curVal = selIsDist ? doc_.items()[selectedItem_].distCustomValue : activeDistCustomVal_;
+                const bool isMoreUnit = (curUnit != DistanceUnit::Mm && curUnit != DistanceUnit::Cm &&
+                                         curUnit != DistanceUnit::M  && curUnit != DistanceUnit::Km);
+                static constexpr StrId kDecStrs[4] = {
+                    StrId::DistDec0, StrId::DistDec1, StrId::DistDec2, StrId::DistDec3
+                };
 
-            uint32_t curOutCol = textEditing_ ? textOutlineColor_
-                                              : (selIsText ? doc_.items()[selectedItem_].outlineColorRgb : activeOutlineColor_);
-            float curOutW = textEditing_ ? textOutlineWidth_
-                                         : (selIsText ? doc_.items()[selectedItem_].outlineWidth : activeOutlineWidth_);
+                ComPtr<ID2D1SolidColorBrush> boxBg, boxBd, arrowBr;
+                rt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.60f), &boxBg);
+                rt_->CreateSolidColorBrush(D2D1::ColorF(0x64748B, 0.85f), &boxBd);
+                rt_->CreateSolidColorBrush(D2D1::ColorF(0xCBD5E1, 0.95f), &arrowBr);
 
-            for (size_t i = 0; i < outlineButtons_.size(); ++i) {
-                const auto& b = outlineButtons_[i];
-                float cx = (b.rect.left + b.rect.right) * 0.5f;
-                float cy = (b.rect.top + b.rect.bottom) * 0.5f;
-                if (b.id == ActionId::OutlineCustomColor) {
-                    drawCustomColorWheel(cx, cy, 7.2f * dpi, curOutCol, !isInPalette(curOutCol, kOutlinePalette));
-                } else {
-                    ComPtr<ID2D1SolidColorBrush> cBr;
-                    rt_->CreateSolidColorBrush(colorFromRGB(b.colorRgb), &cBr);
-                    float r = 7.0f * dpi;
-                    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), cBr.Get());
-                    if (curOutCol == b.colorRgb) {
-                        rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r + 2.5f * dpi, r + 2.5f * dpi), ringBr.Get(), 1.8f * dpi);
+                for (size_t i = 0; i < outlineButtons_.size(); ++i) {
+                    const auto& b = outlineButtons_[i];
+                    const bool hov = (hoverBarIdx_ == 2 && hoverBtnIdx_ == static_cast<int>(i));
+                    if (b.id == ActionId::DistCustom || b.id == ActionId::DistDecimals) {
+                        const bool editingBarBox = (b.id == ActionId::DistCustom && distEditing_ && distEditInBar_);
+                        const bool editingSyncBox = (b.id == ActionId::DistCustom && distEditing_ && !distEditInBar_);
+                        ComPtr<ID2D1SolidColorBrush> editBoxBg, editBoxBd;
+                        rt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.92f), &editBoxBg);
+                        rt_->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 1.0f), &editBoxBd);
+                        rt_->FillRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi),
+                                                  editingBarBox ? editBoxBg.Get() : (hov ? hoverBg.Get() : boxBg.Get()));
+                        rt_->DrawRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi),
+                                                  (editingBarBox || editingSyncBox) ? editBoxBd.Get()
+                                                  : ((hov || (b.id == ActionId::DistCustom && curHasVal)) ? ringBr.Get() : boxBd.Get()),
+                                                  (editingBarBox ? 1.5f : 1.0f) * dpi);
+                        std::wstring txt;
+                        if (b.id == ActionId::DistCustom) {
+                            if (editingBarBox) {
+                                txt = distEditBuf_;
+                            } else if (editingSyncBox) {
+                                txt = distEditBuf_.empty() ? std::wstring(tr(StrId::DistAuto)) : distEditBuf_;
+                            } else {
+                                txt = curHasVal ? formatDistanceShortNumber(curVal) : std::wstring(tr(StrId::DistAuto));
+                            }
+                        } else {
+                            txt = std::wstring(tr(kDecStrs[std::clamp(curDec, 0, 3)]));
+                        }
+                        if (editingBarBox && lblFmt) {
+                            D2D1_RECT_F trc = D2D1::RectF(b.rect.left + 4.0f * dpi, b.rect.top, b.rect.right - 4.0f * dpi, b.rect.bottom);
+                            ComPtr<IDWriteTextLayout> eLayout;
+                            float tw = std::max(4.0f, trc.right - trc.left);
+                            float th = std::max(4.0f, trc.bottom - trc.top);
+                            if (SUCCEEDED(gfx().dwrite->CreateTextLayout(txt.c_str(), static_cast<UINT32>(txt.size()),
+                                                                         lblFmt.Get(), tw, th, &eLayout)) && eLayout) {
+                                const size_t s0 = std::min(std::min(distEditAnchor_, distEditCaret_), txt.size());
+                                const size_t s1 = std::min(std::max(distEditAnchor_, distEditCaret_), txt.size());
+                                if (s1 > s0 && !txt.empty()) {
+                                    DWRITE_HIT_TEST_METRICS htm[4]{};
+                                    UINT32 cnt = 0;
+                                    if (SUCCEEDED(eLayout->HitTestTextRange(static_cast<UINT32>(s0), static_cast<UINT32>(s1 - s0),
+                                                                            trc.left, trc.top, htm, ARRAYSIZE(htm), &cnt)) && cnt > 0) {
+                                        ComPtr<ID2D1SolidColorBrush> selBr;
+                                        if (SUCCEEDED(rt_->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.38f), &selBr))) {
+                                            for (UINT32 k = 0; k < cnt; ++k) {
+                                                rt_->FillRectangle(D2D1::RectF(htm[k].left, htm[k].top + 1.0f * dpi,
+                                                                               htm[k].left + htm[k].width,
+                                                                               htm[k].top + htm[k].height - 1.0f * dpi),
+                                                                   selBr.Get());
+                                            }
+                                        }
+                                    }
+                                }
+                                rt_->DrawTextLayout(D2D1::Point2F(trc.left, trc.top), eLayout.Get(), dotBr.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                if (caretVisible_) {
+                                    float cx = 0.0f, cy = 0.0f;
+                                    DWRITE_HIT_TEST_METRICS chm{};
+                                    size_t cIdx = std::min(distEditCaret_, txt.size());
+                                    if (txt.empty()) {
+                                        cx = tw * 0.5f;
+                                        cy = th * 0.2f;
+                                        chm.height = th * 0.6f;
+                                    } else {
+                                        eLayout->HitTestTextPosition(static_cast<UINT32>(cIdx), FALSE, &cx, &cy, &chm);
+                                    }
+                                    float x = std::clamp(trc.left + cx, trc.left + 1.0f * dpi, trc.right - 1.0f * dpi);
+                                    float y0 = trc.top + std::max(3.0f * dpi, cy);
+                                    float y1 = trc.top + std::min(th - 3.0f * dpi, cy + std::max(11.0f * dpi, chm.height));
+                                    rt_->DrawLine(D2D1::Point2F(x, y0), D2D1::Point2F(x, y1), editBoxBd.Get(), std::max(1.5f, 1.6f * dpi));
+                                }
+                            }
+                        } else if (lblFmt) {
+                            D2D1_RECT_F trc = (b.id == ActionId::DistDecimals)
+                                ? D2D1::RectF(b.rect.left + 4.0f * dpi, b.rect.top, b.rect.right - 14.0f * dpi, b.rect.bottom)
+                                : b.rect;
+                            rt_->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()), lblFmt.Get(), trc, dotBr.Get());
+                        }
+                        if (b.id == ActionId::DistDecimals) {
+                            float ax = b.rect.right - 8.5f * dpi;
+                            float ay = (b.rect.top + b.rect.bottom) * 0.5f - 1.5f * dpi;
+                            ComPtr<ID2D1PathGeometry> tri;
+                            ComPtr<ID2D1GeometrySink> sink;
+                            if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&tri)) && SUCCEEDED(tri->Open(&sink))) {
+                                sink->BeginFigure(D2D1::Point2F(ax - 3.0f * dpi, ay), D2D1_FIGURE_BEGIN_FILLED);
+                                sink->AddLine(D2D1::Point2F(ax + 3.0f * dpi, ay));
+                                sink->AddLine(D2D1::Point2F(ax, ay + 3.5f * dpi));
+                                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                                sink->Close();
+                                rt_->FillGeometry(tri.Get(), arrowBr.Get());
+                            }
+                        }
+                    } else {
+                        bool on = (b.id == ActionId::DistUnitMm   && curUnit == DistanceUnit::Mm) ||
+                                  (b.id == ActionId::DistUnitCm   && curUnit == DistanceUnit::Cm) ||
+                                  (b.id == ActionId::DistUnitM    && curUnit == DistanceUnit::M) ||
+                                  (b.id == ActionId::DistUnitKm   && curUnit == DistanceUnit::Km) ||
+                                  (b.id == ActionId::DistUnitMore && isMoreUnit);
+                        rt_->FillRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi),
+                                                  on ? activeBg.Get() : (hov ? hoverBg.Get() : boxBg.Get()));
+                        rt_->DrawRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi),
+                                                  on ? ringBr.Get() : boxBd.Get(), 0.9f * dpi);
+                        const wchar_t* ulbl = (b.id == ActionId::DistUnitMm) ? L"mm"
+                                            : (b.id == ActionId::DistUnitCm) ? L"cm"
+                                            : (b.id == ActionId::DistUnitM)  ? L"m"
+                                            : (b.id == ActionId::DistUnitKm) ? L"km"
+                                            : (isMoreUnit ? distanceUnitLabel(curUnit) : L"⋮");
+                        if (lblFmt) {
+                            rt_->DrawTextW(ulbl, static_cast<UINT32>(wcslen(ulbl)), lblFmt.Get(), b.rect, dotBr.Get());
+                        }
                     }
                 }
-            }
+            } else if (thirdBarIsAngle_) {
+                const bool selIsAngle = hasSel && doc_.items()[selectedItem_].type == ToolType::Angle;
+                const AngleRange curRange = selIsAngle ? doc_.items()[selectedItem_].angleRange : activeAngleRange_;
+                const AngleUnit curUnit = selIsAngle ? doc_.items()[selectedItem_].angleUnit : activeAngleUnit_;
+                const int curDec = selIsAngle ? doc_.items()[selectedItem_].angleDecimals : activeAngleDecimals_;
+                static constexpr StrId kDecStrs[4] = {
+                    StrId::DistDec0, StrId::DistDec1, StrId::DistDec2, StrId::DistDec3
+                };
 
-            const bool outSlActive = (draggingSlider_ == ActiveSlider::OutlineWidth || hoverSlider_ == ActiveSlider::OutlineWidth);
-            drawSlider(outlineSliderTrack_, outlineBarRect_, curOutW, kMinOutlineW, kMaxOutlineW, outSlActive);
+                ComPtr<ID2D1SolidColorBrush> boxBg, boxBd, arrowBr;
+                rt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.60f), &boxBg);
+                rt_->CreateSolidColorBrush(D2D1::ColorF(0x64748B, 0.85f), &boxBd);
+                rt_->CreateSolidColorBrush(D2D1::ColorF(0xCBD5E1, 0.95f), &arrowBr);
+
+                for (size_t i = 0; i < outlineButtons_.size(); ++i) {
+                    const auto& b = outlineButtons_[i];
+                    const bool hov = (hoverBarIdx_ == 2 && hoverBtnIdx_ == static_cast<int>(i));
+                    if (b.id == ActionId::AngleDecimals) {
+                        rt_->FillRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi),
+                                                  hov ? hoverBg.Get() : boxBg.Get());
+                        rt_->DrawRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi),
+                                                  hov ? ringBr.Get() : boxBd.Get(), 1.0f * dpi);
+                        std::wstring txt = tr(kDecStrs[std::clamp(curDec, 0, 3)]);
+                        if (lblFmt) {
+                            D2D1_RECT_F trc = D2D1::RectF(b.rect.left + 4.0f * dpi, b.rect.top, b.rect.right - 14.0f * dpi, b.rect.bottom);
+                            rt_->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()), lblFmt.Get(), trc, dotBr.Get());
+                        }
+                        float ax = b.rect.right - 8.5f * dpi;
+                        float ay = (b.rect.top + b.rect.bottom) * 0.5f - 1.5f * dpi;
+                        ComPtr<ID2D1PathGeometry> tri;
+                        ComPtr<ID2D1GeometrySink> sink;
+                        if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&tri)) && SUCCEEDED(tri->Open(&sink))) {
+                            sink->BeginFigure(D2D1::Point2F(ax - 3.0f * dpi, ay), D2D1_FIGURE_BEGIN_FILLED);
+                            sink->AddLine(D2D1::Point2F(ax + 3.0f * dpi, ay));
+                            sink->AddLine(D2D1::Point2F(ax, ay + 3.5f * dpi));
+                            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                            sink->Close();
+                            rt_->FillGeometry(tri.Get(), arrowBr.Get());
+                        }
+                    } else {
+                        bool on = (b.id == ActionId::Angle360 && curRange == AngleRange::Deg360) ||
+                                  (b.id == ActionId::Angle180 && curRange == AngleRange::Deg180) ||
+                                  (b.id == ActionId::AngleDeg && curUnit == AngleUnit::Degree) ||
+                                  (b.id == ActionId::AngleRad && curUnit == AngleUnit::Radian);
+                        rt_->FillRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi),
+                                                  on ? activeBg.Get() : (hov ? hoverBg.Get() : boxBg.Get()));
+                        rt_->DrawRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi),
+                                                  on ? ringBr.Get() : boxBd.Get(), 0.9f * dpi);
+                        const wchar_t* albl = (b.id == ActionId::Angle360) ? L"360°"
+                                            : (b.id == ActionId::Angle180) ? L"180°"
+                                            : (b.id == ActionId::AngleDeg) ? L"°"
+                                                                           : L"rad";
+                        if (lblFmt) {
+                            rt_->DrawTextW(albl, static_cast<UINT32>(wcslen(albl)), lblFmt.Get(), b.rect, dotBr.Get());
+                        }
+                    }
+                }
+            } else if (thirdBarIsWm_) {
+                auto drawWmSlider = [&](const wchar_t* tag, const D2D1_RECT_F& track, float val, float mn, float mx,
+                                        bool active, const wchar_t* fmtSuffix) {
+                    if (lblFmt) {
+                        D2D1_RECT_F lr = D2D1::RectF(track.left - 34.0f * dpi, outlineBarRect_.top,
+                                                     track.left - 4.0f * dpi, outlineBarRect_.bottom);
+                        rt_->DrawTextW(tag, static_cast<UINT32>(wcslen(tag)), lblFmt.Get(), lr, dotBr.Get());
+                    }
+                    float clamped = std::clamp(val, mn, mx);
+                    float ratio = (clamped - mn) / (mx - mn);
+                    float thumbX = track.left + (track.right - track.left) * ratio;
+                    float midY = (track.top + track.bottom) * 0.5f;
+                    float trR = (track.bottom - track.top) * 0.5f;
+                    ComPtr<ID2D1SolidColorBrush> railBr, fillBr, thumbBr;
+                    rt_->CreateSolidColorBrush(D2D1::ColorF(0x475569, 0.95f), &railBr);
+                    rt_->CreateSolidColorBrush(D2D1::ColorF(0x22C55E, 0.98f), &fillBr);
+                    rt_->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &thumbBr);
+                    rt_->FillRoundedRectangle(D2D1::RoundedRect(track, trR, trR), railBr.Get());
+                    D2D1_RECT_F filled = D2D1::RectF(track.left, track.top,
+                                                     std::max(track.left + trR * 2.0f, thumbX), track.bottom);
+                    rt_->FillRoundedRectangle(D2D1::RoundedRect(filled, trR, trR), fillBr.Get());
+                    float thumbR = active ? (7.2f * dpi) : (6.2f * dpi);
+                    if (active) {
+                        ComPtr<ID2D1SolidColorBrush> haloBr;
+                        rt_->CreateSolidColorBrush(D2D1::ColorF(0x22C55E, 0.30f), &haloBr);
+                        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, midY), thumbR + 3.0f * dpi, thumbR + 3.0f * dpi), haloBr.Get());
+                    }
+                    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, midY), thumbR, thumbR), thumbBr.Get());
+                    rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, midY), thumbR, thumbR), fillBr.Get(), 1.6f * dpi);
+                    wchar_t vbuf[24]{};
+                    swprintf_s(vbuf, L"%d%s", static_cast<int>(std::lround(clamped)), fmtSuffix);
+                    if (lblFmt) {
+                        D2D1_RECT_F vr = D2D1::RectF(track.right + 6.0f * dpi, outlineBarRect_.top,
+                                                     track.right + 42.0f * dpi, outlineBarRect_.bottom);
+                        rt_->DrawTextW(vbuf, static_cast<UINT32>(wcslen(vbuf)), lblFmt.Get(), vr, dotBr.Get());
+                    }
+                };
+                drawWmSlider(tr(StrId::LblAngle), wmAngleTrack_, activeWmAngle_, -180.0f, 180.0f,
+                             draggingSlider_ == ActiveSlider::WmAngle || hoverSlider_ == ActiveSlider::WmAngle, L"°");
+                drawWmSlider(tr(StrId::LblOpacity), wmOpacityTrack_, activeWmOpacity_ * 100.0f, 5.0f, 100.0f,
+                             draggingSlider_ == ActiveSlider::WmOpacity || hoverSlider_ == ActiveSlider::WmOpacity, L"%");
+
+                ComPtr<ID2D1SolidColorBrush> boxBg, boxBd, clrFg;
+                rt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.60f), &boxBg);
+                rt_->CreateSolidColorBrush(D2D1::ColorF(0x64748B, 0.85f), &boxBd);
+                rt_->CreateSolidColorBrush(D2D1::ColorF(0xFCA5A5, 1.0f), &clrFg);
+                for (size_t i = 0; i < outlineButtons_.size(); ++i) {
+                    const auto& b = outlineButtons_[i];
+                    if (b.id != ActionId::WatermarkClear) continue;
+                    const bool hov = (hoverBarIdx_ == 2 && hoverBtnIdx_ == static_cast<int>(i));
+                    rt_->FillRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi),
+                                              hov ? hoverBg.Get() : boxBg.Get());
+                    rt_->DrawRoundedRectangle(D2D1::RoundedRect(b.rect, 4.0f * dpi, 4.0f * dpi),
+                                              hov ? ringBr.Get() : boxBd.Get(), 1.0f * dpi);
+                    const wchar_t* cl = tr(StrId::WatermarkClear);
+                    ComPtr<IDWriteTextFormat> clrFmt;
+                    if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                                                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                                 11.5f * dpi, L"zh-CN", &clrFmt))) {
+                        clrFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        clrFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        clrFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        rt_->DrawTextW(cl, static_cast<UINT32>(wcslen(cl)), clrFmt.Get(), b.rect, clrFg.Get());
+                    }
+                }
+            } else {
+                if (lblFmt) {
+                    D2D1_RECT_F lr = D2D1::RectF(outlineBarRect_.left + 6.0f * dpi, outlineBarRect_.top,
+                                                 outlineBarRect_.left + 42.0f * dpi, outlineBarRect_.bottom);
+                    const wchar_t* outLbl = tr(StrId::LblOutline);
+                    rt_->DrawTextW(outLbl, static_cast<UINT32>(wcslen(outLbl)), lblFmt.Get(), lr, dotBr.Get());
+                }
+
+                uint32_t curOutCol = textEditing_ ? textOutlineColor_
+                                                  : (selIsText ? doc_.items()[selectedItem_].outlineColorRgb : activeOutlineColor_);
+                float curOutW = textEditing_ ? textOutlineWidth_
+                                             : (selIsText ? doc_.items()[selectedItem_].outlineWidth : activeOutlineWidth_);
+
+                for (size_t i = 0; i < outlineButtons_.size(); ++i) {
+                    const auto& b = outlineButtons_[i];
+                    float cx = (b.rect.left + b.rect.right) * 0.5f;
+                    float cy = (b.rect.top + b.rect.bottom) * 0.5f;
+                    if (b.id == ActionId::OutlineCustomColor) {
+                        drawCustomColorWheel(cx, cy, 7.2f * dpi, curOutCol, !isInPalette(curOutCol, kOutlinePalette));
+                    } else {
+                        ComPtr<ID2D1SolidColorBrush> cBr;
+                        rt_->CreateSolidColorBrush(colorFromRGB(b.colorRgb), &cBr);
+                        float r = 7.0f * dpi;
+                        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), cBr.Get());
+                        if (curOutCol == b.colorRgb) {
+                            rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r + 2.5f * dpi, r + 2.5f * dpi), ringBr.Get(), 1.8f * dpi);
+                        }
+                    }
+                }
+
+                const bool outSlActive = (draggingSlider_ == ActiveSlider::OutlineWidth || hoverSlider_ == ActiveSlider::OutlineWidth);
+                drawSlider(outlineSliderTrack_, outlineBarRect_, curOutW, kMinOutlineW, kMaxOutlineW, outSlActive);
+            }
         }
     }
 
@@ -1269,15 +1988,22 @@ void OverlayWindow::render() {
     const float H = static_cast<float>(screenImg_.height);
     rt_->DrawBitmap(screenBmp_.Get(), D2D1::RectF(0, 0, W, H));
 
-    // 四块暗色遮罩挖空选区（零复杂几何运算，性能极致）
+    // 四块暗色遮罩挖空选区（未框选悬停时使用平滑插值矩形 animHoverRect_，过渡丝滑）
     ComPtr<ID2D1SolidColorBrush> maskBr;
     rt_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.45f), &maskBr);
-    RECT hole = hasSelection_ ? selRect_ : (hasHoverWin_ ? hoverWinRect_ : RECT{});
-    if (rectW(hole) > 0 && rectH(hole) > 0) {
-        rt_->FillRectangle(D2D1::RectF(0, 0, W, (float)hole.top), maskBr.Get());
-        rt_->FillRectangle(D2D1::RectF(0, (float)hole.bottom, W, H), maskBr.Get());
-        rt_->FillRectangle(D2D1::RectF(0, (float)hole.top, (float)hole.left, (float)hole.bottom), maskBr.Get());
-        rt_->FillRectangle(D2D1::RectF((float)hole.right, (float)hole.top, W, (float)hole.bottom), maskBr.Get());
+    D2D1_RECT_F holeF{};
+    if (hasSelection_) {
+        holeF = D2D1::RectF((float)selRect_.left, (float)selRect_.top, (float)selRect_.right, (float)selRect_.bottom);
+    } else if (hasHoverWin_) {
+        holeF = hasAnimHover_ ? animHoverRect_
+                              : D2D1::RectF((float)hoverWinRect_.left, (float)hoverWinRect_.top,
+                                            (float)hoverWinRect_.right, (float)hoverWinRect_.bottom);
+    }
+    if (holeF.right > holeF.left && holeF.bottom > holeF.top) {
+        rt_->FillRectangle(D2D1::RectF(0, 0, W, holeF.top), maskBr.Get());
+        rt_->FillRectangle(D2D1::RectF(0, holeF.bottom, W, H), maskBr.Get());
+        rt_->FillRectangle(D2D1::RectF(0, holeF.top, holeF.left, holeF.bottom), maskBr.Get());
+        rt_->FillRectangle(D2D1::RectF(holeF.right, holeF.top, W, holeF.bottom), maskBr.Get());
     } else {
         rt_->FillRectangle(D2D1::RectF(0, 0, W, H), maskBr.Get());
     }
@@ -1289,18 +2015,49 @@ void OverlayWindow::render() {
         rt_->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         for (int i = 0; i < static_cast<int>(doc_.items().size()); ++i) {
             if (textEditing_ && i == editingTextIdx_) continue; // 正在编辑的原文字由直绘编辑器呈现
-            bool highlight = (i == selectedItem_) || (i == hoverItem_ && dragMode_ == DragMode::None);
-            AnnotationDocument::drawItem(rt_.Get(), screenImg_, doc_.items()[i],
+            const auto& item = doc_.items()[i];
+            if (item.type == ToolType::Watermark) {
+                AnnotationDocument::drawWatermarkTiled(
+                    rt_.Get(), clip, item.text, item.fontFamily, item.fontSize,
+                    item.colorRgb, item.watermarkAngle, item.watermarkOpacity, 1.0f);
+                continue;
+            }
+            if (distEditing_ && i == distEditIdx_ && item.type == ToolType::Distance) {
+                AnnotationDocument::DistanceInlineEditDraw ed;
+                const bool showBuf = (!distEditInBar_ || !distEditBuf_.empty());
+                if (showBuf) {
+                    ed.editBuf = &distEditBuf_;
+                    ed.anchorPos = distEditInBar_ ? distEditCaret_ : distEditAnchor_;
+                    ed.caretPos = distEditCaret_;
+                    ed.showFrame = !distEditInBar_;
+                    ed.caretVisible = !distEditInBar_ && caretVisible_;
+                }
+                AnnotationDocument::drawDistanceMeasure(
+                    rt_.Get(), item.start, item.end, item.colorRgb, item.strokeWidth,
+                    item.distUnit, item.distDecimals,
+                    showBuf ? true : false, item.distCustomValue, 1.0f,
+                    showBuf ? &ed : nullptr);
+                continue;
+            }
+            bool highlight = (i == selectedItem_);
+            AnnotationDocument::drawItem(rt_.Get(), screenImg_, item,
                                          highlight, D2D1::Point2F(0, 0));
         }
         if (hasDraft_) {
-            AnnotationDocument::drawItem(rt_.Get(), screenImg_, draftItem_, false, D2D1::Point2F(0, 0));
+            if (draftItem_.type == ToolType::Angle) {
+                AnnotationDocument::drawAngleMeasure(
+                    rt_.Get(), draftItem_.start, draftItem_.end, draftItem_.angleEnd,
+                    angleWaitingSecondArm_, draftItem_.colorRgb, draftItem_.strokeWidth,
+                    draftItem_.angleRange, draftItem_.angleUnit, draftItem_.angleDecimals, 1.0f);
+            } else {
+                AnnotationDocument::drawItem(rt_.Get(), screenImg_, draftItem_, false, D2D1::Point2F(0, 0));
+            }
         }
         if (textEditing_) {
             drawActiveTextEdit(dpi);
         }
-        // 马赛克/模糊涂抹模式：在选区内实时绘制圆形笔刷预览圈
-        if ((activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur) && maskBrushMode_ &&
+        // 马赛克/模糊/橡皮擦涂抹模式：在选区内实时绘制圆形笔刷预览圈
+        if ((activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur || activeTool_ == ToolType::SmartErase) && maskBrushMode_ &&
             !textEditing_ && hoverBtnIdx_ < 0 && hoverSlider_ == ActiveSlider::None &&
             PtInRect(&selRect_, lastMousePt_)) {
             float r = maskBrushDiameter(activeStrokeWidth_) * 0.5f;
@@ -1313,6 +2070,14 @@ void OverlayWindow::render() {
             }
         }
         rt_->PopAxisAlignedClip();
+    }
+
+    // 原图沉浸式 OCR / 翻译覆盖层（仅屏幕实时叠加，绝不烧录进复制/保存/贴图导出）
+    if (hasSelection_ && ocrOverlay_.active() && rectW(selRect_) > 0 && rectH(selRect_) > 0) {
+        D2D1_RECT_F selF = D2D1::RectF((float)selRect_.left, (float)selRect_.top,
+                                       (float)selRect_.right, (float)selRect_.bottom);
+        ocrOverlay_.render(rt_.Get(), selF, dpi);
+        drawOrigPreview(dpi);
     }
 
     if ((ocrBusy_ || translateBusy_) && hasSelection_) {
@@ -1339,23 +2104,31 @@ void OverlayWindow::render() {
     drawToolbar(dpi);
     drawMagnifier(dpi);
 
-    // 短暂 Toast 提示（如已复制色值）
+    // 短暂 Toast 提示（如已复制色值、翻译自动切侧边栏）
     if (!toastText_.empty() && GetTickCount64() < toastUntil_) {
         RECT mon = getMonitorRectForPoint(screenPt, virtualBounds_);
         float tw = 210.0f * dpi, th = 32.0f * dpi;
-        float tx = (mon.left + mon.right - tw) * 0.5f;
-        float ty = mon.top + 36.0f * dpi;
-        ComPtr<ID2D1SolidColorBrush> bg, fg;
-        rt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.92f), &bg);
-        rt_->CreateSolidColorBrush(D2D1::ColorF(0x4ADE80, 1.0f), &fg);
-        D2D1_RECT_F tr = D2D1::RectF(tx, ty, tx + tw, ty + th);
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(tr, 8.0f * dpi, 8.0f * dpi), bg.Get());
         ComPtr<IDWriteTextFormat> fmt;
         if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                                      DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                                      13.0f * dpi, L"zh-CN", &fmt))) {
             fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            ComPtr<IDWriteTextLayout> tl;
+            if (SUCCEEDED(gfx().dwrite->CreateTextLayout(toastText_.c_str(), static_cast<UINT32>(toastText_.size()),
+                                                         fmt.Get(), 900.0f * dpi, th, &tl))) {
+                DWRITE_TEXT_METRICS tm{};
+                tl->GetMetrics(&tm);
+                tw = std::max(tw, tm.widthIncludingTrailingWhitespace + 28.0f * dpi);
+            }
+            float tx = (mon.left + mon.right - tw) * 0.5f;
+            float ty = mon.top + 36.0f * dpi;
+            ComPtr<ID2D1SolidColorBrush> bg, fg;
+            rt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.92f), &bg);
+            rt_->CreateSolidColorBrush(D2D1::ColorF(0x4ADE80, 1.0f), &fg);
+            D2D1_RECT_F tr = D2D1::RectF(tx, ty, tx + tw, ty + th);
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(tr, 8.0f * dpi, 8.0f * dpi), bg.Get());
             rt_->DrawTextW(toastText_.c_str(), static_cast<UINT32>(toastText_.size()), fmt.Get(), tr, fg.Get());
         }
     }
@@ -1675,7 +2448,8 @@ void OverlayWindow::commitTextEdit(bool keep) {
                 item.outlineWidth = textOutlineWidth_;
                 item.start = textPos_;
                 item.end = textPos_;
-                selectedItem_ = editingTextIdx_;
+                selectedItem_ = -1;
+                hoverItem_ = -1;
             }
         } else if (!blank) {
             doc_.pushUndoSnapshot();
@@ -1692,7 +2466,9 @@ void OverlayWindow::commitTextEdit(bool keep) {
             a.start = textPos_;
             a.end = textPos_;
             a.text = std::move(textBuf_);
-            selectedItem_ = doc_.add(std::move(a));
+            doc_.add(std::move(a));
+            selectedItem_ = -1;
+            hoverItem_ = -1;
         }
     }
     textBuf_.clear();
@@ -1700,6 +2476,238 @@ void OverlayWindow::commitTextEdit(bool keep) {
     if (hwnd_) {
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
+}
+
+void OverlayWindow::beginDistEdit(int itemIdx, bool inBar) {
+    commitTextEdit(true);
+    if (distEditing_) {
+        commitDistEdit(true);
+    }
+    if (itemIdx >= 0 && itemIdx < static_cast<int>(doc_.items().size()) &&
+        doc_.items()[itemIdx].type == ToolType::Distance) {
+        selectedItem_ = itemIdx;
+        distEditIdx_ = itemIdx;
+        const auto& item = doc_.items()[itemIdx];
+        if (item.distHasCustom) {
+            distEditBuf_ = formatDistanceShortNumber(item.distCustomValue);
+        } else {
+            float len = std::hypot(item.end.x - item.start.x, item.end.y - item.start.y);
+            distEditBuf_ = formatDistanceNumber(len, item.distUnit, item.distDecimals, false, 0.0);
+        }
+    } else {
+        distEditIdx_ = -1;
+        distEditBuf_ = activeDistHasCustom_ ? formatDistanceShortNumber(activeDistCustomVal_) : L"";
+    }
+    distEditing_ = true;
+    distEditInBar_ = inBar;
+    distEditAnchor_ = 0;
+    distEditCaret_ = distEditBuf_.size();
+    distEditSelecting_ = false;
+    caretVisible_ = true;
+    if (hwnd_) {
+        SetTimer(hwnd_, kTimerCaret, 530, nullptr);
+        SetFocus(hwnd_);
+        SendMessageW(hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd_), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void OverlayWindow::commitDistEdit(bool apply) {
+    if (!distEditing_) return;
+    if (apply) {
+        bool nextHas = false;
+        double nextVal = 0.0;
+        if (parseDistanceCustomInput(distEditBuf_, nextHas, nextVal)) {
+            if (distEditIdx_ >= 0 && distEditIdx_ < static_cast<int>(doc_.items().size()) &&
+                doc_.items()[distEditIdx_].type == ToolType::Distance) {
+                const auto& cur = doc_.items()[distEditIdx_];
+                if (cur.distHasCustom != nextHas || (nextHas && std::fabs(cur.distCustomValue - nextVal) > 1e-9)) {
+                    doc_.pushUndoSnapshot();
+                    doc_.itemsMut()[distEditIdx_].distHasCustom = nextHas;
+                    doc_.itemsMut()[distEditIdx_].distCustomValue = nextVal;
+                }
+            } else {
+                activeDistHasCustom_ = nextHas;
+                activeDistCustomVal_ = nextVal;
+            }
+        }
+    }
+    if (distEditSelecting_) {
+        distEditSelecting_ = false;
+        ReleaseCapture();
+    }
+    distEditing_ = false;
+    distEditInBar_ = false;
+    distEditIdx_ = -1;
+    distEditBuf_.clear();
+    distEditCaret_ = 0;
+    distEditAnchor_ = 0;
+    if (hwnd_) {
+        if (!textEditing_) KillTimer(hwnd_, kTimerCaret);
+        SendMessageW(hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd_), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+bool OverlayWindow::deleteDistSelection() {
+    size_t a = std::min(distEditAnchor_, distEditCaret_);
+    size_t b = std::max(distEditAnchor_, distEditCaret_);
+    if (b > a && b <= distEditBuf_.size()) {
+        distEditBuf_.erase(a, b - a);
+        distEditAnchor_ = distEditCaret_ = a;
+        return true;
+    }
+    return false;
+}
+
+bool OverlayWindow::handleDistEditKey(WPARAM wp, bool ctrl, bool shift) {
+    if (!distEditing_) return false;
+    auto resetBlink = [&]() {
+        caretVisible_ = true;
+        if (hwnd_) {
+            SetTimer(hwnd_, kTimerCaret, 530, nullptr);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    };
+    if (wp == VK_RETURN) {
+        commitDistEdit(true);
+        return true;
+    }
+    if (wp == VK_ESCAPE) {
+        commitDistEdit(false);
+        return true;
+    }
+    if (ctrl && wp == 'A') {
+        distEditAnchor_ = 0;
+        distEditCaret_ = distEditBuf_.size();
+        resetBlink();
+        return true;
+    }
+    if (ctrl && (wp == 'C' || wp == 'X')) {
+        size_t a = std::min(distEditAnchor_, distEditCaret_);
+        size_t b = std::max(distEditAnchor_, distEditCaret_);
+        if (b > a && b <= distEditBuf_.size()) {
+            copyTextToClipboard(hwnd_, distEditBuf_.substr(a, b - a));
+            if (wp == 'X') {
+                deleteDistSelection();
+                resetBlink();
+            }
+        }
+        return true;
+    }
+    if (ctrl && wp == 'V') {
+        if (OpenClipboard(hwnd_)) {
+            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+                if (const auto* s = static_cast<const wchar_t*>(GlobalLock(h))) {
+                    deleteDistSelection();
+                    for (const wchar_t* p = s; *p && distEditBuf_.size() < 16; ++p) {
+                        wchar_t c = *p;
+                        if (c >= L'０' && c <= L'９') c = static_cast<wchar_t>(L'0' + (c - L'０'));
+                        if (c == L'。' || c == L'．') c = L'.';
+                        if (c == L'－') c = L'-';
+                        if ((c >= L'0' && c <= L'9') ||
+                            (c == L'.' && distEditBuf_.find(L'.') == std::wstring::npos) ||
+                            (c == L'-' && distEditCaret_ == 0 && distEditBuf_.find(L'-') == std::wstring::npos)) {
+                            distEditBuf_.insert(distEditBuf_.begin() + distEditCaret_, c);
+                            ++distEditCaret_;
+                        }
+                    }
+                    distEditAnchor_ = distEditCaret_;
+                    GlobalUnlock(h);
+                }
+            }
+            CloseClipboard();
+        }
+        resetBlink();
+        return true;
+    }
+    if (wp == VK_BACK) {
+        if (!deleteDistSelection() && distEditCaret_ > 0 && !distEditBuf_.empty()) {
+            distEditBuf_.erase(distEditCaret_ - 1, 1);
+            --distEditCaret_;
+            distEditAnchor_ = distEditCaret_;
+        }
+        resetBlink();
+        return true;
+    }
+    if (wp == VK_DELETE) {
+        if (!deleteDistSelection() && distEditCaret_ < distEditBuf_.size()) {
+            distEditBuf_.erase(distEditCaret_, 1);
+        }
+        resetBlink();
+        return true;
+    }
+    if (wp == VK_LEFT) {
+        if (!shift && distEditAnchor_ != distEditCaret_) {
+            distEditCaret_ = distEditAnchor_ = std::min(distEditAnchor_, distEditCaret_);
+        } else if (distEditCaret_ > 0) {
+            --distEditCaret_;
+            if (!shift) distEditAnchor_ = distEditCaret_;
+        }
+        resetBlink();
+        return true;
+    }
+    if (wp == VK_RIGHT) {
+        if (!shift && distEditAnchor_ != distEditCaret_) {
+            distEditCaret_ = distEditAnchor_ = std::max(distEditAnchor_, distEditCaret_);
+        } else if (distEditCaret_ < distEditBuf_.size()) {
+            ++distEditCaret_;
+            if (!shift) distEditAnchor_ = distEditCaret_;
+        }
+        resetBlink();
+        return true;
+    }
+    if (wp == VK_HOME) {
+        distEditCaret_ = 0;
+        if (!shift) distEditAnchor_ = distEditCaret_;
+        resetBlink();
+        return true;
+    }
+    if (wp == VK_END) {
+        distEditCaret_ = distEditBuf_.size();
+        if (!shift) distEditAnchor_ = distEditCaret_;
+        resetBlink();
+        return true;
+    }
+    return true;
+}
+
+bool OverlayWindow::handleDistEditChar(wchar_t ch) {
+    if (!distEditing_) return false;
+    if (ch == L'\r' || ch == L'\n') {
+        commitDistEdit(true);
+        return true;
+    }
+    if (ch == L'\b' || ch < 0x20) return true;
+    // 兼容中文全角数字与句点
+    if (ch >= L'０' && ch <= L'９') ch = static_cast<wchar_t>(L'0' + (ch - L'０'));
+    if (ch == L'。' || ch == L'．') ch = L'.';
+    if (ch == L'－') ch = L'-';
+
+    const bool isDigit = (ch >= L'0' && ch <= L'9');
+    const bool isDot = (ch == L'.');
+    const bool isMinus = (ch == L'-');
+    if (!isDigit && !isDot && !isMinus) return true;
+
+    const bool hadSel = (distEditAnchor_ != distEditCaret_);
+    size_t selA = std::min(distEditAnchor_, distEditCaret_);
+    size_t selB = std::max(distEditAnchor_, distEditCaret_);
+    std::wstring preview = hadSel ? (distEditBuf_.substr(0, selA) + distEditBuf_.substr(selB)) : distEditBuf_;
+    size_t insertPos = hadSel ? selA : distEditCaret_;
+    if (preview.size() >= 16) return true;
+    if (isDot && preview.find(L'.') != std::wstring::npos) return true;
+    if (isMinus && (insertPos != 0 || preview.find(L'-') != std::wstring::npos)) return true;
+
+    if (hadSel) deleteDistSelection();
+    distEditBuf_.insert(distEditBuf_.begin() + distEditCaret_, ch);
+    ++distEditCaret_;
+    distEditAnchor_ = distEditCaret_;
+    caretVisible_ = true;
+    if (hwnd_) {
+        SetTimer(hwnd_, kTimerCaret, 530, nullptr);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    return true;
 }
 
 bool OverlayWindow::pickCustomColor(uint32_t initialRgb, uint32_t& outRgb) {
@@ -1730,6 +2738,15 @@ void OverlayWindow::applySubSliderFromX(float x) {
 
     if (subSliderIsFont_) {
         float val = std::clamp(std::round(kMinFontSize + t * (kMaxFontSize - kMinFontSize)), kMinFontSize, kMaxFontSize);
+        if (activeTool_ == ToolType::Watermark) {
+            activeWmFontSize_ = val;
+            int wi = ensureWatermarkItem(false);
+            if (wi >= 0) {
+                if (!sliderUndoPushed_) { doc_.pushUndoSnapshot(); sliderUndoPushed_ = true; }
+                doc_.itemsMut()[wi].fontSize = val;
+            }
+            return;
+        }
         activeFontSize_ = val;
         if (textEditing_) {
             textFontSize_ = val;
@@ -1756,6 +2773,9 @@ void OverlayWindow::applySubSliderFromX(float x) {
     } else {
         float val = std::clamp(std::round(kMinStrokeW + t * (kMaxStrokeW - kMinStrokeW)), kMinStrokeW, kMaxStrokeW);
         activeStrokeWidth_ = val;
+        if (angleWaitingSecondArm_ && hasDraft_ && draftItem_.type == ToolType::Angle) {
+            draftItem_.strokeWidth = val;
+        }
         if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
             doc_.items()[selectedItem_].type != ToolType::Text) {
             if (!sliderUndoPushed_) {
@@ -1787,12 +2807,272 @@ void OverlayWindow::applyOutlineWidthFromX(float x) {
     }
 }
 
+int OverlayWindow::findWatermarkItem() const {
+    for (int i = 0; i < static_cast<int>(doc_.items().size()); ++i) {
+        if (doc_.items()[i].type == ToolType::Watermark) return i;
+    }
+    return -1;
+}
+
+int OverlayWindow::ensureWatermarkItem(bool pushUndo) {
+    int idx = findWatermarkItem();
+    if (idx >= 0) return idx;
+    if (pushUndo) doc_.pushUndoSnapshot();
+    Annotation a;
+    a.type = ToolType::Watermark;
+    a.text = activeWmText_.empty() ? L"YGShot" : activeWmText_;
+    a.colorRgb = activeWmColor_;
+    a.fontFamily = activeWmFontFamily_;
+    a.fontSize = activeWmFontSize_;
+    a.watermarkAngle = activeWmAngle_;
+    a.watermarkOpacity = activeWmOpacity_;
+    return doc_.add(std::move(a));
+}
+
+void OverlayWindow::syncWatermarkToDoc() {
+    int idx = findWatermarkItem();
+    if (idx < 0) return;
+    auto& a = doc_.itemsMut()[idx];
+    a.text = activeWmText_;
+    a.colorRgb = activeWmColor_;
+    a.fontFamily = activeWmFontFamily_;
+    a.fontSize = activeWmFontSize_;
+    a.watermarkAngle = activeWmAngle_;
+    a.watermarkOpacity = activeWmOpacity_;
+}
+
+void OverlayWindow::applyWmAngleFromX(float x) {
+    float span = wmAngleTrack_.right - wmAngleTrack_.left;
+    if (span <= 1.0f) return;
+    float t = std::clamp((x - wmAngleTrack_.left) / span, 0.0f, 1.0f);
+    float val = std::clamp(std::round(-180.0f + t * 360.0f), -180.0f, 180.0f);
+    activeWmAngle_ = val;
+    int wi = ensureWatermarkItem(false);
+    if (wi >= 0) {
+        if (!sliderUndoPushed_) { doc_.pushUndoSnapshot(); sliderUndoPushed_ = true; }
+        doc_.itemsMut()[wi].watermarkAngle = val;
+    }
+}
+
+void OverlayWindow::applyWmOpacityFromX(float x) {
+    float span = wmOpacityTrack_.right - wmOpacityTrack_.left;
+    if (span <= 1.0f) return;
+    float t = std::clamp((x - wmOpacityTrack_.left) / span, 0.0f, 1.0f);
+    float pct = std::clamp(std::round(5.0f + t * 95.0f), 5.0f, 100.0f);
+    activeWmOpacity_ = pct / 100.0f;
+    int wi = ensureWatermarkItem(false);
+    if (wi >= 0) {
+        if (!sliderUndoPushed_) { doc_.pushUndoSnapshot(); sliderUndoPushed_ = true; }
+        doc_.itemsMut()[wi].watermarkOpacity = activeWmOpacity_;
+    }
+}
+
+void OverlayWindow::beginWmTextEdit() {
+    commitTextEdit(true);
+    commitDistEdit(true);
+    if (wmEditing_) return;
+    wmEditing_ = true;
+    wmPrevText_ = activeWmText_;
+    wmEditBuf_ = activeWmText_;
+    wmImeComp_.clear();
+    wmEditAnchor_ = 0;
+    wmEditCaret_ = wmEditBuf_.size();
+    caretVisible_ = true;
+    if (hwnd_) {
+        if (savedImc_) ImmAssociateContext(hwnd_, savedImc_);
+        for (const auto& b : subButtons_) {
+            if (b.id == ActionId::WatermarkText) {
+                if (HIMC himc = ImmGetContext(hwnd_)) {
+                    COMPOSITIONFORM cf{};
+                    cf.dwStyle = CFS_POINT;
+                    cf.ptCurrentPos = POINT{ static_cast<LONG>(b.rect.left + 6.0f), static_cast<LONG>(b.rect.bottom + 2.0f) };
+                    ImmSetCompositionWindow(himc, &cf);
+                    ImmReleaseContext(hwnd_, himc);
+                }
+                break;
+            }
+        }
+        SetTimer(hwnd_, kTimerCaret, 530, nullptr);
+        SetFocus(hwnd_);
+        SendMessageW(hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd_), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void OverlayWindow::commitWmTextEdit(bool apply) {
+    if (!wmEditing_) return;
+    if (apply) {
+        if (wmEditBuf_ != wmPrevText_) {
+            int wi = findWatermarkItem();
+            if (wi >= 0) {
+                // 先恢复旧值压入撤销栈，再写新值，确保 Ctrl+Z 完整撤回
+                doc_.itemsMut()[wi].text = wmPrevText_;
+                doc_.pushUndoSnapshot();
+                doc_.itemsMut()[wi].text = wmEditBuf_;
+            }
+            activeWmText_ = wmEditBuf_;
+        }
+    } else {
+        activeWmText_ = wmPrevText_;
+        syncWatermarkToDoc();
+    }
+    wmEditing_ = false;
+    wmImeComp_.clear();
+    wmEditBuf_.clear();
+    wmEditCaret_ = wmEditAnchor_ = 0;
+    if (hwnd_) {
+        if (!textEditing_ && !distEditing_) KillTimer(hwnd_, kTimerCaret);
+        if (!textEditing_) ImmAssociateContext(hwnd_, nullptr);
+        SendMessageW(hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd_), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+bool OverlayWindow::deleteWmSelection() {
+    size_t a = std::min(wmEditAnchor_, wmEditCaret_);
+    size_t b = std::max(wmEditAnchor_, wmEditCaret_);
+    if (b > a && b <= wmEditBuf_.size()) {
+        wmEditBuf_.erase(a, b - a);
+        wmEditAnchor_ = wmEditCaret_ = a;
+        return true;
+    }
+    return false;
+}
+
+void OverlayWindow::insertWmEditText(const std::wstring& s) {
+    if (s.empty()) return;
+    deleteWmSelection();
+    size_t pos = std::min(wmEditCaret_, wmEditBuf_.size());
+    std::wstring clean;
+    for (wchar_t c : s) {
+        if (c != L'\r' && c != L'\n' && wmEditBuf_.size() + clean.size() < 48) clean.push_back(c);
+    }
+    if (!clean.empty()) {
+        wmEditBuf_.insert(pos, clean);
+        wmEditCaret_ = wmEditAnchor_ = pos + clean.size();
+        activeWmText_ = wmEditBuf_;
+        syncWatermarkToDoc();
+    }
+}
+
+bool OverlayWindow::handleWmEditKey(WPARAM wp, bool ctrl, bool shift) {
+    if (!wmEditing_) return false;
+    auto resetBlink = [&]() {
+        caretVisible_ = true;
+        if (hwnd_) {
+            SetTimer(hwnd_, kTimerCaret, 530, nullptr);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    };
+    if (wp == VK_RETURN) { commitWmTextEdit(true); return true; }
+    if (wp == VK_ESCAPE) { commitWmTextEdit(false); return true; }
+    if (ctrl && wp == 'A') { wmEditAnchor_ = 0; wmEditCaret_ = wmEditBuf_.size(); resetBlink(); return true; }
+    if (ctrl && (wp == 'C' || wp == 'X')) {
+        size_t a = std::min(wmEditAnchor_, wmEditCaret_);
+        size_t b = std::max(wmEditAnchor_, wmEditCaret_);
+        if (b > a && b <= wmEditBuf_.size()) {
+            copyTextToClipboard(hwnd_, wmEditBuf_.substr(a, b - a));
+            if (wp == 'X') {
+                deleteWmSelection();
+                activeWmText_ = wmEditBuf_;
+                syncWatermarkToDoc();
+                resetBlink();
+            }
+        }
+        return true;
+    }
+    if (ctrl && wp == 'V') {
+        if (OpenClipboard(hwnd_)) {
+            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+                if (const auto* s = static_cast<const wchar_t*>(GlobalLock(h))) {
+                    insertWmEditText(s);
+                    GlobalUnlock(h);
+                }
+            }
+            CloseClipboard();
+        }
+        resetBlink();
+        return true;
+    }
+    if (wp == VK_BACK) {
+        if (!deleteWmSelection() && wmEditCaret_ > 0 && !wmEditBuf_.empty()) {
+            size_t delEnd = std::min(wmEditCaret_, wmEditBuf_.size());
+            size_t delStart = delEnd - 1;
+            if (delStart > 0 && wmEditBuf_[delStart] >= 0xDC00 && wmEditBuf_[delStart] <= 0xDFFF &&
+                wmEditBuf_[delStart - 1] >= 0xD800 && wmEditBuf_[delStart - 1] <= 0xDBFF) {
+                --delStart;
+            }
+            wmEditBuf_.erase(delStart, delEnd - delStart);
+            wmEditCaret_ = wmEditAnchor_ = delStart;
+        }
+        activeWmText_ = wmEditBuf_;
+        syncWatermarkToDoc();
+        resetBlink();
+        return true;
+    }
+    if (wp == VK_DELETE) {
+        if (!deleteWmSelection() && wmEditCaret_ < wmEditBuf_.size()) {
+            wmEditBuf_.erase(wmEditCaret_, 1);
+        }
+        activeWmText_ = wmEditBuf_;
+        syncWatermarkToDoc();
+        resetBlink();
+        return true;
+    }
+    if (wp == VK_LEFT) {
+        if (!shift && wmEditAnchor_ != wmEditCaret_) {
+            wmEditCaret_ = wmEditAnchor_ = std::min(wmEditAnchor_, wmEditCaret_);
+        } else if (wmEditCaret_ > 0) {
+            --wmEditCaret_;
+            if (!shift) wmEditAnchor_ = wmEditCaret_;
+        }
+        resetBlink();
+        return true;
+    }
+    if (wp == VK_RIGHT) {
+        if (!shift && wmEditAnchor_ != wmEditCaret_) {
+            wmEditCaret_ = wmEditAnchor_ = std::max(wmEditAnchor_, wmEditCaret_);
+        } else if (wmEditCaret_ < wmEditBuf_.size()) {
+            ++wmEditCaret_;
+            if (!shift) wmEditAnchor_ = wmEditCaret_;
+        }
+        resetBlink();
+        return true;
+    }
+    if (wp == VK_HOME) { wmEditCaret_ = 0; if (!shift) wmEditAnchor_ = 0; resetBlink(); return true; }
+    if (wp == VK_END)  { wmEditCaret_ = wmEditBuf_.size(); if (!shift) wmEditAnchor_ = wmEditCaret_; resetBlink(); return true; }
+    return true;
+}
+
+bool OverlayWindow::handleWmEditChar(wchar_t ch) {
+    if (!wmEditing_) return false;
+    if (ch == L'\r' || ch == L'\n') { commitWmTextEdit(true); return true; }
+    if (ch == L'\b' || ch < 0x20) return true;
+    insertWmEditText(std::wstring(1, ch));
+    caretVisible_ = true;
+    if (hwnd_) {
+        SetTimer(hwnd_, kTimerCaret, 530, nullptr);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    return true;
+}
+
 void OverlayWindow::handleButtonClick(ActionId id) {
     // 正在打字时点字体/颜色/粗体/斜体/描边/描边色不中断编辑，直接实时生效！
     const bool isStyleBtn =
         static_cast<int>(id) >= static_cast<int>(ActionId::TextFont);
     if (!isStyleBtn) {
         commitTextEdit(true);
+        if (angleWaitingSecondArm_) {
+            angleWaitingSecondArm_ = false;
+            hasDraft_ = false;
+        }
+    }
+    if (id != ActionId::DistCustom && distEditing_) {
+        commitDistEdit(true);
+    }
+    if (id != ActionId::WatermarkText && wmEditing_) {
+        commitWmTextEdit(true);
     }
 
     auto toggleTool = [&](ToolType t) {
@@ -1807,9 +3087,12 @@ void OverlayWindow::handleButtonClick(ActionId id) {
         }
     };
     auto applyColorToSelected = [&](uint32_t rgb) {
+        if (angleWaitingSecondArm_ && hasDraft_ && draftItem_.type == ToolType::Angle) {
+            draftItem_.colorRgb = rgb;
+        }
         if (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size())) {
             auto t = doc_.items()[selectedItem_].type;
-            if (t != ToolType::Mosaic && t != ToolType::Blur) {
+            if (t != ToolType::Mosaic && t != ToolType::Blur && t != ToolType::SmartErase) {
                 doc_.pushUndoSnapshot();
                 doc_.itemsMut()[selectedItem_].colorRgb = rgb;
             }
@@ -1825,7 +3108,9 @@ void OverlayWindow::handleButtonClick(ActionId id) {
     switch (id) {
     case ActionId::GroupShape:
         if (activeTool_ == ToolType::Rect || activeTool_ == ToolType::Ellipse ||
-            activeTool_ == ToolType::Line || activeTool_ == ToolType::Arrow) {
+            activeTool_ == ToolType::Triangle || activeTool_ == ToolType::Line ||
+            activeTool_ == ToolType::Arrow || activeTool_ == ToolType::Distance ||
+            activeTool_ == ToolType::Angle) {
             activeTool_ = ToolType::None;
         } else {
             activeTool_ = lastShapeTool_;
@@ -1841,7 +3126,7 @@ void OverlayWindow::handleButtonClick(ActionId id) {
         selectedItem_ = -1;
         break;
     case ActionId::GroupMask:
-        if (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur) {
+        if (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur || activeTool_ == ToolType::SmartErase) {
             activeTool_ = ToolType::None;
         } else {
             activeTool_ = lastMaskTool_;
@@ -1850,25 +3135,86 @@ void OverlayWindow::handleButtonClick(ActionId id) {
         break;
     case ActionId::ToolRect:        selectSubTool(ToolType::Rect, lastShapeTool_); break;
     case ActionId::ToolEllipse:     selectSubTool(ToolType::Ellipse, lastShapeTool_); break;
+    case ActionId::ToolTriangle:    selectSubTool(ToolType::Triangle, lastShapeTool_); break;
     case ActionId::ToolLine:        selectSubTool(ToolType::Line, lastShapeTool_); break;
     case ActionId::ToolArrow:       selectSubTool(ToolType::Arrow, lastShapeTool_); break;
+    case ActionId::ToolDistance:    selectSubTool(ToolType::Distance, lastShapeTool_); break;
+    case ActionId::ToolAngle:       selectSubTool(ToolType::Angle, lastShapeTool_); break;
     case ActionId::ToolPen:         selectSubTool(ToolType::Pen, lastBrushTool_); break;
     case ActionId::ToolHighlighter: selectSubTool(ToolType::Highlighter, lastBrushTool_); break;
     case ActionId::ToolMosaic:      selectSubTool(ToolType::Mosaic, lastMaskTool_); break;
     case ActionId::ToolBlur:        selectSubTool(ToolType::Blur, lastMaskTool_); break;
+    case ActionId::ToolSmartErase:
+        selectSubTool(ToolType::SmartErase, lastMaskTool_);
+        maskBrushMode_ = false; // 智能橡皮擦默认矩形框选（随时可在右侧切换画笔涂抹）
+        break;
     case ActionId::MaskBrush:
         maskBrushMode_ = true;
-        if (activeTool_ != ToolType::Mosaic && activeTool_ != ToolType::Blur) activeTool_ = lastMaskTool_;
+        if (activeTool_ != ToolType::Mosaic && activeTool_ != ToolType::Blur && activeTool_ != ToolType::SmartErase) activeTool_ = lastMaskTool_;
         selectedItem_ = -1;
         break;
     case ActionId::MaskRect:
         maskBrushMode_ = false;
-        if (activeTool_ != ToolType::Mosaic && activeTool_ != ToolType::Blur) activeTool_ = lastMaskTool_;
+        if (activeTool_ != ToolType::Mosaic && activeTool_ != ToolType::Blur && activeTool_ != ToolType::SmartErase) activeTool_ = lastMaskTool_;
         selectedItem_ = -1;
         break;
     case ActionId::ToolMagnifier:   toggleTool(ToolType::Magnifier); break;
+    case ActionId::MagCircle:
+        magnifierRectMode_ = false;
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Magnifier) {
+            doc_.pushUndoSnapshot();
+            doc_.itemsMut()[selectedItem_].magnifierRect = false;
+        } else {
+            activeTool_ = ToolType::Magnifier;
+            selectedItem_ = -1;
+        }
+        break;
+    case ActionId::MagRect:
+        magnifierRectMode_ = true;
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Magnifier) {
+            doc_.pushUndoSnapshot();
+            doc_.itemsMut()[selectedItem_].magnifierRect = true;
+        } else {
+            activeTool_ = ToolType::Magnifier;
+            selectedItem_ = -1;
+        }
+        break;
     case ActionId::ToolStep:        toggleTool(ToolType::Step); break;
     case ActionId::ToolText:        toggleTool(ToolType::Text); break;
+    case ActionId::ToolWatermark: {
+        if (activeTool_ == ToolType::Watermark) {
+            activeTool_ = ToolType::None;
+        } else {
+            activeTool_ = ToolType::Watermark;
+            selectedItem_ = -1;
+            int wi = findWatermarkItem();
+            if (wi >= 0) {
+                const auto& a = doc_.items()[wi];
+                activeWmText_ = a.text;
+                activeWmColor_ = a.colorRgb;
+                activeWmFontFamily_ = a.fontFamily;
+                activeWmFontSize_ = a.fontSize;
+                activeWmAngle_ = a.watermarkAngle;
+                activeWmOpacity_ = a.watermarkOpacity;
+            } else {
+                ensureWatermarkItem(true);
+            }
+        }
+        break;
+    }
+    case ActionId::WatermarkText:
+        beginWmTextEdit();
+        break;
+    case ActionId::WatermarkClear: {
+        int wi = findWatermarkItem();
+        if (wi >= 0) {
+            doc_.removeAt(wi);
+        }
+        activeTool_ = ToolType::None;
+        break;
+    }
     case ActionId::Undo:            doc_.undo(); selectedItem_ = -1; break;
     case ActionId::Redo:            doc_.redo(); selectedItem_ = -1; break;
     case ActionId::Ocr:             triggerOcr(); return;
@@ -1902,19 +3248,29 @@ void OverlayWindow::handleButtonClick(ActionId id) {
         const bool selIsText = (!textEditing_ && selectedItem_ >= 0 &&
                                 selectedItem_ < static_cast<int>(doc_.items().size()) &&
                                 doc_.items()[selectedItem_].type == ToolType::Text);
-        std::wstring curFam = textEditing_ ? textFontFamily_
-                            : (selIsText ? doc_.items()[selectedItem_].fontFamily : activeFontFamily_);
+        std::wstring curFam = (activeTool_ == ToolType::Watermark) ? activeWmFontFamily_
+                            : (textEditing_ ? textFontFamily_
+                                            : (selIsText ? doc_.items()[selectedItem_].fontFamily : activeFontFamily_));
         std::wstring picked;
         bool ok = pickFontFamilyMenu(hwnd_, menuPt, curFam, picked, hasBtnScr ? &btnScr : nullptr);
         SetForegroundWindow(hwnd_);
         SetFocus(hwnd_);
         if (ok && !picked.empty()) {
-            activeFontFamily_ = picked;
-            if (textEditing_) {
-                textFontFamily_ = picked;
-                updateTextCaret();
+            if (activeTool_ == ToolType::Watermark) {
+                activeWmFontFamily_ = picked;
+                int wi = ensureWatermarkItem(false);
+                if (wi >= 0) {
+                    doc_.pushUndoSnapshot();
+                    doc_.itemsMut()[wi].fontFamily = picked;
+                }
+            } else {
+                activeFontFamily_ = picked;
+                if (textEditing_) {
+                    textFontFamily_ = picked;
+                    updateTextCaret();
+                }
+                applyToSelectedText([&](Annotation& a) { a.fontFamily = picked; });
             }
-            applyToSelectedText([&](Annotation& a) { a.fontFamily = picked; });
         } else if (textEditing_) {
             updateTextCaret();
         }
@@ -1940,18 +3296,38 @@ void OverlayWindow::handleButtonClick(ActionId id) {
     case ActionId::Color6: {
         int idx = static_cast<int>(id) - static_cast<int>(ActionId::Color0);
         if (idx >= 0 && idx < 7) {
-            activeColor_ = kPalette[idx];
-            if (textEditing_) textColor_ = activeColor_;
-            applyColorToSelected(activeColor_);
+            if (activeTool_ == ToolType::Watermark) {
+                activeWmColor_ = kPalette[idx];
+                int wi = ensureWatermarkItem(false);
+                if (wi >= 0) {
+                    doc_.pushUndoSnapshot();
+                    doc_.itemsMut()[wi].colorRgb = activeWmColor_;
+                }
+            } else {
+                activeColor_ = kPalette[idx];
+                if (textEditing_) textColor_ = activeColor_;
+                applyColorToSelected(activeColor_);
+            }
         }
         break;
     }
     case ActionId::CustomColor: {
-        uint32_t picked = activeColor_;
-        if (pickCustomColor(textEditing_ ? textColor_ : activeColor_, picked)) {
-            activeColor_ = picked;
-            if (textEditing_) textColor_ = picked;
-            applyColorToSelected(picked);
+        uint32_t initC = (activeTool_ == ToolType::Watermark) ? activeWmColor_
+                       : (textEditing_ ? textColor_ : activeColor_);
+        uint32_t picked = initC;
+        if (pickCustomColor(initC, picked)) {
+            if (activeTool_ == ToolType::Watermark) {
+                activeWmColor_ = picked;
+                int wi = ensureWatermarkItem(false);
+                if (wi >= 0) {
+                    doc_.pushUndoSnapshot();
+                    doc_.itemsMut()[wi].colorRgb = picked;
+                }
+            } else {
+                activeColor_ = picked;
+                if (textEditing_) textColor_ = picked;
+                applyColorToSelected(picked);
+            }
         }
         break;
     }
@@ -1975,8 +3351,304 @@ void OverlayWindow::handleButtonClick(ActionId id) {
         }
         break;
     }
+    case ActionId::DistUnitMm:
+    case ActionId::DistUnitCm:
+    case ActionId::DistUnitM:
+    case ActionId::DistUnitKm: {
+        DistanceUnit u = (id == ActionId::DistUnitMm) ? DistanceUnit::Mm
+                       : (id == ActionId::DistUnitCm) ? DistanceUnit::Cm
+                       : (id == ActionId::DistUnitM)  ? DistanceUnit::M : DistanceUnit::Km;
+        activeDistUnit_ = u;
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Distance) {
+            doc_.pushUndoSnapshot();
+            doc_.itemsMut()[selectedItem_].distUnit = u;
+        }
+        break;
+    }
+    case ActionId::DistUnitMore: {
+        const bool selIsDist = (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+                                doc_.items()[selectedItem_].type == ToolType::Distance);
+        DistanceUnit curU = selIsDist ? doc_.items()[selectedItem_].distUnit : activeDistUnit_;
+        POINT anchor{};
+        RECT excl{};
+        const RECT* pExcl = nullptr;
+        for (const auto& b : outlineButtons_) {
+            if (b.id == ActionId::DistUnitMore) {
+                anchor = POINT{ virtualBounds_.left + static_cast<int>(std::lround(b.rect.left)),
+                                virtualBounds_.top  + static_cast<int>(std::lround(b.rect.bottom)) + 2 };
+                excl = RECT{ virtualBounds_.left + static_cast<int>(std::lround(b.rect.left)),
+                             virtualBounds_.top  + static_cast<int>(std::lround(b.rect.top)),
+                             virtualBounds_.left + static_cast<int>(std::lround(b.rect.right)),
+                             virtualBounds_.top  + static_cast<int>(std::lround(b.rect.bottom)) };
+                pExcl = &excl;
+                break;
+            }
+        }
+        DistanceUnit picked = curU;
+        if (pickDistanceMoreUnitMenu(hwnd_, anchor, curU, picked, pExcl)) {
+            activeDistUnit_ = picked;
+            if (selIsDist) {
+                doc_.pushUndoSnapshot();
+                doc_.itemsMut()[selectedItem_].distUnit = picked;
+            }
+        }
+        break;
+    }
+    case ActionId::DistDecimals: {
+        const bool selIsDist = (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+                                doc_.items()[selectedItem_].type == ToolType::Distance);
+        int curD = selIsDist ? doc_.items()[selectedItem_].distDecimals : activeDistDecimals_;
+        POINT anchor{};
+        RECT excl{};
+        const RECT* pExcl = nullptr;
+        for (const auto& b : outlineButtons_) {
+            if (b.id == ActionId::DistDecimals) {
+                anchor = POINT{ virtualBounds_.left + static_cast<int>(std::lround(b.rect.left)),
+                                virtualBounds_.top  + static_cast<int>(std::lround(b.rect.bottom)) + 2 };
+                excl = RECT{ virtualBounds_.left + static_cast<int>(std::lround(b.rect.left)),
+                             virtualBounds_.top  + static_cast<int>(std::lround(b.rect.top)),
+                             virtualBounds_.left + static_cast<int>(std::lround(b.rect.right)),
+                             virtualBounds_.top  + static_cast<int>(std::lround(b.rect.bottom)) };
+                pExcl = &excl;
+                break;
+            }
+        }
+        int picked = curD;
+        if (pickDistanceDecimalsMenu(hwnd_, anchor, curD, picked, pExcl)) {
+            activeDistDecimals_ = picked;
+            if (selIsDist) {
+                doc_.pushUndoSnapshot();
+                doc_.itemsMut()[selectedItem_].distDecimals = picked;
+            }
+        }
+        break;
+    }
+    case ActionId::DistCustom: {
+        const bool selIsDist = (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+                                doc_.items()[selectedItem_].type == ToolType::Distance);
+        beginDistEdit(selIsDist ? selectedItem_ : -1, true);
+        break;
+    }
+    case ActionId::Angle360:
+    case ActionId::Angle180: {
+        AngleRange r = (id == ActionId::Angle360) ? AngleRange::Deg360 : AngleRange::Deg180;
+        activeAngleRange_ = r;
+        if (angleWaitingSecondArm_ && hasDraft_ && draftItem_.type == ToolType::Angle) {
+            draftItem_.angleRange = r;
+        }
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Angle) {
+            doc_.pushUndoSnapshot();
+            doc_.itemsMut()[selectedItem_].angleRange = r;
+        }
+        break;
+    }
+    case ActionId::AngleDeg:
+    case ActionId::AngleRad: {
+        AngleUnit u = (id == ActionId::AngleDeg) ? AngleUnit::Degree : AngleUnit::Radian;
+        activeAngleUnit_ = u;
+        if (angleWaitingSecondArm_ && hasDraft_ && draftItem_.type == ToolType::Angle) {
+            draftItem_.angleUnit = u;
+        }
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Angle) {
+            doc_.pushUndoSnapshot();
+            doc_.itemsMut()[selectedItem_].angleUnit = u;
+        }
+        break;
+    }
+    case ActionId::AngleDecimals: {
+        const bool selIsAngle = (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+                                 doc_.items()[selectedItem_].type == ToolType::Angle);
+        int curD = selIsAngle ? doc_.items()[selectedItem_].angleDecimals : activeAngleDecimals_;
+        POINT anchor{};
+        RECT excl{};
+        const RECT* pExcl = nullptr;
+        for (const auto& b : outlineButtons_) {
+            if (b.id == ActionId::AngleDecimals) {
+                anchor = POINT{ virtualBounds_.left + static_cast<int>(std::lround(b.rect.left)),
+                                virtualBounds_.top  + static_cast<int>(std::lround(b.rect.bottom)) + 2 };
+                excl = RECT{
+                    virtualBounds_.left + static_cast<int>(std::lround(b.rect.left)),
+                    virtualBounds_.top  + static_cast<int>(std::lround(b.rect.top)),
+                    virtualBounds_.left + static_cast<int>(std::lround(b.rect.right)),
+                    virtualBounds_.top  + static_cast<int>(std::lround(b.rect.bottom))
+                };
+                pExcl = &excl;
+                break;
+            }
+        }
+        int picked = curD;
+        if (pickDistanceDecimalsMenu(hwnd_, anchor, curD, picked, pExcl)) {
+            activeAngleDecimals_ = picked;
+            if (angleWaitingSecondArm_ && hasDraft_ && draftItem_.type == ToolType::Angle) {
+                draftItem_.angleDecimals = picked;
+            }
+            if (selIsAngle) {
+                doc_.pushUndoSnapshot();
+                doc_.itemsMut()[selectedItem_].angleDecimals = picked;
+            }
+        }
+        break;
+    }
+    }
+    if (activeTool_ != ToolType::None && ocrOverlay_.active()) {
+        ocrOverlay_.clear();
+        ocrOverlayDragging_ = false;
+        origPreviewVisible_ = false;
+        origPreviewDragging_ = false;
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void OverlayWindow::layoutOrigPreview(float dpi) {
+    origPreviewImgRect_ = {};
+    origPreviewCloseRect_ = {};
+    if (!hasSelection_ || !ocrOverlay_.active() || !origPreviewVisible_ || !screenBmp_) {
+        origPreviewCardRect_ = {};
+        return;
+    }
+
+    const float selW = static_cast<float>(rectW(selRect_));
+    const float selH = static_cast<float>(rectH(selRect_));
+    if (selW < 8.0f || selH < 8.0f) return;
+
+    POINT centerScreen{
+        (selRect_.left + selRect_.right) / 2 + virtualBounds_.left,
+        (selRect_.top + selRect_.bottom) / 2 + virtualBounds_.top
+    };
+    RECT mon = getMonitorRectForPoint(centerScreen, virtualBounds_);
+    const float hdrH = 26.0f * dpi;
+    const float pad = 5.0f * dpi;
+    const float gap = 10.0f * dpi;
+    const float margin = 8.0f * dpi;
+    const float maxCardH = std::max(80.0f * dpi, static_cast<float>(rectH(mon)) - margin * 2.0f);
+    const float maxImgH = std::max(40.0f * dpi, maxCardH - hdrH - pad * 2.0f);
+
+    if (!origPreviewCustomPos_) {
+        const float rightAvail = static_cast<float>(mon.right - selRect_.right) - gap - margin - pad * 2.0f;
+        const float leftAvail  = static_cast<float>(selRect_.left - mon.left) - gap - margin - pad * 2.0f;
+        const bool useRight = (rightAvail >= selW) || (rightAvail >= leftAvail);
+        const float availW = useRight ? rightAvail : leftAvail;
+        if (availW < 110.0f * dpi) {
+            // 左右均无足够留白（例如全屏截图）时不强行遮挡原图划词区域
+            return;
+        }
+        float scale = std::min({ 1.0f, availW / selW, maxImgH / selH });
+        float imgW = std::max(40.0f * dpi, selW * scale);
+        float imgH = std::max(24.0f * dpi, selH * scale);
+        float cardW = imgW + pad * 2.0f;
+        float cardH = imgH + hdrH + pad * 2.0f;
+
+        float cx = useRight
+            ? (static_cast<float>(selRect_.right) + gap)
+            : (static_cast<float>(selRect_.left) - gap - cardW);
+        // 默认让原图图片顶边与选区顶边水平齐平，方便逐行并排对照
+        float cy = static_cast<float>(selRect_.top) - hdrH - pad;
+        cy = std::clamp(cy, static_cast<float>(mon.top) + margin,
+                        std::max(static_cast<float>(mon.top) + margin, static_cast<float>(mon.bottom) - margin - cardH));
+        cx = std::clamp(cx, static_cast<float>(mon.left) + margin,
+                        std::max(static_cast<float>(mon.left) + margin, static_cast<float>(mon.right) - margin - cardW));
+        origPreviewCardRect_ = D2D1::RectF(cx, cy, cx + cardW, cy + cardH);
+    } else {
+        float cardW = origPreviewCardRect_.right - origPreviewCardRect_.left;
+        float cardH = origPreviewCardRect_.bottom - origPreviewCardRect_.top;
+        if (cardW < 60.0f || cardH < 50.0f) return;
+        float cx = std::clamp(origPreviewCardRect_.left, static_cast<float>(mon.left) + margin,
+                              std::max(static_cast<float>(mon.left) + margin, static_cast<float>(mon.right) - margin - cardW));
+        float cy = std::clamp(origPreviewCardRect_.top, static_cast<float>(mon.top) + margin,
+                              std::max(static_cast<float>(mon.top) + margin, static_cast<float>(mon.bottom) - margin - cardH));
+        origPreviewCardRect_ = D2D1::RectF(cx, cy, cx + cardW, cy + cardH);
+    }
+
+    origPreviewImgRect_ = D2D1::RectF(
+        origPreviewCardRect_.left + pad,
+        origPreviewCardRect_.top + hdrH + pad,
+        origPreviewCardRect_.right - pad,
+        origPreviewCardRect_.bottom - pad);
+    const float btnSz = 20.0f * dpi;
+    origPreviewCloseRect_ = D2D1::RectF(
+        origPreviewCardRect_.right - pad - btnSz,
+        origPreviewCardRect_.top + (hdrH - btnSz) * 0.5f + 1.0f * dpi,
+        origPreviewCardRect_.right - pad,
+        origPreviewCardRect_.top + (hdrH + btnSz) * 0.5f + 1.0f * dpi);
+}
+
+void OverlayWindow::drawOrigPreview(float dpi) {
+    layoutOrigPreview(dpi);
+    if (origPreviewCardRect_.right <= origPreviewCardRect_.left || !screenBmp_) return;
+
+    ComPtr<ID2D1SolidColorBrush> bgBr, bdBr, txtBr, clsBgBr, clsFgBr;
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.94f), &bgBr);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0x475569, 0.92f), &bdBr);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0xCBD5E1, 1.0f), &txtBr);
+    rt_->CreateSolidColorBrush(origPreviewCloseHover_ ? D2D1::ColorF(0xEF4444, 0.88f) : D2D1::ColorF(0x1E293B, 0.85f), &clsBgBr);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &clsFgBr);
+
+    rt_->FillRoundedRectangle(D2D1::RoundedRect(origPreviewCardRect_, 8.0f * dpi, 8.0f * dpi), bgBr.Get());
+    rt_->DrawRoundedRectangle(D2D1::RoundedRect(origPreviewCardRect_, 8.0f * dpi, 8.0f * dpi), bdBr.Get(), 1.2f * dpi);
+
+    // 标题文字与右上角关闭按钮
+    ComPtr<IDWriteTextFormat> fmt;
+    if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                 11.5f * dpi, L"zh-CN", &fmt))) {
+        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        D2D1_RECT_F titleR = D2D1::RectF(origPreviewCardRect_.left + 9.0f * dpi,
+                                         origPreviewCardRect_.top + 2.0f * dpi,
+                                         origPreviewCloseRect_.left - 4.0f * dpi,
+                                         origPreviewCardRect_.top + 26.0f * dpi);
+        const wchar_t* title = tr(StrId::OcrOvOrigTitle);
+        rt_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), fmt.Get(), titleR, txtBr.Get());
+
+        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(origPreviewCloseRect_, 4.0f * dpi, 4.0f * dpi), clsBgBr.Get());
+        rt_->DrawTextW(L"✕", 1, fmt.Get(), origPreviewCloseRect_, clsFgBr.Get());
+    }
+
+    // 零拷贝直接绘制干净原图选区区域
+    D2D1_RECT_F srcR = D2D1::RectF(static_cast<float>(selRect_.left), static_cast<float>(selRect_.top),
+                                   static_cast<float>(selRect_.right), static_cast<float>(selRect_.bottom));
+    rt_->DrawBitmap(screenBmp_.Get(), origPreviewImgRect_, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, srcR);
+    rt_->DrawRectangle(origPreviewImgRect_, bdBr.Get(), 1.0f);
+}
+
+void OverlayWindow::handleOcrOverlayAction(OcrOverlayLayer::Action act) {
+    if (act == OcrOverlayLayer::Action::CopiedText) {
+        toastText_ = ocrOverlay_.isTranslateMode() ? tr(StrId::ToastTransCopied) : tr(StrId::ToastOcrCopied);
+        toastUntil_ = GetTickCount64() + 1400;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (act == OcrOverlayLayer::Action::SwitchToPanel) {
+        const bool wasTrans = ocrOverlay_.isTranslateMode();
+        OcrResult cachedOcr = ocrOverlay_.lastOcrResult();
+        ocrOverlay_.clear();
+        ocrOverlayDragging_ = false;
+        origPreviewVisible_ = false;
+        origPreviewDragging_ = false;
+        if (wasTrans) {
+            showTranslateResultPanel(hInst_, hwnd_,
+                                     lastTransDir_.empty() ? L"en-zh" : lastTransDir_,
+                                     lastTransText_, lastTransBilingual_,
+                                     lastTransLineCount_, lastTransMs_,
+                                     selRectScreen(), false, [this]() {
+                if (cb_.onNotify) cb_.onNotify(kAppName, tr(StrId::ToastTransCopied));
+                close();
+            }, lastTransTable_);
+        } else {
+            showOcrResultPanel(hInst_, hwnd_, cachedOcr, selRectScreen(), false, [this]() {
+                if (cb_.onNotify) cb_.onNotify(kAppName, tr(StrId::ToastOcrCopied));
+                close();
+            });
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (act == OcrOverlayLayer::Action::Closed) {
+        ocrOverlayDragging_ = false;
+        origPreviewVisible_ = false;
+        origPreviewDragging_ = false;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 RECT OverlayWindow::selRectScreen() const {
@@ -1990,26 +3662,48 @@ RECT OverlayWindow::selRectScreen() const {
 
 void OverlayWindow::triggerOcr(bool fromFollow) {
     if (!hasSelection_ || rectW(selRect_) < 4 || rectH(selRect_) < 4) return;
-    if (!fromFollow && isOcrResultPanelOpen() && !isOcrResultPanelTranslateMode()) {
-        closeOcrResultPanel();
-        return;
+    const bool useOverlay = fromFollow
+        ? (ocrOverlay_.active() && !isOcrResultPanelOpen())
+        : getActiveAppSettings().ocrOverlayMode;
+
+    if (!fromFollow) {
+        if (useOverlay && ocrOverlay_.active() && !ocrOverlay_.isTranslateMode()) {
+            ocrOverlay_.clear();
+            ocrOverlayDragging_ = false;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (!useOverlay && isOcrResultPanelOpen() && !isOcrResultPanelTranslateMode()) {
+            closeOcrResultPanel();
+            return;
+        }
     }
     commitTextEdit(true);
+    commitDistEdit(true);
+    commitWmTextEdit(true);
     if (!fromFollow) {
         activeTool_ = ToolType::None;
         selectedItem_ = -1;
     }
     ocrBusy_ = true;
+    ocrOverlayReqMode_ = useOverlay;
     uint32_t seq = ++ocrSeq_;
     lastOcrSelRect_ = selRect_;
 
-    // 立即按当前选区尺寸/位置贴边展开或随动调整面板（参考 sniplite panel_place）
-    placeOcrPanelForRect(hInst_, hwnd_, selRectScreen(), false, tr(StrId::StatusOcrRunning), [this]() {
-        if (cb_.onNotify) cb_.onNotify(kAppName, tr(StrId::ToastOcrCopied));
-        close();
-    });
-
     ImageBuffer cropped = doc_.compose(screenImg_, selRect_);
+    if (useOverlay) {
+        closeOcrResultPanel();
+        lastOcrCrop_ = cropped;
+    } else {
+        ocrOverlay_.clear();
+        ocrOverlayDragging_ = false;
+        // 立即按当前选区尺寸/位置贴边展开或随动调整面板（参考 sniplite panel_place）
+        placeOcrPanelForRect(hInst_, hwnd_, selRectScreen(), false, tr(StrId::StatusOcrRunning), [this]() {
+            if (cb_.onNotify) cb_.onNotify(kAppName, tr(StrId::ToastOcrCopied));
+            close();
+        });
+    }
+
     POINT ptScreen{ selRect_.left + virtualBounds_.left, selRect_.top + virtualBounds_.top };
     float dpi = getDpiScaleForPoint(ptScreen);
     HWND targetHwnd = hwnd_;
@@ -2025,11 +3719,23 @@ void OverlayWindow::triggerOcr(bool fromFollow) {
 
 void OverlayWindow::triggerTranslate(bool fromFollow) {
     if (!hasSelection_ || rectW(selRect_) < 4 || rectH(selRect_) < 4) return;
-    if (!fromFollow && isOcrResultPanelOpen() && isOcrResultPanelTranslateMode()) {
-        closeOcrResultPanel();
-        return;
+    const bool useOverlay = fromFollow
+        ? (ocrOverlay_.active() && !isOcrResultPanelOpen())
+        : getActiveAppSettings().ocrOverlayMode;
+
+    if (!fromFollow) {
+        if (useOverlay && ocrOverlay_.active() && ocrOverlay_.isTranslateMode()) {
+            ocrOverlay_.clear();
+            ocrOverlayDragging_ = false;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (!useOverlay && isOcrResultPanelOpen() && isOcrResultPanelTranslateMode()) {
+            closeOcrResultPanel();
+            return;
+        }
     }
-    // 提前校验外置翻译依赖：缺失时直接弹窗提示路径，不浪费时间跑 OCR
+    // 提前校验外置翻译依赖：缺失时直接提示路径，不浪费时间跑 OCR
     std::wstring transDir, transErr;
     if (!ensurePackReady("translate", transDir, &transErr)) {
         std::wstring hint = transErr.empty() ? getTranslateMissingHint() : transErr;
@@ -2038,20 +3744,30 @@ void OverlayWindow::triggerTranslate(bool fromFollow) {
         return;
     }
     commitTextEdit(true);
+    commitDistEdit(true);
+    commitWmTextEdit(true);
     if (!fromFollow) {
         activeTool_ = ToolType::None;
         selectedItem_ = -1;
     }
     translateBusy_ = true;
+    transOverlayReqMode_ = useOverlay;
     uint32_t seq = ++translateSeq_;
     lastOcrSelRect_ = selRect_;
 
-    placeOcrPanelForRect(hInst_, hwnd_, selRectScreen(), true, tr(StrId::StatusTransRunning), [this]() {
-        if (cb_.onNotify) cb_.onNotify(kAppName, tr(StrId::ToastTransCopied));
-        close();
-    });
-
     ImageBuffer cropped = doc_.compose(screenImg_, selRect_);
+    if (useOverlay) {
+        closeOcrResultPanel();
+        lastOcrCrop_ = cropped;
+    } else {
+        ocrOverlay_.clear();
+        ocrOverlayDragging_ = false;
+        placeOcrPanelForRect(hInst_, hwnd_, selRectScreen(), true, tr(StrId::StatusTransRunning), [this]() {
+            if (cb_.onNotify) cb_.onNotify(kAppName, tr(StrId::ToastTransCopied));
+            close();
+        });
+    }
+
     POINT ptScreen{ selRect_.left + virtualBounds_.left, selRect_.top + virtualBounds_.top };
     float dpi = getDpiScaleForPoint(ptScreen);
     HWND targetHwnd = hwnd_;
@@ -2068,36 +3784,56 @@ void OverlayWindow::triggerTranslate(bool fromFollow) {
         } else if (ocr.plainText.empty()) {
             payload->error = errNoTransTxt;
         } else {
-            // 按 OCR 已完成同行合并的 plainText 拆自然行送翻，避免同一行碎片被拆成多行破坏语义
-            std::vector<std::wstring> srcLines;
-            size_t pos = 0;
-            while (pos <= ocr.plainText.size()) {
-                size_t nl = ocr.plainText.find(L'\n', pos);
-                std::wstring line = (nl == std::wstring::npos)
-                    ? ocr.plainText.substr(pos)
-                    : ocr.plainText.substr(pos, nl - pos);
-                if (!line.empty() && line.back() == L'\r') line.pop_back();
-                if (!line.empty()) srcLines.push_back(std::move(line));
-                if (nl == std::wstring::npos) break;
-                pos = nl + 1;
+            // 按自然段聚类后的段落文本批量送翻，与原图覆盖层 1:1 映射且语义连贯
+            std::vector<std::wstring> srcLines = OcrOverlayLayer::buildParagraphTexts(ocr);
+            if (srcLines.empty()) {
+                size_t pos = 0;
+                while (pos <= ocr.plainText.size()) {
+                    size_t nl = ocr.plainText.find(L'\n', pos);
+                    std::wstring line = (nl == std::wstring::npos)
+                        ? ocr.plainText.substr(pos)
+                        : ocr.plainText.substr(pos, nl - pos);
+                    if (!line.empty() && line.back() == L'\r') line.pop_back();
+                    if (!line.empty()) srcLines.push_back(std::move(line));
+                    if (nl == std::wstring::npos) break;
+                    pos = nl + 1;
+                }
             }
 
-            TranslateBatchResult tr = TranslateClient::instance().translateLines(srcLines);
+            // 若 OCR 识别为表格，将非空单元格追加进同一次批量送翻，零额外 IPC 开销同步生成译文表格 & Markdown
+            std::vector<std::wstring> batchInputs = srcLines;
+            std::vector<std::wstring> tableCells;
+            const size_t paraCount = srcLines.size();
+            if (ocr.isTable && !ocr.tableText.empty()) {
+                tableCells = extractTsvNonEmptyCells(ocr.tableText);
+                batchInputs.insert(batchInputs.end(), tableCells.begin(), tableCells.end());
+            }
+
+            TranslateBatchResult tr = TranslateClient::instance().translateLines(batchInputs);
             if (!tr.ok) {
                 payload->error = tr.error.empty() ? errTransFail : tr.error;
             } else {
                 payload->ok = true;
                 payload->direction = tr.direction;
                 payload->ocrText = ocr.plainText;
-                payload->lineCount = tr.lines.size();
+                payload->lineCount = std::min(paraCount, tr.lines.size());
                 payload->totalMs = ocr.msFind + ocr.msRead + tr.elapsedMs;
-                for (size_t i = 0; i < srcLines.size() && i < tr.lines.size(); ++i) {
+                payload->ocr = std::move(ocr);
+                payload->translatedParagraphs.assign(tr.lines.begin(),
+                                                     tr.lines.begin() + static_cast<ptrdiff_t>(payload->lineCount));
+                for (size_t i = 0; i < payload->lineCount; ++i) {
                     if (i > 0) {
                         payload->translatedText += L"\r\n";
                         payload->bilingualText += L"\r\n\r\n";
                     }
                     payload->translatedText += tr.lines[i];
                     payload->bilingualText += srcLines[i] + L"\r\n→ " + tr.lines[i];
+                }
+                if (!tableCells.empty() && tr.lines.size() >= paraCount + tableCells.size()) {
+                    std::vector<std::wstring> trCells(
+                        tr.lines.begin() + static_cast<ptrdiff_t>(paraCount),
+                        tr.lines.begin() + static_cast<ptrdiff_t>(paraCount + tableCells.size()));
+                    payload->translatedTableText = rebuildTsvWithTranslatedCells(payload->ocr.tableText, trCells);
                 }
             }
         }
@@ -2110,6 +3846,8 @@ void OverlayWindow::triggerTranslate(bool fromFollow) {
 void OverlayWindow::triggerQrScan() {
     if (!hasSelection_ || rectW(selRect_) < 16 || rectH(selRect_) < 16) return;
     commitTextEdit(true);
+    commitDistEdit(true);
+    commitWmTextEdit(true);
     ImageBuffer cropped = doc_.compose(screenImg_, selRect_);
     QrScanResult res = scanQrCodes(cropped);
     if (!res.ok) {
@@ -2126,6 +3864,8 @@ void OverlayWindow::triggerQrScan() {
 
 void OverlayWindow::finishScrollCapture() {
     commitTextEdit(true);
+    commitDistEdit(true);
+    commitWmTextEdit(true);
     if (!hasSelection_ || rectW(selRect_) < 32 || rectH(selRect_) < 32) {
         toastText_ = tr(StrId::ToastSelTooSmall);
         toastUntil_ = GetTickCount64() + 1800;
@@ -2149,6 +3889,8 @@ void OverlayWindow::finishScrollCapture() {
 
 void OverlayWindow::finishCopyAndClose() {
     commitTextEdit(true);
+    commitDistEdit(true);
+    commitWmTextEdit(true);
     if (hasSelection_ && rectW(selRect_) > 0 && rectH(selRect_) > 0) {
         ImageBuffer out = doc_.compose(screenImg_, selRect_);
         copyImageToClipboard(ownerMsgHwnd_, out);
@@ -2164,6 +3906,8 @@ void OverlayWindow::finishCopyAndClose() {
 
 void OverlayWindow::finishPinAndClose() {
     commitTextEdit(true);
+    commitDistEdit(true);
+    commitWmTextEdit(true);
     if (hasSelection_ && rectW(selRect_) > 0 && rectH(selRect_) > 0 && cb_.onPin) {
         ImageBuffer out = doc_.compose(screenImg_, selRect_);
         POINT screenPos{ selRect_.left + virtualBounds_.left, selRect_.top + virtualBounds_.top };
@@ -2181,6 +3925,8 @@ void OverlayWindow::finishPinAndClose() {
 
 void OverlayWindow::finishSaveAndClose() {
     commitTextEdit(true);
+    commitDistEdit(true);
+    commitWmTextEdit(true);
     if (!hasSelection_ || rectW(selRect_) <= 0 || rectH(selRect_) <= 0) {
         close();
         return;
@@ -2255,19 +4001,56 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         POINT pt = lastMousePt_;
         float dpi = getDpiScaleForPoint(POINT{ pt.x + virtualBounds_.left, pt.y + virtualBounds_.top });
         if (draggingSlider_ != ActiveSlider::None ||
-            (hasSelection_ && (hitTestToolbar(pt) ||
-                               (subSliderHit_.right > subSliderHit_.left && pointInRectF(pt, subSliderHit_)) ||
-                               (outlineSliderHit_.right > outlineSliderHit_.left && pointInRectF(pt, outlineSliderHit_))))) {
+            (hasSelection_ && ((subSliderHit_.right > subSliderHit_.left && pointInRectF(pt, subSliderHit_)) ||
+                               (outlineSliderHit_.right > outlineSliderHit_.left && pointInRectF(pt, outlineSliderHit_)) ||
+                               (wmAngleHit_.right > wmAngleHit_.left && pointInRectF(pt, wmAngleHit_)) ||
+                               (wmOpacityHit_.right > wmOpacityHit_.left && pointInRectF(pt, wmOpacityHit_))))) {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
             return TRUE;
         }
-        if (hasSelection_ && activeTool_ == ToolType::None) {
+        if (hasSelection_) {
+            if (const auto* tbBtn = hitTestToolbar(pt)) {
+                bool isEditBox = (tbBtn->id == ActionId::DistCustom && distEditing_ && distEditInBar_) ||
+                                 (tbBtn->id == ActionId::WatermarkText && wmEditing_);
+                SetCursor(LoadCursorW(nullptr, isEditBox ? IDC_IBEAM : IDC_HAND));
+                return TRUE;
+            }
+            if (ocrOverlay_.active()) {
+                if (origPreviewVisible_ && origPreviewCardRect_.right > origPreviewCardRect_.left &&
+                    pointInRectF(pt, origPreviewCardRect_)) {
+                    SetCursor(LoadCursorW(nullptr, pointInRectF(pt, origPreviewCloseRect_) ? IDC_HAND : IDC_SIZEALL));
+                    return TRUE;
+                }
+                D2D1_RECT_F selF = D2D1::RectF((float)selRect_.left, (float)selRect_.top,
+                                               (float)selRect_.right, (float)selRect_.bottom);
+                if (ocrOverlay_.isCursorHand(pt, selF)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+                if (ocrOverlay_.isCursorIBeam(pt, selF)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                    return TRUE;
+                }
+            }
+        }
+        if (distEditing_ && !distEditInBar_ && distEditIdx_ >= 0 &&
+            distEditIdx_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[distEditIdx_].type == ToolType::Distance) {
+            const auto& item = doc_.items()[distEditIdx_];
+            std::wstring lbl = distEditBuf_ + L" " + distanceUnitLabel(item.distUnit);
+            D2D1_RECT_F rc = AnnotationDocument::distanceLabelRect(item.start, item.end, item.strokeWidth, lbl, 1.0f);
+            if (pointInRectF(pt, rc)) {
+                SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                return TRUE;
+            }
+        }
+        if (hasSelection_ && (activeTool_ == ToolType::None || activeTool_ == ToolType::Watermark)) {
             int h = hitTestResizeHandle(pt, dpi);
             if (h == 0 || h == 4) { SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE)); return TRUE; }
             if (h == 2 || h == 6) { SetCursor(LoadCursorW(nullptr, IDC_SIZENESW)); return TRUE; }
             if (h == 1 || h == 5) { SetCursor(LoadCursorW(nullptr, IDC_SIZENS));   return TRUE; }
             if (h == 3 || h == 7) { SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));   return TRUE; }
-            if (PtInRect(&selRect_, pt)) {
+            if (hoverItem_ < 0 && PtInRect(&selRect_, pt)) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                 return TRUE;
             }
@@ -2294,6 +4077,17 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         if (hasSelection_ && !textEditing_ && selectedItem_ >= 0 &&
             selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Angle) {
+            const auto& a = doc_.items()[selectedItem_];
+            for (D2D1_POINT_2F hp : { a.start, a.end, a.angleEnd }) {
+                if (std::hypot(pt.x - hp.x, pt.y - hp.y) <= 10.0f * dpi) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+            }
+        }
+        if (hasSelection_ && !textEditing_ && selectedItem_ >= 0 &&
+            selectedItem_ < static_cast<int>(doc_.items().size()) &&
             doc_.items()[selectedItem_].type == ToolType::Text) {
             auto b = doc_.boundsOf(doc_.items()[selectedItem_]);
             if (std::hypot(pt.x - (b.right + 4.0f), pt.y - (b.bottom + 4.0f)) <= 10.0f * dpi) {
@@ -2302,7 +4096,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
         }
         if (hasSelection_ && !textEditing_ && hoverItem_ >= 0) {
-            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+            SetCursor(LoadCursorW(nullptr, hoverItem_ == selectedItem_ ? IDC_SIZEALL : IDC_HAND));
             return TRUE;
         }
         if (hasSelection_ && activeTool_ == ToolType::Text && PtInRect(&selRect_, pt)) {
@@ -2314,14 +4108,39 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     }
 
     case WM_TIMER:
-        if (wp == kTimerCaret && textEditing_) {
+        if (wp == kTimerCaret && (textEditing_ || distEditing_ || wmEditing_)) {
             caretVisible_ = !caretVisible_;
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
+        if (wp == kTimerHoverAnim) {
+            stepHoverAnim();
+            return 0;
+        }
         break;
 
+    case WM_SMART_HIT: {
+        uint32_t seq = static_cast<uint32_t>(wp);
+        if (!hasSelection_ && dragMode_ == DragMode::None && seq == smartQuerySeq_ && !hoverLevelManual_) {
+            std::vector<RECT> chain;
+            if (smartSelector_.fetchResult(seq, chain) && !chain.empty()) {
+                hoverChain_ = std::move(chain);
+                hoverChainIdx_ = 0;
+                applyHoverTarget(hoverChain_[0], false);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        }
+        return 0;
+    }
+
     case WM_MOUSEWHEEL:
+        if (!hasSelection_ && dragMode_ == DragMode::None && hoverChain_.size() > 1) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            if (delta != 0) {
+                cycleHoverLevel(delta > 0 ? 1 : -1);
+                return 0;
+            }
+        }
         if (textEditing_) {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
             textFontSize_ = std::clamp(textFontSize_ + (delta > 0 ? 2.0f : -2.0f), 12.0f, 120.0f);
@@ -2340,12 +4159,44 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         break;
 
     case WM_IME_STARTCOMPOSITION:
-        if (textEditing_) {
+        if (wmEditing_) {
+            for (const auto& b : subButtons_) {
+                if (b.id == ActionId::WatermarkText) {
+                    if (HIMC himc = ImmGetContext(hwnd)) {
+                        COMPOSITIONFORM cf{};
+                        cf.dwStyle = CFS_POINT;
+                        cf.ptCurrentPos = POINT{ static_cast<LONG>(b.rect.left + 6.0f), static_cast<LONG>(b.rect.bottom + 2.0f) };
+                        ImmSetCompositionWindow(himc, &cf);
+                        ImmReleaseContext(hwnd, himc);
+                    }
+                    break;
+                }
+            }
+        } else if (textEditing_) {
             updateTextCaret();
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
 
     case WM_IME_COMPOSITION:
+        if (wmEditing_) {
+            if (lp & GCS_COMPSTR) {
+                if (HIMC himc = ImmGetContext(hwnd)) {
+                    LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
+                    if (bytes > 0) {
+                        wmImeComp_.resize(static_cast<size_t>(bytes) / sizeof(wchar_t));
+                        ImmGetCompositionStringW(himc, GCS_COMPSTR, wmImeComp_.data(), static_cast<DWORD>(bytes));
+                    } else {
+                        wmImeComp_.clear();
+                    }
+                    ImmReleaseContext(hwnd, himc);
+                }
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            if (lp & GCS_RESULTSTR) {
+                wmImeComp_.clear();
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         if (textEditing_) {
             if (lp & GCS_COMPSTR) {
                 if (HIMC himc = ImmGetContext(hwnd)) {
@@ -2369,6 +4220,10 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return DefWindowProcW(hwnd, msg, wp, lp);
 
     case WM_IME_ENDCOMPOSITION:
+        if (wmEditing_) {
+            wmImeComp_.clear();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
         if (textEditing_) {
             imeCompStr_.clear();
             updateTextCaret();
@@ -2377,6 +4232,14 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return DefWindowProcW(hwnd, msg, wp, lp);
 
     case WM_CHAR:
+        if (wmEditing_) {
+            handleWmEditChar(static_cast<wchar_t>(wp));
+            return 0;
+        }
+        if (distEditing_) {
+            handleDistEditChar(static_cast<wchar_t>(wp));
+            return 0;
+        }
         if (textEditing_) {
             wchar_t ch = static_cast<wchar_t>(wp);
             if (ch == L'\b') {
@@ -2420,8 +4283,22 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         OcrResult result = std::move(*res);
         delete res;
 
-        // 若用户在识别途中主动关闭了面板，则不再重新弹出（参考 sniplite job_done）
-        if (isOcrResultPanelOpen() && !isOcrResultPanelTranslateMode()) {
+        if (ocrOverlayReqMode_) {
+            if (!result.ok) {
+                toastText_ = result.error.empty() ? tr(StrId::ErrOcrFail) : result.error;
+                toastUntil_ = GetTickCount64() + 1800;
+            } else if (result.lines.empty()) {
+                ocrOverlay_.clear();
+                toastText_ = tr(StrId::OcrStatusEmpty);
+                toastUntil_ = GetTickCount64() + 1600;
+            } else {
+                if (!result.plainText.empty()) lastOcrText_ = result.plainText;
+                ocrOverlay_.loadResult(lastOcrCrop_, result, nullptr, false);
+                origPreviewVisible_ = ocrOverlay_.active();
+                origPreviewCustomPos_ = false;
+            }
+        } else if (isOcrResultPanelOpen() && !isOcrResultPanelTranslateMode()) {
+            // 若用户在识别途中主动关闭了面板，则不再重新弹出（参考 sniplite job_done）
             if (result.ok && !result.plainText.empty()) {
                 lastOcrText_ = result.plainText;
             }
@@ -2442,7 +4319,46 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
         translateBusy_ = false;
-        if (isOcrResultPanelOpen() && isOcrResultPanelTranslateMode()) {
+        if (transOverlayReqMode_) {
+            if (!p->ok) {
+                toastText_ = p->error.empty() ? tr(StrId::ErrTransFail) : p->error;
+                toastUntil_ = GetTickCount64() + 1800;
+            } else if (p->ocr.lines.empty()) {
+                ocrOverlay_.clear();
+                toastText_ = tr(StrId::ErrNoTransText);
+                toastUntil_ = GetTickCount64() + 1600;
+            } else {
+                if (!p->ocrText.empty()) lastOcrText_ = p->ocrText;
+                lastTransText_ = p->translatedText;
+                lastTransDir_ = p->direction;
+                lastTransBilingual_ = p->bilingualText;
+                lastTransTable_ = p->translatedTableText;
+                lastTransLineCount_ = p->lineCount;
+                lastTransMs_ = p->totalMs;
+                ocrOverlay_.loadResult(lastOcrCrop_, p->ocr, &p->translatedParagraphs, true);
+                const float sx = (lastOcrCrop_.width > 0)
+                    ? (static_cast<float>(rectW(selRect_)) / static_cast<float>(lastOcrCrop_.width)) : 1.0f;
+                const float sy = (lastOcrCrop_.height > 0)
+                    ? (static_cast<float>(rectH(selRect_)) / static_cast<float>(lastOcrCrop_.height)) : 1.0f;
+                if (!ocrOverlay_.isTranslationOverlayClean(sx, sy)) {
+                    // 版面复杂或译文严重溢挤/重叠时不强行糊在原图上，直接自动在侧边栏清晰展示
+                    ocrOverlay_.clear();
+                    ocrOverlayDragging_ = false;
+                    origPreviewVisible_ = false;
+                    origPreviewDragging_ = false;
+                    toastText_ = tr(StrId::ToastTransFallbackPanel);
+                    toastUntil_ = GetTickCount64() + 2200;
+                    showTranslateResultPanel(hInst_, hwnd_, p->direction, p->translatedText, p->bilingualText,
+                                             p->lineCount, p->totalMs, selRectScreen(), false, [this]() {
+                        if (cb_.onNotify) cb_.onNotify(kAppName, tr(StrId::ToastTransCopied));
+                        close();
+                    }, p->translatedTableText);
+                } else {
+                    origPreviewVisible_ = ocrOverlay_.active();
+                    origPreviewCustomPos_ = false;
+                }
+            }
+        } else if (isOcrResultPanelOpen() && isOcrResultPanelTranslateMode()) {
             if (!p->ok) {
                 showTranslateResultPanel(hInst_, hwnd_, L"en-zh",
                                          p->error.empty() ? tr(StrId::ErrTransFail) : p->error, L"",
@@ -2454,7 +4370,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                                          p->lineCount, p->totalMs, selRectScreen(), false, [this]() {
                     if (cb_.onNotify) cb_.onNotify(kAppName, tr(StrId::ToastTransCopied));
                     close();
-                });
+                }, p->translatedTableText);
             }
         }
         delete p;
@@ -2469,6 +4385,8 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         // 先检查工具栏与粗细/字号/描边拖动条（打字时操作样式不打断输入）
         if (hasSelection_) {
             if (subSliderHit_.right > subSliderHit_.left && pointInRectF(pt, subSliderHit_)) {
+                if (distEditing_) commitDistEdit(true);
+                if (wmEditing_) commitWmTextEdit(true);
                 draggingSlider_ = ActiveSlider::SubSize;
                 sliderUndoPushed_ = false;
                 applySubSliderFromX(static_cast<float>(pt.x));
@@ -2484,7 +4402,37 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
+            if (wmAngleHit_.right > wmAngleHit_.left && pointInRectF(pt, wmAngleHit_)) {
+                if (wmEditing_) commitWmTextEdit(true);
+                draggingSlider_ = ActiveSlider::WmAngle;
+                sliderUndoPushed_ = false;
+                applyWmAngleFromX(static_cast<float>(pt.x));
+                SetCapture(hwnd_);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (wmOpacityHit_.right > wmOpacityHit_.left && pointInRectF(pt, wmOpacityHit_)) {
+                if (wmEditing_) commitWmTextEdit(true);
+                draggingSlider_ = ActiveSlider::WmOpacity;
+                sliderUndoPushed_ = false;
+                applyWmOpacityFromX(static_cast<float>(pt.x));
+                SetCapture(hwnd_);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
             if (const auto* btn = hitTestToolbar(pt)) {
+                if (btn->id == ActionId::WatermarkText && wmEditing_) {
+                    wmEditAnchor_ = wmEditCaret_ = wmEditBuf_.size();
+                    caretVisible_ = true;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                if (btn->id == ActionId::DistCustom && distEditing_ && distEditInBar_) {
+                    distEditAnchor_ = distEditCaret_ = distEditBuf_.size();
+                    caretVisible_ = true;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
                 handleButtonClick(btn->id);
                 return 0;
             }
@@ -2492,8 +4440,41 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (pointInRectF(pt, mainBarRect_) ||
                 (subBarRect_.right > subBarRect_.left && pointInRectF(pt, subBarRect_)) ||
                 (outlineBarRect_.right > outlineBarRect_.left && pointInRectF(pt, outlineBarRect_))) {
+                if (distEditing_) commitDistEdit(true);
+                if (wmEditing_) commitWmTextEdit(true);
                 return 0;
             }
+        }
+
+        if (wmEditing_) {
+            commitWmTextEdit(true);
+            return 0;
+        }
+
+        if (distEditing_) {
+            if (!distEditInBar_ && distEditIdx_ >= 0 && distEditIdx_ < static_cast<int>(doc_.items().size()) &&
+                doc_.items()[distEditIdx_].type == ToolType::Distance) {
+                const auto& item = doc_.items()[distEditIdx_];
+                std::wstring lbl = distEditBuf_ + L" " + distanceUnitLabel(item.distUnit);
+                D2D1_RECT_F rc = AnnotationDocument::distanceLabelRect(item.start, item.end, item.strokeWidth, lbl, 1.0f);
+                if (pointInRectF(pt, rc)) {
+                    size_t pos = AnnotationDocument::hitTestDistanceInlineCaret(
+                        item.start, item.end, item.strokeWidth, item.distUnit, distEditBuf_,
+                        D2D1::Point2F((float)pt.x, (float)pt.y), 1.0f);
+                    distEditCaret_ = pos;
+                    if (!(GetKeyState(VK_SHIFT) & 0x8000)) {
+                        distEditAnchor_ = pos;
+                    }
+                    distEditSelecting_ = true;
+                    SetCapture(hwnd_);
+                    caretVisible_ = true;
+                    SetTimer(hwnd_, kTimerCaret, 530, nullptr);
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            commitDistEdit(true);
+            return 0;
         }
 
         // 正在打字时：
@@ -2546,6 +4527,35 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
 
         float dpi = getDpiScaleForPoint(POINT{ pt.x + virtualBounds_.left, pt.y + virtualBounds_.top });
+        if (hasSelection_ && ocrOverlay_.active()) {
+            if (origPreviewVisible_ && origPreviewCardRect_.right > origPreviewCardRect_.left &&
+                pointInRectF(pt, origPreviewCardRect_)) {
+                if (pointInRectF(pt, origPreviewCloseRect_)) {
+                    origPreviewVisible_ = false;
+                    origPreviewCloseHover_ = false;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                origPreviewDragging_ = true;
+                origPreviewCustomPos_ = true;
+                origPreviewDragOffset_ = POINT{
+                    pt.x - static_cast<int>(std::lround(origPreviewCardRect_.left)),
+                    pt.y - static_cast<int>(std::lround(origPreviewCardRect_.top))
+                };
+                SetCapture(hwnd_);
+                return 0;
+            }
+            D2D1_RECT_F selF = D2D1::RectF((float)selRect_.left, (float)selRect_.top,
+                                           (float)selRect_.right, (float)selRect_.bottom);
+            OcrOverlayLayer::Action act = OcrOverlayLayer::Action::None;
+            if (ocrOverlay_.onLButtonDown(pt, selF, dpi, act)) {
+                ocrOverlayDragging_ = true;
+                SetCapture(hwnd_);
+                handleOcrOverlayAction(act);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+        }
         dragStartPt_ = pt;
 
         if (!hasSelection_) {
@@ -2564,6 +4574,52 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
 
+        // 角度工具两步绘制第 2 步：单击确定第二条边完成绘制
+        if (angleWaitingSecondArm_ && hasDraft_ && draftItem_.type == ToolType::Angle && PtInRect(&selRect_, pt)) {
+            float ex = static_cast<float>(pt.x);
+            float ey = static_cast<float>(pt.y);
+            if (GetKeyState(VK_SHIFT) & 0x8000) {
+                float ddx = ex - draftItem_.start.x;
+                float ddy = ey - draftItem_.start.y;
+                float len = std::hypot(ddx, ddy);
+                if (len > 1.0f) {
+                    constexpr float kPi12 = 0.2617993878f; // 15° 吸附步长
+                    float baseA = std::atan2(draftItem_.end.y - draftItem_.start.y, draftItem_.end.x - draftItem_.start.x);
+                    float rel = std::atan2(ddy, ddx) - baseA;
+                    float snapped = baseA + std::round(rel / kPi12) * kPi12;
+                    ex = draftItem_.start.x + std::cos(snapped) * len;
+                    ey = draftItem_.start.y + std::sin(snapped) * len;
+                }
+            }
+            draftItem_.angleEnd = D2D1::Point2F(ex, ey);
+            if (std::hypot(draftItem_.angleEnd.x - draftItem_.start.x, draftItem_.angleEnd.y - draftItem_.start.y) >= 4.0f) {
+                doc_.pushUndoSnapshot();
+                doc_.add(std::move(draftItem_));
+            }
+            angleWaitingSecondArm_ = false;
+            hasDraft_ = false;
+            selectedItem_ = -1;
+            hoverItem_ = -1;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+
+        // 检测是否点中已选中角度标注的 3 个圆点端点手柄（直接拖拽微调顶点/任意一边）
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Angle) {
+            const auto& a = doc_.items()[selectedItem_];
+            D2D1_POINT_2F pts[3] = { a.start, a.end, a.angleEnd };
+            for (int k = 0; k < 3; ++k) {
+                if (std::hypot(pt.x - pts[k].x, pt.y - pts[k].y) <= 10.0f * dpi) {
+                    angleDragHandle_ = k;
+                    movedAnnotation_ = false;
+                    dragMode_ = DragMode::DragAngleHandle;
+                    SetCapture(hwnd_);
+                    return 0;
+                }
+            }
+        }
+
         // 检测是否点中已选中文字标注的右下角缩放手柄（拉大拉小字号）
         if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
             doc_.items()[selectedItem_].type == ToolType::Text) {
@@ -2579,22 +4635,30 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
         }
 
-        // 优先检测是否点中已有标注图元（涂抹打码模式下直接继续补涂不抢选旧马赛克，右键退回指针即可随时拖动/删除）
-        const bool paintingMaskNow = (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur) && maskBrushMode_;
+        // 优先检测是否点中已有标注图元（涂抹打码模式下直接继续补涂不抢选旧马赛克，右键退回指针即可随时选中/拖动/删除）
+        const bool paintingMaskNow = (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur || activeTool_ == ToolType::SmartErase) && maskBrushMode_;
         if (!paintingMaskNow && PtInRect(&selRect_, pt)) {
             int hit = doc_.hitTest(D2D1::Point2F((float)pt.x, (float)pt.y));
             if (hit >= 0) {
-                selectedItem_ = hit;
-                movedAnnotation_ = false;
-                dragMode_ = DragMode::MoveAnnotation;
+                if (hit == selectedItem_) {
+                    // 已选中图元：直接拖动移动
+                    movedAnnotation_ = false;
+                    dragMode_ = DragMode::MoveAnnotation;
+                    SetCapture(hwnd_);
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                // 未选中图元：先进入待判定态（单击选中才出现蓝框；若直接拖拽且当前为绘制工具，则转为新建标注不误拖旧元素）
+                pendingSelectIdx_ = hit;
+                dragStartPt_ = pt;
+                dragMode_ = DragMode::PendingSelect;
                 SetCapture(hwnd_);
-                InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
         }
 
-        // 未命中已有图元时，执行当前标注工具的新建绘制
-        if (activeTool_ != ToolType::None && PtInRect(&selRect_, pt)) {
+        // 未命中已有图元时，执行当前标注工具的新建绘制（水印为一键满铺模式，无需拖拽新建）
+        if (activeTool_ != ToolType::None && activeTool_ != ToolType::Watermark && PtInRect(&selRect_, pt)) {
             if (activeTool_ == ToolType::Text) {
                 beginTextEdit(pt, -1);
                 return 0;
@@ -2608,20 +4672,33 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 a.stepNumber = doc_.nextStepNumber();
                 a.start = D2D1::Point2F((float)pt.x, (float)pt.y);
                 a.end = a.start;
-                selectedItem_ = doc_.add(std::move(a));
+                doc_.add(std::move(a));
+                selectedItem_ = -1;
+                hoverItem_ = -1;
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
             dragMode_ = DragMode::DrawAnnotation;
+            shiftLineActive_ = false;
+            shiftAnchorIdx_ = 0;
             draftItem_ = Annotation{};
             draftItem_.type = activeTool_;
             draftItem_.colorRgb = activeColor_;
             draftItem_.strokeWidth = activeStrokeWidth_;
             draftItem_.zoom = activeZoom_;
+            draftItem_.magnifierRect = magnifierRectMode_;
+            draftItem_.distUnit = activeDistUnit_;
+            draftItem_.distDecimals = activeDistDecimals_;
+            draftItem_.distHasCustom = activeDistHasCustom_;
+            draftItem_.distCustomValue = activeDistCustomVal_;
+            draftItem_.angleRange = activeAngleRange_;
+            draftItem_.angleUnit = activeAngleUnit_;
+            draftItem_.angleDecimals = activeAngleDecimals_;
             draftItem_.start = D2D1::Point2F((float)pt.x, (float)pt.y);
             draftItem_.end = draftItem_.start;
+            draftItem_.angleEnd = draftItem_.start;
             if (activeTool_ == ToolType::Pen || activeTool_ == ToolType::Highlighter ||
-                ((activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur) && maskBrushMode_)) {
+                ((activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur || activeTool_ == ToolType::SmartErase) && maskBrushMode_)) {
                 draftItem_.points.push_back(draftItem_.start);
             }
             hasDraft_ = true;
@@ -2666,10 +4743,69 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
+        if (draggingSlider_ == ActiveSlider::WmAngle) {
+            applyWmAngleFromX(static_cast<float>(pt.x));
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (draggingSlider_ == ActiveSlider::WmOpacity) {
+            applyWmOpacityFromX(static_cast<float>(pt.x));
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (origPreviewDragging_ && hasSelection_ && ocrOverlay_.active() && origPreviewVisible_) {
+            float cardW = origPreviewCardRect_.right - origPreviewCardRect_.left;
+            float cardH = origPreviewCardRect_.bottom - origPreviewCardRect_.top;
+            float nx = static_cast<float>(pt.x - origPreviewDragOffset_.x);
+            float ny = static_cast<float>(pt.y - origPreviewDragOffset_.y);
+            origPreviewCardRect_ = D2D1::RectF(nx, ny, nx + cardW, ny + cardH);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (ocrOverlayDragging_ && hasSelection_ && ocrOverlay_.active()) {
+            float dpi = getDpiScaleForPoint(POINT{ pt.x + virtualBounds_.left, pt.y + virtualBounds_.top });
+            D2D1_RECT_F selF = D2D1::RectF((float)selRect_.left, (float)selRect_.top,
+                                           (float)selRect_.right, (float)selRect_.bottom);
+            ocrOverlay_.onMouseMove(pt, selF, dpi);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
         if (textResizingBox_ && textEditing_) {
             float curH = std::max(12.0f, static_cast<float>(pt.y) - textPos_.y);
             textFontSize_ = std::clamp(resizeStartFontSize_ * (curH / resizeStartBaseH_), 12.0f, 120.0f);
             updateTextCaret();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (distEditSelecting_ && distEditing_ && !distEditInBar_ && distEditIdx_ >= 0 &&
+            distEditIdx_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[distEditIdx_].type == ToolType::Distance) {
+            const auto& item = doc_.items()[distEditIdx_];
+            distEditCaret_ = AnnotationDocument::hitTestDistanceInlineCaret(
+                item.start, item.end, item.strokeWidth, item.distUnit, distEditBuf_,
+                D2D1::Point2F((float)pt.x, (float)pt.y), 1.0f);
+            caretVisible_ = true;
+            SetTimer(hwnd_, kTimerCaret, 530, nullptr);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (angleWaitingSecondArm_ && hasDraft_ && draftItem_.type == ToolType::Angle) {
+            float ex = static_cast<float>(pt.x);
+            float ey = static_cast<float>(pt.y);
+            if (GetKeyState(VK_SHIFT) & 0x8000) {
+                float ddx = ex - draftItem_.start.x;
+                float ddy = ey - draftItem_.start.y;
+                float len = std::hypot(ddx, ddy);
+                if (len > 1.0f) {
+                    constexpr float kPi12 = 0.2617993878f; // 15° 吸附步长
+                    float baseA = std::atan2(draftItem_.end.y - draftItem_.start.y, draftItem_.end.x - draftItem_.start.x);
+                    float rel = std::atan2(ddy, ddx) - baseA;
+                    float snapped = baseA + std::round(rel / kPi12) * kPi12;
+                    ex = draftItem_.start.x + std::cos(snapped) * len;
+                    ey = draftItem_.start.y + std::sin(snapped) * len;
+                }
+            }
+            draftItem_.angleEnd = D2D1::Point2F(ex, ey);
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -2717,11 +4853,14 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (GetKeyState(VK_SHIFT) & 0x8000) {
                 float ddx = ex - draftItem_.start.x;
                 float ddy = ey - draftItem_.start.y;
-                if (draftItem_.type == ToolType::Rect || draftItem_.type == ToolType::Ellipse) {
+                if (draftItem_.type == ToolType::Rect || draftItem_.type == ToolType::Ellipse ||
+                    draftItem_.type == ToolType::Triangle ||
+                    (draftItem_.type == ToolType::Magnifier && draftItem_.magnifierRect)) {
                     float side = std::max(std::abs(ddx), std::abs(ddy));
                     ex = draftItem_.start.x + (ddx >= 0 ? side : -side);
                     ey = draftItem_.start.y + (ddy >= 0 ? side : -side);
-                } else if (draftItem_.type == ToolType::Line || draftItem_.type == ToolType::Arrow) {
+                } else if (draftItem_.type == ToolType::Line || draftItem_.type == ToolType::Arrow ||
+                           draftItem_.type == ToolType::Distance || draftItem_.type == ToolType::Angle) {
                     float len = std::hypot(ddx, ddy);
                     if (len > 1.0f) {
                         constexpr float kPi4 = 0.78539816f;
@@ -2733,12 +4872,51 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             draftItem_.end = D2D1::Point2F(ex, ey);
             if (draftItem_.type == ToolType::Pen || draftItem_.type == ToolType::Highlighter ||
-                ((draftItem_.type == ToolType::Mosaic || draftItem_.type == ToolType::Blur) && !draftItem_.points.empty())) {
-                if (draftItem_.points.empty() ||
-                    std::hypot(ex - draftItem_.points.back().x, ey - draftItem_.points.back().y) >= 2.0f) {
+                ((draftItem_.type == ToolType::Mosaic || draftItem_.type == ToolType::Blur || draftItem_.type == ToolType::SmartErase) && !draftItem_.points.empty())) {
+                const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (shiftDown && !draftItem_.points.empty()) {
+                    if (!shiftLineActive_) {
+                        shiftLineActive_ = true;
+                        shiftAnchorIdx_ = draftItem_.points.size() - 1;
+                    }
+                    // 按住 Shift：从锚点到当前鼠标位置拉出 360° 任意角度笔直直线
+                    draftItem_.end = D2D1::Point2F(ex, ey);
+                    draftItem_.points.resize(shiftAnchorIdx_ + 1);
                     draftItem_.points.push_back(draftItem_.end);
+                } else {
+                    shiftLineActive_ = false;
+                    if (draftItem_.points.empty() ||
+                        std::hypot(ex - draftItem_.points.back().x, ey - draftItem_.points.back().y) >= 2.0f) {
+                        draftItem_.points.push_back(draftItem_.end);
+                    }
                 }
             }
+        } else if (dragMode_ == DragMode::DragAngleHandle && selectedItem_ >= 0 &&
+                   selectedItem_ < static_cast<int>(doc_.items().size()) &&
+                   doc_.items()[selectedItem_].type == ToolType::Angle) {
+            auto& a = doc_.itemsMut()[selectedItem_];
+            if (!movedAnnotation_) {
+                doc_.pushUndoSnapshot();
+                movedAnnotation_ = true;
+            }
+            float ex = static_cast<float>(pt.x);
+            float ey = static_cast<float>(pt.y);
+            if ((GetKeyState(VK_SHIFT) & 0x8000) && (angleDragHandle_ == 1 || angleDragHandle_ == 2)) {
+                float ddx = ex - a.start.x;
+                float ddy = ey - a.start.y;
+                float len = std::hypot(ddx, ddy);
+                if (len > 1.0f) {
+                    constexpr float kPi12 = 0.2617993878f;
+                    D2D1_POINT_2F refArm = (angleDragHandle_ == 1) ? a.angleEnd : a.end;
+                    float baseA = std::atan2(refArm.y - a.start.y, refArm.x - a.start.x);
+                    float snapped = baseA + std::round((std::atan2(ddy, ddx) - baseA) / kPi12) * kPi12;
+                    ex = a.start.x + std::cos(snapped) * len;
+                    ey = a.start.y + std::sin(snapped) * len;
+                }
+            }
+            if (angleDragHandle_ == 0) a.start = D2D1::Point2F(ex, ey);
+            else if (angleDragHandle_ == 1) a.end = D2D1::Point2F(ex, ey);
+            else if (angleDragHandle_ == 2) a.angleEnd = D2D1::Point2F(ex, ey);
         } else if (dragMode_ == DragMode::ResizeTextAnnotation && selectedItem_ >= 0 &&
                    selectedItem_ < static_cast<int>(doc_.items().size())) {
             auto& a = doc_.itemsMut()[selectedItem_];
@@ -2748,6 +4926,69 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             float curH = std::max(12.0f, static_cast<float>(pt.y) - a.start.y);
             a.fontSize = std::clamp(resizeStartFontSize_ * (curH / resizeStartBaseH_), 12.0f, 120.0f);
+        } else if (dragMode_ == DragMode::PendingSelect) {
+            float moved = std::hypot(static_cast<float>(pt.x - dragStartPt_.x),
+                                     static_cast<float>(pt.y - dragStartPt_.y));
+            if (moved >= 5.0f) {
+                if (activeTool_ == ToolType::None || activeTool_ == ToolType::Watermark) {
+                    // 无标注工具或水印满铺模式下，拖拽即选中并移动该图元
+                    if (pendingSelectIdx_ >= 0 && pendingSelectIdx_ < static_cast<int>(doc_.items().size())) {
+                        selectedItem_ = pendingSelectIdx_;
+                        hoverItem_ = selectedItem_;
+                        pendingSelectIdx_ = -1;
+                        dragMode_ = DragMode::MoveAnnotation;
+                        doc_.pushUndoSnapshot();
+                        movedAnnotation_ = true;
+                        doc_.moveAt(selectedItem_, static_cast<float>(pt.x - dragStartPt_.x),
+                                    static_cast<float>(pt.y - dragStartPt_.y));
+                        SendMessageW(hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd_),
+                                     MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+                    } else {
+                        pendingSelectIdx_ = -1;
+                        dragMode_ = DragMode::None;
+                    }
+                } else if (activeTool_ != ToolType::Text && activeTool_ != ToolType::Step) {
+                    // 当前处于绘制类标注工具：直接拖拽视为新建标注，从原始按下点起笔，不误拖旧图元
+                    pendingSelectIdx_ = -1;
+                    selectedItem_ = -1;
+                    hoverItem_ = -1;
+                    dragMode_ = DragMode::DrawAnnotation;
+                    shiftLineActive_ = false;
+                    shiftAnchorIdx_ = 0;
+                    draftItem_ = Annotation{};
+                    draftItem_.type = activeTool_;
+                    draftItem_.colorRgb = activeColor_;
+                    draftItem_.strokeWidth = activeStrokeWidth_;
+                    draftItem_.zoom = activeZoom_;
+            draftItem_.magnifierRect = magnifierRectMode_;
+            draftItem_.distUnit = activeDistUnit_;
+            draftItem_.distDecimals = activeDistDecimals_;
+            draftItem_.distHasCustom = activeDistHasCustom_;
+            draftItem_.distCustomValue = activeDistCustomVal_;
+            draftItem_.angleRange = activeAngleRange_;
+            draftItem_.angleUnit = activeAngleUnit_;
+            draftItem_.angleDecimals = activeAngleDecimals_;
+                    draftItem_.start = D2D1::Point2F(static_cast<float>(dragStartPt_.x), static_cast<float>(dragStartPt_.y));
+                    float initEx = static_cast<float>(pt.x);
+                    float initEy = static_cast<float>(pt.y);
+                    const bool shiftDownNow = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    if (activeTool_ == ToolType::Pen || activeTool_ == ToolType::Highlighter ||
+                        ((activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur || activeTool_ == ToolType::SmartErase) && maskBrushMode_)) {
+                        draftItem_.points.push_back(draftItem_.start);
+                        if (shiftDownNow) {
+                            shiftLineActive_ = true;
+                            shiftAnchorIdx_ = 0;
+                        }
+                        draftItem_.end = D2D1::Point2F(initEx, initEy);
+                        draftItem_.points.push_back(draftItem_.end);
+                    } else {
+                        draftItem_.end = D2D1::Point2F(initEx, initEy);
+                    }
+                    hasDraft_ = true;
+                    SendMessageW(hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd_),
+                                 MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+                }
+            }
         } else if (dragMode_ == DragMode::MoveAnnotation && selectedItem_ >= 0) {
             if ((dx != 0 || dy != 0)) {
                 if (!movedAnnotation_) {
@@ -2785,14 +5026,35 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     hoverSlider_ = ActiveSlider::SubSize;
                 } else if (outlineSliderHit_.right > outlineSliderHit_.left && pointInRectF(pt, outlineSliderHit_)) {
                     hoverSlider_ = ActiveSlider::OutlineWidth;
+                } else if (wmAngleHit_.right > wmAngleHit_.left && pointInRectF(pt, wmAngleHit_)) {
+                    hoverSlider_ = ActiveSlider::WmAngle;
+                } else if (wmOpacityHit_.right > wmOpacityHit_.left && pointInRectF(pt, wmOpacityHit_)) {
+                    hoverSlider_ = ActiveSlider::WmOpacity;
                 }
             }
-            // 更新已有标注图元的悬停命中态（涂抹打码时不触发移动光标，保持专心连续涂抹）
-            const bool paintingMask = (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur) && maskBrushMode_;
+            // 更新已有标注图元的悬停命中态（涂抹打码时不触发可选光标，保持专心连续涂抹）
+            const int prevHover = hoverItem_;
+            const bool paintingMask = (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur || activeTool_ == ToolType::SmartErase) && maskBrushMode_;
             if (!paintingMask && hoverBtnIdx_ < 0 && hoverSlider_ == ActiveSlider::None && !textEditing_ && PtInRect(&selRect_, pt)) {
                 hoverItem_ = doc_.hitTest(D2D1::Point2F((float)pt.x, (float)pt.y));
             } else {
                 hoverItem_ = -1;
+            }
+            if (hoverItem_ != prevHover) {
+                SendMessageW(hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd_),
+                             MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+            }
+            if (hasSelection_ && ocrOverlay_.active()) {
+                bool prevClsHov = origPreviewCloseHover_;
+                origPreviewCloseHover_ = (origPreviewVisible_ && origPreviewCloseRect_.right > origPreviewCloseRect_.left &&
+                                          pointInRectF(pt, origPreviewCloseRect_));
+                float dpi = getDpiScaleForPoint(POINT{ pt.x + virtualBounds_.left, pt.y + virtualBounds_.top });
+                D2D1_RECT_F selF = D2D1::RectF((float)selRect_.left, (float)selRect_.top,
+                                               (float)selRect_.right, (float)selRect_.bottom);
+                if (ocrOverlay_.onMouseMove(pt, selF, dpi) || prevClsHov != origPreviewCloseHover_) {
+                    SendMessageW(hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd_),
+                                 MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+                }
             }
         }
 
@@ -2803,8 +5065,42 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_LBUTTONUP: {
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         if (draggingSlider_ != ActiveSlider::None) {
+            ActiveSlider prevSl = draggingSlider_;
             draggingSlider_ = ActiveSlider::None;
+            if (prevSl == ActiveSlider::SubSize && sliderUndoPushed_ &&
+                selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size())) {
+                auto& it = doc_.itemsMut()[selectedItem_];
+                if (it.type == ToolType::SmartErase && !it.points.empty()) {
+                    doc_.bakeSmartErase(it, screenImg_);
+                }
+            }
             sliderUndoPushed_ = false;
+            ReleaseCapture();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (origPreviewDragging_) {
+            origPreviewDragging_ = false;
+            ReleaseCapture();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (ocrOverlayDragging_) {
+            ocrOverlayDragging_ = false;
+            ReleaseCapture();
+            if (hasSelection_ && ocrOverlay_.active()) {
+                float dpi = getDpiScaleForPoint(POINT{ pt.x + virtualBounds_.left, pt.y + virtualBounds_.top });
+                D2D1_RECT_F selF = D2D1::RectF((float)selRect_.left, (float)selRect_.top,
+                                               (float)selRect_.right, (float)selRect_.bottom);
+                OcrOverlayLayer::Action act = OcrOverlayLayer::Action::None;
+                ocrOverlay_.onLButtonUp(pt, selF, dpi, hwnd_, act);
+                handleOcrOverlayAction(act);
+            }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (distEditSelecting_) {
+            distEditSelecting_ = false;
             ReleaseCapture();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
@@ -2822,37 +5118,88 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 selRect_ = hoverWinRect_;
                 hasSelection_ = true;
             }
+        } else if (dragMode_ == DragMode::PendingSelect) {
+            if (pendingSelectIdx_ >= 0 && pendingSelectIdx_ < static_cast<int>(doc_.items().size())) {
+                selectedItem_ = pendingSelectIdx_;
+                hoverItem_ = selectedItem_;
+            }
+            pendingSelectIdx_ = -1;
+        } else if (dragMode_ == DragMode::MoveAnnotation) {
+            if (movedAnnotation_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size())) {
+                auto& it = doc_.itemsMut()[selectedItem_];
+                if (it.type == ToolType::SmartErase) {
+                    doc_.bakeSmartErase(it, screenImg_);
+                }
+            }
         } else if (dragMode_ == DragMode::DrawAnnotation && hasDraft_) {
             float span = std::hypot(draftItem_.end.x - draftItem_.start.x, draftItem_.end.y - draftItem_.start.y);
-            if (draftItem_.type == ToolType::Magnifier && span < 8.0f) {
-                const float defR = 56.0f;
-                D2D1_POINT_2F c = draftItem_.start;
-                draftItem_.start = D2D1::Point2F(c.x - defR, c.y - defR);
-                draftItem_.end   = D2D1::Point2F(c.x + defR, c.y + defR);
-                span = defR * 2.0f;
+            if (draftItem_.type == ToolType::Angle) {
+                if (span >= 6.0f) {
+                    // 角度两步绘制：第 1 步松手后保持草稿进入第 2 步（移动张开第二边，单击完成）
+                    angleWaitingSecondArm_ = true;
+                    draftItem_.angleEnd = draftItem_.end;
+                } else {
+                    angleWaitingSecondArm_ = false;
+                    hasDraft_ = false;
+                }
+                selectedItem_ = -1;
+                hoverItem_ = -1;
+                shiftLineActive_ = false;
+                shiftAnchorIdx_ = 0;
+            } else {
+                if (draftItem_.type == ToolType::Magnifier && span < 8.0f) {
+                    D2D1_POINT_2F c = draftItem_.start;
+                    if (draftItem_.magnifierRect) {
+                        draftItem_.start = D2D1::Point2F(c.x - 75.0f, c.y - 45.0f);
+                        draftItem_.end   = D2D1::Point2F(c.x + 75.0f, c.y + 45.0f);
+                        span = 150.0f;
+                    } else {
+                        const float defR = 56.0f;
+                        draftItem_.start = D2D1::Point2F(c.x - defR, c.y - defR);
+                        draftItem_.end   = D2D1::Point2F(c.x + defR, c.y + defR);
+                        span = defR * 2.0f;
+                    }
+                }
+                bool isMaskBrushDraft = (draftItem_.type == ToolType::Mosaic || draftItem_.type == ToolType::Blur || draftItem_.type == ToolType::SmartErase) &&
+                                        !draftItem_.points.empty();
+                if (span >= 3.0f || draftItem_.points.size() >= 2 || isMaskBrushDraft) {
+                    if (draftItem_.type == ToolType::SmartErase) {
+                        doc_.bakeSmartErase(draftItem_, screenImg_);
+                    }
+                    doc_.pushUndoSnapshot();
+                    doc_.add(std::move(draftItem_));
+                }
+                selectedItem_ = -1;
+                hoverItem_ = -1;
+                shiftLineActive_ = false;
+                shiftAnchorIdx_ = 0;
+                hasDraft_ = false;
             }
-            bool isMaskBrushDraft = (draftItem_.type == ToolType::Mosaic || draftItem_.type == ToolType::Blur) &&
-                                    !draftItem_.points.empty();
-            if (span >= 3.0f || draftItem_.points.size() >= 2 || isMaskBrushDraft) {
-                doc_.pushUndoSnapshot();
-                selectedItem_ = doc_.add(std::move(draftItem_));
-            }
-            hasDraft_ = false;
         }
         const DragMode finishedMode = dragMode_;
         if (dragMode_ != DragMode::None) {
             dragMode_ = DragMode::None;
             resizeHandle_ = -1;
+            angleDragHandle_ = -1;
             ReleaseCapture();
+            if (finishedMode == DragMode::PendingSelect || finishedMode == DragMode::DrawAnnotation) {
+                SendMessageW(hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd_),
+                             MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+            }
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
         // 参照 sniplite ocr_follow()：选区移动或缩放结束后，先精准贴齐面板最终位置与高度，若选区变化则自动重识别
         if ((finishedMode == DragMode::MoveSelection || finishedMode == DragMode::ResizeSelection) &&
-            hasSelection_ && isOcrResultPanelOpen()) {
-            ocrPanelSyncPending_ = false;
-            repositionOcrResultPanel(selRectScreen(), false);
-            if (!EqualRect(&selRect_, &lastOcrSelRect_)) {
-                if (isOcrResultPanelTranslateMode()) triggerTranslate(true);
+            hasSelection_) {
+            if (isOcrResultPanelOpen()) {
+                ocrPanelSyncPending_ = false;
+                repositionOcrResultPanel(selRectScreen(), false);
+                if (!EqualRect(&selRect_, &lastOcrSelRect_)) {
+                    if (isOcrResultPanelTranslateMode()) triggerTranslate(true);
+                    else triggerOcr(true);
+                }
+            } else if (ocrOverlay_.active() && !EqualRect(&selRect_, &lastOcrSelRect_)) {
+                if (ocrOverlay_.isTranslateMode()) triggerTranslate(true);
                 else triggerOcr(true);
             }
         }
@@ -2861,10 +5208,37 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
     case WM_LBUTTONDBLCLK: {
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (hasSelection_ && ocrOverlay_.active()) {
+            D2D1_RECT_F selF = D2D1::RectF((float)selRect_.left, (float)selRect_.top,
+                                           (float)selRect_.right, (float)selRect_.bottom);
+            if (ocrOverlay_.onLButtonDblClk(pt, selF)) {
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+        }
+        if (distEditing_ && !distEditInBar_ && distEditIdx_ >= 0 &&
+            distEditIdx_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[distEditIdx_].type == ToolType::Distance) {
+            const auto& item = doc_.items()[distEditIdx_];
+            std::wstring lbl = distEditBuf_ + L" " + distanceUnitLabel(item.distUnit);
+            D2D1_RECT_F rc = AnnotationDocument::distanceLabelRect(item.start, item.end, item.strokeWidth, lbl, 1.0f);
+            if (pointInRectF(pt, rc)) {
+                distEditAnchor_ = 0;
+                distEditCaret_ = distEditBuf_.size();
+                caretVisible_ = true;
+                SetTimer(hwnd_, kTimerCaret, 530, nullptr);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+        }
         if (hasSelection_ && PtInRect(&selRect_, pt)) {
             int hit = doc_.hitTest(D2D1::Point2F((float)pt.x, (float)pt.y));
             if (hit >= 0 && doc_.items()[hit].type == ToolType::Text) {
                 beginTextEdit(pt, hit);
+                return 0;
+            }
+            if (hit >= 0 && doc_.items()[hit].type == ToolType::Distance) {
+                beginDistEdit(hit, false);
                 return 0;
             }
             if (activeTool_ == ToolType::None) {
@@ -2877,6 +5251,20 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
     case WM_RBUTTONUP: {
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (angleWaitingSecondArm_) {
+            angleWaitingSecondArm_ = false;
+            hasDraft_ = false;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (wmEditing_) {
+            commitWmTextEdit(true);
+            return 0;
+        }
+        if (distEditing_) {
+            commitDistEdit(true);
+            return 0;
+        }
         if (textEditing_) {
             commitTextEdit(true);
             return 0;
@@ -2885,9 +5273,15 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (activeTool_ != ToolType::None) {
                 activeTool_ = ToolType::None;
                 InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (ocrOverlay_.active()) {
+                ocrOverlay_.clear();
+                ocrOverlayDragging_ = false;
+                InvalidateRect(hwnd_, nullptr, FALSE);
             } else {
                 // 选区内部右键退回重新框选，同步收起 OCR/翻译面板
                 closeOcrResultPanel();
+                ocrOverlay_.clear();
+                ocrOverlayDragging_ = false;
                 hasSelection_ = false;
                 doc_.clear();
                 selectedItem_ = -1;
@@ -2905,10 +5299,38 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
+        if (wmEditing_) {
+            handleWmEditKey(wp, ctrl, shift);
+            return 0;
+        }
+        if (distEditing_) {
+            handleDistEditKey(wp, ctrl, shift);
+            return 0;
+        }
         if (wp == VK_ESCAPE) {
+            if (angleWaitingSecondArm_) {
+                angleWaitingSecondArm_ = false;
+                hasDraft_ = false;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
             if (textEditing_) { commitTextEdit(true); return 0; }
+            if (ocrOverlay_.active()) {
+                ocrOverlay_.clear();
+                ocrOverlayDragging_ = false;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
             close();
             return 0;
+        }
+        if (!textEditing_ && ocrOverlay_.active()) {
+            OcrOverlayLayer::Action act = OcrOverlayLayer::Action::None;
+            if (ocrOverlay_.onKeyDown(wp, ctrl, hwnd_, act)) {
+                handleOcrOverlayAction(act);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
         }
         if (textEditing_) {
             if (ctrl && wp == VK_RETURN) { commitTextEdit(true); return 0; }
@@ -3005,6 +5427,15 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         // 取色放大镜显示期间：按 Shift 一键切换 HEX / RGB 格式，按 C 复制当前格式色值
         const bool magVisible = !hasSelection_ || dragMode_ == DragMode::NewSelection || dragMode_ == DragMode::ResizeSelection;
+        if (!hasSelection_ && dragMode_ == DragMode::None && wp == VK_TAB && hoverChain_.size() > 1) {
+            int n = static_cast<int>(hoverChain_.size());
+            int step = shift ? -1 : 1;
+            hoverChainIdx_ = (hoverChainIdx_ + step + n) % n;
+            hoverLevelManual_ = true;
+            applyHoverTarget(hoverChain_[static_cast<size_t>(hoverChainIdx_)], false);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
         if (magVisible && wp == VK_SHIFT && ((lp & 0x40000000) == 0)) {
             colorPickerRgb_ = !colorPickerRgb_;
             InvalidateRect(hwnd_, nullptr, FALSE);

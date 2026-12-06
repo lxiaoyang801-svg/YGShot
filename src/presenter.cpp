@@ -2,6 +2,7 @@
 #include "annotation.h"
 #include "capture.h"
 #include "lang.h"
+#include "smart_erase.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d2d1_1.h>
@@ -18,6 +19,9 @@ constexpr wchar_t kPresSubBarClass[]     = L"YGShot_PresenterSubBar";
 constexpr wchar_t kPresOutlineBarClass[] = L"YGShot_PresenterOutlineBar";
 constexpr UINT_PTR kTimerAnim = 1;
 constexpr int kHkPresExit       = 9102;
+constexpr int kHkPresPass       = 9103;
+constexpr UINT WM_APP_LASER_UPDATE = WM_APP + 17;
+constexpr UINT WM_APP_HIDE_LASER_PROP = WM_APP + 18;
 
 constexpr uint32_t kPalette[7] = {
     0xEF4444, // 红
@@ -205,11 +209,37 @@ void drawVectorGlyphD2D(ID2D1RenderTarget* rt, const D2D1_RECT_F& rc, int iconTy
     case 7: // Line
         rt->DrawLine(D2D1::Point2F(cx - s, cy + s * 0.7f), D2D1::Point2F(cx + s, cy - s * 0.7f), br.Get(), sw);
         break;
-    case 3: // Pen
-        rt->DrawLine(D2D1::Point2F(cx - s, cy + s * 0.6f), D2D1::Point2F(cx - s * 0.2f, cy - s * 0.6f), br.Get(), sw);
-        rt->DrawLine(D2D1::Point2F(cx - s * 0.2f, cy - s * 0.6f), D2D1::Point2F(cx + s * 0.3f, cy + s * 0.4f), br.Get(), sw);
-        rt->DrawLine(D2D1::Point2F(cx + s * 0.3f, cy + s * 0.4f), D2D1::Point2F(cx + s, cy - s * 0.5f), br.Get(), sw);
+    case 3: { // Pen（45° 斜放铅笔轮廓图标）
+        D2D1_MATRIX_3X2_F oldXf{};
+        rt->GetTransform(&oldXf);
+        rt->SetTransform(D2D1::Matrix3x2F::Rotation(-45.0f, D2D1::Point2F(cx, cy)) * oldXf);
+        const float h = s * 0.36f;
+        const float tipX = cx - s * 1.02f;
+        const float shX  = cx - s * 0.48f;
+        const float capX = cx + s * 0.66f;
+        const float sepX = cx + s * 0.44f;
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        ComPtr<ID2D1StrokeStyle> st;
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &st);
+        if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(tipX, cy), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(shX, cy - h));
+            sink->AddLine(D2D1::Point2F(capX, cy - h));
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(capX, cy + h), D2D1::SizeF(h, h), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->AddLine(D2D1::Point2F(shX, cy + h));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            rt->DrawGeometry(geo.Get(), br.Get(), sw * 0.92f, st.Get());
+        }
+        rt->DrawLine(D2D1::Point2F(sepX, cy - h), D2D1::Point2F(sepX, cy + h), br.Get(), sw * 0.88f, st.Get());
+        rt->SetTransform(oldXf);
         break;
+    }
     case 4: // Highlighter
         rt->DrawLine(D2D1::Point2F(cx - s, cy + s * 0.3f), D2D1::Point2F(cx + s, cy - s * 0.3f), br.Get(), 4.2f * dpi);
         break;
@@ -250,6 +280,100 @@ void drawVectorGlyphD2D(ID2D1RenderTarget* rt, const D2D1_RECT_F& rc, int iconTy
         gfx().d2d->CreateStrokeStyle(dsp, nullptr, 0, &ds);
         rt->DrawRectangle(D2D1::RectF(cx - s * 0.95f, cy - s * 0.78f, cx + s * 0.95f, cy + s * 0.78f), br.Get(), sw * 0.9f, ds.Get());
         rt->FillRectangle(D2D1::RectF(cx - s * 0.42f, cy - s * 0.32f, cx + s * 0.42f, cy + s * 0.32f), br.Get());
+        break;
+    }
+    case 11: { // Triangle（等腰三角形轮廓）
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        ComPtr<ID2D1StrokeStyle> st;
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &st);
+        if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(cx, cy - s * 0.82f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(cx - s * 0.94f, cy + s * 0.78f));
+            sink->AddLine(D2D1::Point2F(cx + s * 0.94f, cy + s * 0.78f));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            rt->DrawGeometry(geo.Get(), br.Get(), sw, st.Get());
+        }
+        break;
+    }
+    case 12: { // Distance（标尺测距图标）
+        ComPtr<ID2D1StrokeStyle> st;
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &st);
+        D2D1_MATRIX_3X2_F oldXf{};
+        rt->GetTransform(&oldXf);
+        rt->SetTransform(D2D1::Matrix3x2F::Rotation(-45.0f, D2D1::Point2F(cx, cy)) * oldXf);
+        rt->DrawLine(D2D1::Point2F(cx - s * 0.95f, cy), D2D1::Point2F(cx + s * 0.95f, cy), br.Get(), sw * 0.92f, st.Get());
+        rt->DrawLine(D2D1::Point2F(cx - s * 0.95f, cy - s * 0.48f), D2D1::Point2F(cx - s * 0.95f, cy + s * 0.48f), br.Get(), sw * 0.92f, st.Get());
+        rt->DrawLine(D2D1::Point2F(cx + s * 0.95f, cy - s * 0.48f), D2D1::Point2F(cx + s * 0.95f, cy + s * 0.48f), br.Get(), sw * 0.92f, st.Get());
+        rt->DrawLine(D2D1::Point2F(cx, cy - s * 0.28f), D2D1::Point2F(cx, cy + s * 0.28f), br.Get(), sw * 0.80f, st.Get());
+        rt->SetTransform(oldXf);
+        break;
+    }
+    case 13: { // Angle（角度测量图标：两条射线 + 内侧圆弧）
+        ComPtr<ID2D1StrokeStyle> st;
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &st);
+        D2D1_POINT_2F v{ cx - s * 0.85f, cy + s * 0.72f };
+        D2D1_POINT_2F a1{ cx + s * 0.90f, cy + s * 0.72f };
+        D2D1_POINT_2F a2{ cx + s * 0.55f, cy - s * 0.80f };
+        rt->DrawLine(v, a1, br.Get(), sw, st.Get());
+        rt->DrawLine(v, a2, br.Get(), sw, st.Get());
+        float ar = s * 0.82f;
+        float ang2 = std::atan2(a2.y - v.y, a2.x - v.x);
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(v.x + ar, v.y), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(v.x + std::cos(ang2) * ar, v.y + std::sin(ang2) * ar),
+                D2D1::SizeF(ar, ar), 0.0f,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            rt->DrawGeometry(geo.Get(), br.Get(), sw * 0.82f, st.Get());
+        }
+        break;
+    }
+    case 14: { // Watermark（平铺水印图标：圆角方框 + 3 条斜向水印纹）
+        ComPtr<ID2D1StrokeStyle> st;
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &st);
+        D2D1_RECT_F box = D2D1::RectF(cx - s * 0.96f, cy - s * 0.82f, cx + s * 0.96f, cy + s * 0.82f);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(box, 2.0f * dpi, 2.0f * dpi), br.Get(), sw * 0.85f);
+        rt->DrawLine(D2D1::Point2F(cx - s * 0.62f, cy - s * 0.08f), D2D1::Point2F(cx - s * 0.06f, cy - s * 0.56f), br.Get(), sw * 0.82f, st.Get());
+        rt->DrawLine(D2D1::Point2F(cx - s * 0.52f, cy + s * 0.50f), D2D1::Point2F(cx + s * 0.52f, cy - s * 0.42f), br.Get(), sw * 0.82f, st.Get());
+        rt->DrawLine(D2D1::Point2F(cx + s * 0.08f, cy + s * 0.56f), D2D1::Point2F(cx + s * 0.64f, cy + s * 0.08f), br.Get(), sw * 0.82f, st.Get());
+        break;
+    }
+    case 15: { // SmartErase（智能橡皮擦图标：斜切机身 + 中缝 + 底部擦除基线）
+        D2D1_POINT_2F p0{ cx - s * 0.10f, cy - s * 0.86f };
+        D2D1_POINT_2F p1{ cx + s * 0.88f, cy - s * 0.08f };
+        D2D1_POINT_2F p2{ cx + s * 0.06f, cy + s * 0.78f };
+        D2D1_POINT_2F p3{ cx - s * 0.56f, cy + s * 0.78f };
+        D2D1_POINT_2F p4{ cx - s * 0.88f, cy + s * 0.42f };
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(p1);
+            sink->AddLine(p2);
+            sink->AddLine(p3);
+            sink->AddLine(p4);
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            rt->DrawGeometry(geo.Get(), br.Get(), sw * 0.95f);
+        }
+        rt->DrawLine(D2D1::Point2F(cx - s * 0.48f, cy - s * 0.22f),
+                     D2D1::Point2F(cx + s * 0.46f, cy + s * 0.36f), br.Get(), sw * 0.85f);
+        rt->DrawLine(D2D1::Point2F(cx - s * 0.86f, cy + s * 0.82f),
+                     D2D1::Point2F(cx + s * 0.86f, cy + s * 0.82f), br.Get(), sw * 0.9f);
         break;
     }
     default:
@@ -301,7 +425,7 @@ PresenterSession::~PresenterSession() {
     stop();
 }
 
-bool PresenterSession::start(HINSTANCE hInst, std::function<void()> onClosed) {
+bool PresenterSession::start(HINSTANCE hInst, HotkeySpec passHotkey, std::function<void()> onClosed) {
     if (active_) {
         stop();
         return true;
@@ -309,6 +433,8 @@ bool PresenterSession::start(HINSTANCE hInst, std::function<void()> onClosed) {
     if (!gfx().init()) return false;
 
     hInst_ = hInst;
+    passHotkey_ = passHotkey;
+    passHotkeySuspended_ = false;
     onClosed_ = std::move(onClosed);
 
     virtualBounds_.left   = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -326,25 +452,40 @@ bool PresenterSession::start(HINSTANCE hInst, std::function<void()> onClosed) {
     MONITORINFO mi{ sizeof(mi) };
     primaryMon_ = (mon && GetMonitorInfoW(mon, &mi)) ? mi.rcWork : virtualBounds_;
 
-    tool_ = Tool::Laser;
-    prevTool_ = Tool::Laser;
+    tool_ = Tool::None;
+    prevTool_ = Tool::None;
     board_ = BoardMode::Transparent;
     clickThrough_ = false;
+    showLaser_ = false;
+    laserPropActive_ = false;
     showRipple_ = true;
     showKeyOsd_ = true;
+    laserRenderPending_ = false;
+    barDragCandidate_ = false;
+    draggingBar_ = false;
+    subBarsBelow_ = false;
     drawing_ = false;
     items_.clear();
     undoStack_.clear();
     redoStack_.clear();
-    laserTrail_.clear();
+    laserStrokes_.clear();
     ripples_.clear();
     keyOsdText_.clear();
     keyOsdUntil_ = 0;
     hoverMain_ = downMain_ = hoverSub_ = downSub_ = hoverOutline_ = downOutline_ = -1;
     hoverSlider_ = draggingSlider_ = hoverOutlineSlider_ = draggingOutlineSlider_ = sliderUndoPushed_ = false;
+    hoverWmAngle_ = draggingWmAngle_ = hoverWmOpacity_ = draggingWmOpacity_ = false;
+    thirdBarIsDist_ = thirdBarIsAngle_ = thirdBarIsWm_ = false;
+    wmEditing_ = false;
+    wmEditBuf_.clear();
+    wmImeComp_.clear();
+    wmEditCaret_ = wmEditAnchor_ = 0;
     selectedItem_ = hoverItem_ = -1;
+    pendingSelect_ = false;
+    pendingSelectIdx_ = -1;
     movingItem_ = resizingTextItem_ = itemDragUndoPushed_ = false;
     textEditing_ = false;
+    registerPassHotkey(true);
     textEditIdx_ = -1;
     textBuf_.clear();
     textCaret_ = textAnchor_ = 0;
@@ -419,7 +560,7 @@ bool PresenterSession::start(HINSTANCE hInst, std::function<void()> onClosed) {
         }
     }
 
-    barW_ = px(16.0f) + MbCount * px(34.0f);
+    barW_ = px(24.0f) + MbCount * px(34.0f);
     barH_ = px(40.0f);
     int bx = primaryMon_.left + (rectW(primaryMon_) - barW_) / 2;
     int by = primaryMon_.bottom - barH_ - px(20.0f);
@@ -461,15 +602,16 @@ bool PresenterSession::start(HINSTANCE hInst, std::function<void()> onClosed) {
     mouseHook_ = SetWindowsHookExW(WH_MOUSE_LL, mouseHookProc, hInst_, 0);
     keyHook_   = SetWindowsHookExW(WH_KEYBOARD_LL, keyHookProc, hInst_, 0);
 
-    RegisterHotKey(barHwnd_, kHkPresExit, 0, VK_ESCAPE);
+    registerSessionHotkeys(true);
 
     layoutSubBar();
     renderCanvas();
     ShowWindow(canvasHwnd_, SW_SHOW);
     ShowWindow(barHwnd_, SW_SHOWNOACTIVATE);
-    if (subBarHwnd_ && !clickThrough_) ShowWindow(subBarHwnd_, SW_SHOWNOACTIVATE);
     SetWindowPos(barHwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    if (subBarHwnd_) SetWindowPos(subBarHwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (subBarHwnd_ && IsWindowVisible(subBarHwnd_)) {
+        SetWindowPos(subBarHwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     SetTimer(barHwnd_, kTimerAnim, 16, nullptr);
     return true;
 }
@@ -480,8 +622,25 @@ void PresenterSession::stop() {
     textSelecting_ = false;
     textDraggingBox_ = false;
     textResizingBox_ = false;
+    distEditing_ = false;
+    distEditInBar_ = false;
+    distEditIdx_ = -1;
+    distEditBuf_.clear();
+    distEditCaret_ = 0;
+    distEditAnchor_ = 0;
+    distEditSelecting_ = false;
+    angleWaitingSecondArm_ = false;
+    angleDragHandle_ = -1;
+    wmEditing_ = false;
+    wmEditBuf_.clear();
+    wmImeComp_.clear();
+    wmEditCaret_ = wmEditAnchor_ = 0;
+    hoverWmAngle_ = draggingWmAngle_ = hoverWmOpacity_ = draggingWmOpacity_ = false;
+    thirdBarIsWm_ = false;
     textBuf_.clear();
     selectedItem_ = hoverItem_ = -1;
+    pendingSelect_ = false;
+    pendingSelectIdx_ = -1;
     movingItem_ = resizingTextItem_ = false;
     active_ = false;
     if (gActivePresenter == this) gActivePresenter = nullptr;
@@ -491,7 +650,7 @@ void PresenterSession::stop() {
 
     if (barHwnd_) {
         KillTimer(barHwnd_, kTimerAnim);
-        UnregisterHotKey(barHwnd_, kHkPresExit);
+        registerSessionHotkeys(false);
     }
     // 先销毁 3 个悬浮工具条，再解绑 DirectComposition / 释放 GPU 资源，最后销毁主画布窗口（防失效 HWND 上 Commit）
     for (HWND* p : { &outlineBarHwnd_, &subBarHwnd_, &barHwnd_ }) {
@@ -514,7 +673,7 @@ void PresenterSession::stop() {
     items_.clear(); items_.shrink_to_fit();
     undoStack_.clear(); undoStack_.shrink_to_fit();
     redoStack_.clear(); redoStack_.shrink_to_fit();
-    laserTrail_.clear();
+    laserStrokes_.clear();
     ripples_.clear();
     subBtns_.clear();
     outlineBtns_.clear();
@@ -727,6 +886,9 @@ void PresenterSession::applyClickThroughStyle() {
     LONG_PTR ex = GetWindowLongPtrW(canvasHwnd_, GWL_EXSTYLE);
     if (clickThrough_) {
         if (GetCapture() == canvasHwnd_) ReleaseCapture();
+        pendingSelect_ = false;
+        pendingSelectIdx_ = -1;
+        movingItem_ = false;
         // Windows 跨进程鼠标穿透要求同时具备 WS_EX_LAYERED | WS_EX_TRANSPARENT；
         // 对 WS_EX_NOREDIRECTIONBITMAP 窗口加 WS_EX_LAYERED 后补 SetLayeredWindowAttributes(255) 确保 DirectComposition 内容始终可见
         ex |= (WS_EX_LAYERED | WS_EX_TRANSPARENT);
@@ -752,12 +914,52 @@ void PresenterSession::applyClickThroughStyle() {
     SetWindowPos(canvasHwnd_, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     layoutSubBar();
-    if (subBarHwnd_) {
-        ShowWindow(subBarHwnd_, clickThrough_ ? SW_HIDE : SW_SHOWNOACTIVATE);
-    }
     dirty_ = true;
     renderCanvas();
     if (barHwnd_) InvalidateRect(barHwnd_, nullptr, FALSE);
+}
+
+void PresenterSession::registerPassHotkey(bool enable) {
+    if (!barHwnd_) return;
+    UnregisterHotKey(barHwnd_, kHkPresPass);
+    passHookActive_ = false;
+    passMatcher_.reset();
+    if (enable && active_ && !passHotkeySuspended_ && !textEditing_ && !distEditing_ && !wmEditing_ && !passHotkey_.empty()) {
+        if (passHotkey_.canUseRegisterHotKey()) {
+            RegisterHotKey(barHwnd_, kHkPresPass, passHotkey_.mods, passHotkey_.vk);
+        } else {
+            passHookActive_ = true;
+        }
+    }
+}
+
+void PresenterSession::registerSessionHotkeys(bool enable) {
+    if (!barHwnd_) return;
+    if (enable && active_) {
+        RegisterHotKey(barHwnd_, kHkPresExit, 0, VK_ESCAPE);
+        registerPassHotkey(true);
+    } else {
+        UnregisterHotKey(barHwnd_, kHkPresExit);
+        registerPassHotkey(false);
+    }
+}
+
+void PresenterSession::setPassHotkey(HotkeySpec passHotkey) {
+    passHotkey_ = passHotkey;
+    if (active_) {
+        registerPassHotkey(true);
+        if (hoverMain_ == MbPass) {
+            dirty_ = true;
+            renderCanvas();
+        }
+    }
+}
+
+void PresenterSession::setPassHotkeySuspended(bool suspend) {
+    passHotkeySuspended_ = suspend;
+    if (active_) {
+        registerPassHotkey(!suspend);
+    }
 }
 
 void PresenterSession::pushUndo() {
@@ -767,10 +969,9 @@ void PresenterSession::pushUndo() {
 }
 
 bool PresenterSession::pickCustomColor(uint32_t initialRgb, uint32_t& outRgb) {
-    // 选色框期间临时注销全局 Esc 热键，防止在选色框按 Esc 误退演示画布
-    if (barHwnd_) {
-        UnregisterHotKey(barHwnd_, kHkPresExit);
-    }
+    // 选色框期间临时注销会话热键，防止误退画布或误切穿透
+    registerSessionHotkeys(false);
+    inModalDialog_ = true;
     CHOOSECOLORW cc{};
     cc.lStructSize = sizeof(cc);
     cc.hwndOwner = barHwnd_ ? barHwnd_ : canvasHwnd_;
@@ -778,11 +979,12 @@ bool PresenterSession::pickCustomColor(uint32_t initialRgb, uint32_t& outRgb) {
     cc.rgbResult = RGB((initialRgb >> 16) & 0xFF, (initialRgb >> 8) & 0xFF, initialRgb & 0xFF);
     cc.Flags = CC_FULLOPEN | CC_RGBINIT;
     BOOL ok = ChooseColorW(&cc);
+    inModalDialog_ = false;
     if (barHwnd_ && active_) {
-        RegisterHotKey(barHwnd_, kHkPresExit, 0, VK_ESCAPE);
+        registerSessionHotkeys(true);
         SetWindowPos(barHwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
-    if (subBarHwnd_ && active_ && !clickThrough_) {
+    if (subBarHwnd_ && active_ && shouldShowSubBar()) {
         SetWindowPos(subBarHwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     if (outlineBarHwnd_ && active_ && IsWindowVisible(outlineBarHwnd_)) {
@@ -801,14 +1003,12 @@ bool PresenterSession::pickCustomColor(uint32_t initialRgb, uint32_t& outRgb) {
 
 bool PresenterSession::pickFontFamily(const std::wstring& currentFamily, POINT screenPt, std::wstring& outFamily,
                                       const RECT* excludeScreenRect) {
-    // 字体菜单/系统字体框期间临时注销全局 Esc 热键，防止误退演示画布
-    if (barHwnd_) {
-        UnregisterHotKey(barHwnd_, kHkPresExit);
-    }
+    // 字体菜单/系统字体框期间临时注销会话热键，防止误退画布或误切穿透
+    registerSessionHotkeys(false);
     HWND owner = canvasHwnd_ ? canvasHwnd_ : barHwnd_;
     bool ok = pickFontFamilyMenu(owner, screenPt, currentFamily, outFamily, excludeScreenRect);
     if (barHwnd_ && active_) {
-        RegisterHotKey(barHwnd_, kHkPresExit, 0, VK_ESCAPE);
+        registerSessionHotkeys(true);
         SetWindowPos(barHwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     if (subBarHwnd_ && active_ && !clickThrough_) {
@@ -830,6 +1030,150 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
     if (fullW <= 0 || fullH <= 0) return;
 
     const bool isBrush = !item.pts.empty();
+
+    // 智能橡皮擦：透明模式基于桌面快照执行双阶段内容识别填充；白板/黑板模式直接生成纯色羽化补丁
+    if (item.tool == Tool::SmartErase) {
+        item.maskImg.reset();
+        item.maskScaleX = 1.0f;
+        item.maskScaleY = 1.0f;
+        if (board_ == BoardMode::Transparent) {
+            if (desktopSnap_.width != fullW || desktopSnap_.height != fullH) {
+                ensureDesktopSnap();
+            }
+            if (desktopSnap_.empty()) return;
+
+            // 若已有其他智能橡皮擦补丁，先合入工作副本以支持连续多次无缝消除（跳过自身防止移动/重算自污染）
+            bool hasOtherErase = false;
+            for (const auto& existing : items_) {
+                if (&existing != &item && existing.tool == Tool::SmartErase && !existing.maskImg.empty()) {
+                    hasOtherErase = true;
+                    break;
+                }
+            }
+            const ImageBuffer* srcImg = &desktopSnap_;
+            ImageBuffer workImg;
+            if (hasOtherErase) {
+                workImg = desktopSnap_;
+                for (const auto& existing : items_) {
+                    if (&existing == &item || existing.tool != Tool::SmartErase || existing.maskImg.empty()) continue;
+                    const int ox = static_cast<int>(std::lround(existing.maskOrigin.x));
+                    const int oy = static_cast<int>(std::lround(existing.maskOrigin.y));
+                    const int pw = existing.maskImg.width;
+                    const int ph = existing.maskImg.height;
+                    for (int py = 0; py < ph; ++py) {
+                        int dy = oy + py;
+                        if (dy < 0 || dy >= workImg.height) continue;
+                        const uint8_t* srcRow = existing.maskImg.pixels.data() + static_cast<size_t>(py) * pw * 4;
+                        uint8_t* dstRow = workImg.pixels.data() + static_cast<size_t>(dy) * workImg.width * 4;
+                        for (int px = 0; px < pw; ++px) {
+                            int dx = ox + px;
+                            if (dx < 0 || dx >= workImg.width) continue;
+                            uint8_t a = srcRow[px * 4 + 3];
+                            if (a == 0) continue;
+                            uint8_t* d = dstRow + dx * 4;
+                            if (a == 255) {
+                                d[0] = srcRow[px * 4 + 0];
+                                d[1] = srcRow[px * 4 + 1];
+                                d[2] = srcRow[px * 4 + 2];
+                                d[3] = 255;
+                            } else {
+                                int inv = 255 - a;
+                                d[0] = static_cast<uint8_t>(std::min(255, static_cast<int>(srcRow[px * 4 + 0]) + (d[0] * inv + 127) / 255));
+                                d[1] = static_cast<uint8_t>(std::min(255, static_cast<int>(srcRow[px * 4 + 1]) + (d[1] * inv + 127) / 255));
+                                d[2] = static_cast<uint8_t>(std::min(255, static_cast<int>(srcRow[px * 4 + 2]) + (d[2] * inv + 127) / 255));
+                                d[3] = 255;
+                            }
+                        }
+                    }
+                }
+                srcImg = &workImg;
+            }
+
+            RECT outRect{};
+            bool ok = false;
+            if (isBrush) {
+                ok = computeSmartEraseStroke(*srcImg, item.pts, maskBrushDiameter(item.width) * dpi_,
+                                             item.maskImg, outRect);
+            } else {
+                D2D1_RECT_F norm = D2D1::RectF(std::min(item.start.x, item.end.x), std::min(item.start.y, item.end.y),
+                                               std::max(item.start.x, item.end.x), std::max(item.start.y, item.end.y));
+                ok = computeSmartEraseRect(*srcImg, norm, item.maskImg, outRect);
+            }
+            if (ok && !item.maskImg.empty()) {
+                item.maskOrigin = D2D1::Point2F(static_cast<float>(outRect.left), static_cast<float>(outRect.top));
+            } else {
+                item.maskImg.reset();
+            }
+            return;
+        }
+
+        // 白板/黑板模式：按画板底色生成预乘 BGRA 补丁（无需依赖桌面抓屏）
+        const uint8_t bgR = (board_ == BoardMode::White) ? 0xF8 : 0x0F;
+        const uint8_t bgG = (board_ == BoardMode::White) ? 0xFA : 0x17;
+        const uint8_t bgB = (board_ == BoardMode::White) ? 0xFC : 0x2A;
+        int ex0 = 0, ey0 = 0, ex1 = 0, ey1 = 0;
+        const float brushR = maskBrushDiameter(item.width) * dpi_ * 0.5f;
+        if (isBrush) {
+            const float pad = brushR + 3.0f;
+            float bx0 = item.pts[0].x, bx1 = bx0, by0 = item.pts[0].y, by1 = by0;
+            for (const auto& p : item.pts) {
+                bx0 = std::min(bx0, p.x); bx1 = std::max(bx1, p.x);
+                by0 = std::min(by0, p.y); by1 = std::max(by1, p.y);
+            }
+            ex0 = std::clamp(static_cast<int>(std::floor(bx0 - pad)), 0, fullW);
+            ey0 = std::clamp(static_cast<int>(std::floor(by0 - pad)), 0, fullH);
+            ex1 = std::clamp(static_cast<int>(std::ceil(bx1 + pad)), ex0, fullW);
+            ey1 = std::clamp(static_cast<int>(std::ceil(by1 + pad)), ey0, fullH);
+        } else {
+            ex0 = std::clamp(static_cast<int>(std::floor(std::min(item.start.x, item.end.x))), 0, fullW);
+            ey0 = std::clamp(static_cast<int>(std::floor(std::min(item.start.y, item.end.y))), 0, fullH);
+            ex1 = std::clamp(static_cast<int>(std::ceil(std::max(item.start.x, item.end.x))), ex0, fullW);
+            ey1 = std::clamp(static_cast<int>(std::ceil(std::max(item.start.y, item.end.y))), ey0, fullH);
+        }
+        const int ew = ex1 - ex0;
+        const int eh = ey1 - ey0;
+        if (ew < 2 || eh < 2) return;
+        item.maskOrigin = D2D1::Point2F(static_cast<float>(ex0), static_cast<float>(ey0));
+        item.maskImg.width = ew;
+        item.maskImg.height = eh;
+        item.maskImg.pixels.assign(static_cast<size_t>(ew) * static_cast<size_t>(eh) * 4, 0);
+        if (!isBrush) {
+            for (int y = 0; y < eh; ++y) {
+                uint8_t* row = item.maskImg.pixels.data() + static_cast<size_t>(y) * ew * 4;
+                for (int x = 0; x < ew; ++x) {
+                    row[x * 4 + 0] = bgB;
+                    row[x * 4 + 1] = bgG;
+                    row[x * 4 + 2] = bgR;
+                    row[x * 4 + 3] = 255;
+                }
+            }
+        } else {
+            for (int y = 0; y < eh; ++y) {
+                uint8_t* row = item.maskImg.pixels.data() + static_cast<size_t>(y) * ew * 4;
+                D2D1_POINT_2F pt{ static_cast<float>(ex0) + 0.5f, static_cast<float>(ey0 + y) + 0.5f };
+                for (int x = 0; x < ew; ++x) {
+                    pt.x = static_cast<float>(ex0 + x) + 0.5f;
+                    float minD = 1e9f;
+                    if (item.pts.size() == 1) {
+                        minD = std::hypot(pt.x - item.pts[0].x, pt.y - item.pts[0].y);
+                    } else {
+                        for (size_t k = 1; k < item.pts.size(); ++k) {
+                            minD = std::min(minD, distPointToSegment2D(pt, item.pts[k - 1], item.pts[k]));
+                        }
+                    }
+                    float a = std::clamp((brushR + 1.0f - minD) * 0.5f, 0.0f, 1.0f);
+                    if (a > 0.0f) {
+                        row[x * 4 + 0] = static_cast<uint8_t>(std::lround(bgB * a));
+                        row[x * 4 + 1] = static_cast<uint8_t>(std::lround(bgG * a));
+                        row[x * 4 + 2] = static_cast<uint8_t>(std::lround(bgR * a));
+                        row[x * 4 + 3] = static_cast<uint8_t>(std::lround(255.0f * a));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     const int block = std::clamp(static_cast<int>(item.width * 2.0f + 4.0f), 6, 44);
     const int blurRadius = std::clamp(static_cast<int>(item.width * 1.4f + 3.0f), 4, 30);
 
@@ -1040,10 +1384,12 @@ D2D1_RECT_F PresenterSession::boundsOfItem(const PresItem& it) const {
     switch (it.tool) {
     case Tool::Rect:
     case Tool::Ellipse:
+    case Tool::Triangle:
     case Tool::Line:
     case Tool::Arrow:
     case Tool::Mosaic:
     case Tool::Blur:
+    case Tool::SmartErase:
         if (!it.pts.empty()) {
             float rad = maskBrushDiameter(it.width) * dpi_ * 0.5f;
             float x0 = it.pts[0].x, x1 = x0, y0 = it.pts[0].y, y1 = y0;
@@ -1055,7 +1401,36 @@ D2D1_RECT_F PresenterSession::boundsOfItem(const PresItem& it) const {
         }
         return D2D1::RectF(std::min(it.start.x, it.end.x), std::min(it.start.y, it.end.y),
                            std::max(it.start.x, it.end.x), std::max(it.start.y, it.end.y));
+    case Tool::Distance: {
+        D2D1_RECT_F r = D2D1::RectF(std::min(it.start.x, it.end.x), std::min(it.start.y, it.end.y),
+                                    std::max(it.start.x, it.end.x), std::max(it.start.y, it.end.y));
+        float mx = (it.start.x + it.end.x) * 0.5f;
+        float my = (it.start.y + it.end.y) * 0.5f;
+        float pad = std::max(12.0f * dpi_, it.width * dpi_ * 2.0f + 8.0f * dpi_);
+        r.left   = std::min(r.left - pad,   mx - 34.0f * dpi_);
+        r.right  = std::max(r.right + pad,  mx + 34.0f * dpi_);
+        r.top    = std::min(r.top - pad,    my - 14.0f * dpi_);
+        r.bottom = std::max(r.bottom + pad, my + 14.0f * dpi_);
+        return r;
+    }
+    case Tool::Angle: {
+        float x0 = std::min({ it.start.x, it.end.x, it.angleEnd.x });
+        float x1 = std::max({ it.start.x, it.end.x, it.angleEnd.x });
+        float y0 = std::min({ it.start.y, it.end.y, it.angleEnd.y });
+        float y1 = std::max({ it.start.y, it.end.y, it.angleEnd.y });
+        float pad = std::max(14.0f * dpi_, it.width * dpi_ * 2.0f + 10.0f * dpi_);
+        return D2D1::RectF(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
+    }
     case Tool::Magnifier: {
+        if (it.magnifierRect) {
+            D2D1_RECT_F norm = D2D1::RectF(std::min(it.start.x, it.end.x), std::min(it.start.y, it.end.y),
+                                           std::max(it.start.x, it.end.x), std::max(it.start.y, it.end.y));
+            float cx = (norm.left + norm.right) * 0.5f;
+            float cy = (norm.top + norm.bottom) * 0.5f;
+            float hw = std::max(16.0f * dpi_, (norm.right - norm.left) * 0.5f);
+            float hh = std::max(14.0f * dpi_, (norm.bottom - norm.top) * 0.5f);
+            return D2D1::RectF(cx - hw, cy - hh, cx + hw, cy + hh);
+        }
         float cx = (it.start.x + it.end.x) * 0.5f;
         float cy = (it.start.y + it.end.y) * 0.5f;
         float r = std::max(18.0f * dpi_, std::max(std::abs(it.end.x - it.start.x), std::abs(it.end.y - it.start.y)) * 0.5f);
@@ -1095,10 +1470,10 @@ D2D1_RECT_F PresenterSession::boundsOfItem(const PresItem& it) const {
 
 int PresenterSession::hitTestItem(POINT localPt) const {
     D2D1_POINT_2F pt{ static_cast<float>(localPt.x), static_cast<float>(localPt.y) };
-    const float baseTol = 10.0f * dpi_;
+    const float baseTol = 6.0f * dpi_;
     for (int i = static_cast<int>(items_.size()) - 1; i >= 0; --i) {
         const auto& it = items_[i];
-        const float tol = std::max(baseTol, it.width * dpi_ + 6.0f * dpi_);
+        const float tol = std::max(baseTol, it.width * dpi_ * 0.5f + 5.0f * dpi_);
         switch (it.tool) {
         case Tool::Rect: {
             auto r = boundsOfItem(it);
@@ -1117,22 +1492,69 @@ int PresenterSession::hitTestItem(POINT localPt) const {
             float ry = std::max(1.0f, (r.bottom - r.top) * 0.5f);
             float norm = std::hypot((pt.x - cx) / rx, (pt.y - cy) / ry);
             float tolNorm = tol / std::min(rx, ry);
-            if (std::abs(norm - 1.0f) <= std::max(0.18f, tolNorm)) return i;
+            if (std::abs(norm - 1.0f) <= std::max(0.14f, tolNorm)) return i;
+            break;
+        }
+        case Tool::Triangle: {
+            auto r = boundsOfItem(it);
+            D2D1_POINT_2F v0{ (r.left + r.right) * 0.5f, r.top };
+            D2D1_POINT_2F v1{ r.left, r.bottom };
+            D2D1_POINT_2F v2{ r.right, r.bottom };
+            if (distPointToSegment2D(pt, v0, v1) <= tol ||
+                distPointToSegment2D(pt, v1, v2) <= tol ||
+                distPointToSegment2D(pt, v2, v0) <= tol) {
+                return i;
+            }
             break;
         }
         case Tool::Line:
         case Tool::Arrow:
-            if (distPointToSegment2D(pt, it.start, it.end) <= std::max(tol, it.width * dpi_ * 2.0f)) return i;
+            if (distPointToSegment2D(pt, it.start, it.end) <= std::max(tol, it.width * dpi_ + 4.0f * dpi_)) return i;
             break;
+        case Tool::Distance: {
+            const float sw = it.width * dpi_;
+            if (distPointToSegment2D(pt, it.start, it.end) <= std::max(tol, sw + 6.0f * dpi_)) return i;
+            float len = std::hypot(it.end.x - it.start.x, it.end.y - it.start.y);
+            std::wstring lbl = formatDistanceLabel(len, it.distUnit, it.distDecimals, it.distHasCustom, it.distCustomValue);
+            D2D1_RECT_F tr = AnnotationDocument::distanceLabelRect(it.start, it.end, sw, lbl, dpi_);
+            if (pt.x >= tr.left && pt.x <= tr.right && pt.y >= tr.top && pt.y <= tr.bottom) {
+                return i;
+            }
+            break;
+        }
+        case Tool::Angle: {
+            const float sw = it.width * dpi_;
+            const float atol = std::max(tol, sw + 6.0f * dpi_);
+            if (distPointToSegment2D(pt, it.start, it.end) <= atol ||
+                distPointToSegment2D(pt, it.start, it.angleEnd) <= atol) {
+                return i;
+            }
+            float len1 = std::hypot(it.end.x - it.start.x, it.end.y - it.start.y);
+            float len2 = std::hypot(it.angleEnd.x - it.start.x, it.angleEnd.y - it.start.y);
+            float arcR = std::min(std::clamp(std::min(len1, len2) * 0.28f, 16.0f * dpi_, 46.0f * dpi_),
+                                  std::max(8.0f * dpi_, std::min(len1, len2) * 0.65f));
+            float dv = std::hypot(pt.x - it.start.x, pt.y - it.start.y);
+            if (dv <= arcR + 28.0f * dpi_ && dv >= std::max(4.0f * dpi_, arcR - 10.0f * dpi_)) {
+                return i;
+            }
+            break;
+        }
         case Tool::Pen:
         case Tool::Highlighter: {
-            float ptol = (it.tool == Tool::Highlighter) ? std::max(12.0f * dpi_, it.width * dpi_ * 2.5f) : tol;
+            float ptol = (it.tool == Tool::Highlighter) ? std::max(8.0f * dpi_, it.width * dpi_ * 1.5f + 4.0f * dpi_) : tol;
             for (size_t k = 1; k < it.pts.size(); ++k) {
                 if (distPointToSegment2D(pt, it.pts[k - 1], it.pts[k]) <= ptol) return i;
             }
             break;
         }
         case Tool::Magnifier: {
+            if (it.magnifierRect) {
+                auto r = boundsOfItem(it);
+                float pad = 4.0f * dpi_;
+                if (pt.x >= r.left - pad && pt.x <= r.right + pad &&
+                    pt.y >= r.top - pad && pt.y <= r.bottom + pad) return i;
+                break;
+            }
             float cx = (it.start.x + it.end.x) * 0.5f;
             float cy = (it.start.y + it.end.y) * 0.5f;
             float r = std::max(18.0f * dpi_, std::max(std::abs(it.end.x - it.start.x), std::abs(it.end.y - it.start.y)) * 0.5f);
@@ -1140,7 +1562,8 @@ int PresenterSession::hitTestItem(POINT localPt) const {
             break;
         }
         case Tool::Mosaic:
-        case Tool::Blur: {
+        case Tool::Blur:
+        case Tool::SmartErase: {
             if (!it.pts.empty()) {
                 float ptol = maskBrushDiameter(it.width) * dpi_ * 0.5f + 4.0f * dpi_;
                 if (it.pts.size() == 1) {
@@ -1180,6 +1603,7 @@ void PresenterSession::moveItem(int idx, float dx, float dy) {
     auto& it = items_[idx];
     it.start.x += dx; it.start.y += dy;
     it.end.x += dx;   it.end.y += dy;
+    it.angleEnd.x += dx; it.angleEnd.y += dy;
     it.maskOrigin.x += dx;
     it.maskOrigin.y += dy;
     for (auto& p : it.pts) {
@@ -1292,6 +1716,7 @@ void PresenterSession::updateImePos() {
 void PresenterSession::beginTextEdit(POINT localPt, int editIdx) {
     if (textEditing_) commitTextEdit(true);
     textEditing_ = true;
+    registerPassHotkey(false);
     textEditIdx_ = editIdx;
     textSelecting_ = false;
     textDraggingBox_ = false;
@@ -1332,7 +1757,6 @@ void PresenterSession::commitTextEdit(bool save) {
     for (wchar_t ch : textBuf_) {
         if (ch != L' ' && ch != L'\t' && ch != L'\r' && ch != L'\n') { hasNonSpace = true; break; }
     }
-    int landedIdx = -1;
     if (save && hasNonSpace) {
         pushUndo();
         PresItem it;
@@ -1350,10 +1774,8 @@ void PresenterSession::commitTextEdit(bool save) {
         it.outlineWidth = activeOutlineWidth_;
         if (textEditIdx_ >= 0 && textEditIdx_ < static_cast<int>(items_.size())) {
             items_[textEditIdx_] = std::move(it);
-            landedIdx = textEditIdx_;
         } else {
             items_.push_back(std::move(it));
-            landedIdx = static_cast<int>(items_.size()) - 1;
         }
     } else if (save && !hasNonSpace && textEditIdx_ >= 0 && textEditIdx_ < static_cast<int>(items_.size())) {
         // 清空已有文字即删除该图元
@@ -1362,17 +1784,546 @@ void PresenterSession::commitTextEdit(bool save) {
     }
 
     textEditing_ = false;
+    registerPassHotkey(true);
     textEditIdx_ = -1;
     textBuf_.clear();
     textCaret_ = textAnchor_ = 0;
     textSelecting_ = false;
     textDraggingBox_ = false;
     textResizingBox_ = false;
-    selectedItem_ = landedIdx;
+    selectedItem_ = -1;
+    hoverItem_ = -1;
     layoutSubBar();
     dirty_ = true;
     renderCanvas();
     if (barHwnd_) InvalidateRect(barHwnd_, nullptr, FALSE);
+}
+
+void PresenterSession::beginDistEdit(int itemIdx, bool inBar) {
+    if (textEditing_) commitTextEdit(true);
+    if (distEditing_) commitDistEdit(true);
+
+    if (itemIdx >= 0 && itemIdx < static_cast<int>(items_.size()) &&
+        items_[itemIdx].tool == Tool::Distance) {
+        selectedItem_ = itemIdx;
+        distEditIdx_ = itemIdx;
+        const auto& it = items_[itemIdx];
+        if (it.distHasCustom) {
+            distEditBuf_ = formatDistanceShortNumber(it.distCustomValue);
+        } else {
+            float len = std::hypot(it.end.x - it.start.x, it.end.y - it.start.y);
+            distEditBuf_ = formatDistanceNumber(len, it.distUnit, it.distDecimals, false, 0.0);
+        }
+    } else {
+        distEditIdx_ = -1;
+        distEditBuf_ = activeDistHasCustom_ ? formatDistanceShortNumber(activeDistCustomVal_) : L"";
+    }
+    distEditing_ = true;
+    distEditInBar_ = inBar;
+    distEditAnchor_ = 0;
+    distEditCaret_ = distEditBuf_.size();
+    distEditSelecting_ = false;
+    distBlinkBase_ = GetTickCount64();
+    registerPassHotkey(false);
+    layoutSubBar();
+    if (canvasHwnd_) {
+        SetForegroundWindow(canvasHwnd_);
+        SetFocus(canvasHwnd_);
+        SendMessageW(canvasHwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(canvasHwnd_), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+    }
+    dirty_ = true;
+    renderCanvas();
+    if (outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_)) {
+        InvalidateRect(outlineBarHwnd_, nullptr, FALSE);
+    }
+}
+
+void PresenterSession::commitDistEdit(bool apply) {
+    if (!distEditing_) return;
+    if (apply) {
+        bool nextHas = false;
+        double nextVal = 0.0;
+        if (parseDistanceCustomInput(distEditBuf_, nextHas, nextVal)) {
+            if (distEditIdx_ >= 0 && distEditIdx_ < static_cast<int>(items_.size()) &&
+                items_[distEditIdx_].tool == Tool::Distance) {
+                const auto& cur = items_[distEditIdx_];
+                if (cur.distHasCustom != nextHas || (nextHas && std::fabs(cur.distCustomValue - nextVal) > 1e-9)) {
+                    pushUndo();
+                    items_[distEditIdx_].distHasCustom = nextHas;
+                    items_[distEditIdx_].distCustomValue = nextVal;
+                }
+            } else {
+                activeDistHasCustom_ = nextHas;
+                activeDistCustomVal_ = nextVal;
+            }
+        }
+    }
+    if (distEditSelecting_) {
+        distEditSelecting_ = false;
+        if (GetCapture() == canvasHwnd_) ReleaseCapture();
+    }
+    distEditing_ = false;
+    distEditInBar_ = false;
+    distEditIdx_ = -1;
+    distEditBuf_.clear();
+    distEditCaret_ = 0;
+    distEditAnchor_ = 0;
+    if (!textEditing_) registerPassHotkey(true);
+    if (canvasHwnd_) {
+        SendMessageW(canvasHwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(canvasHwnd_), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+    }
+    dirty_ = true;
+    renderCanvas();
+    if (outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_)) {
+        InvalidateRect(outlineBarHwnd_, nullptr, FALSE);
+    }
+}
+
+bool PresenterSession::deleteDistSelection() {
+    size_t a = std::min(distEditAnchor_, distEditCaret_);
+    size_t b = std::max(distEditAnchor_, distEditCaret_);
+    if (b > a && b <= distEditBuf_.size()) {
+        distEditBuf_.erase(a, b - a);
+        distEditAnchor_ = distEditCaret_ = a;
+        return true;
+    }
+    return false;
+}
+
+bool PresenterSession::handleDistEditKey(WPARAM wp, bool ctrl, bool shift) {
+    if (!distEditing_) return false;
+    auto refresh = [&]() {
+        distBlinkBase_ = GetTickCount64();
+        dirty_ = true;
+        renderCanvas();
+        if (outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_)) {
+            InvalidateRect(outlineBarHwnd_, nullptr, FALSE);
+        }
+    };
+    if (wp == VK_RETURN) {
+        commitDistEdit(true);
+        return true;
+    }
+    if (wp == VK_ESCAPE) {
+        commitDistEdit(false);
+        return true;
+    }
+    if (ctrl && wp == 'A') {
+        distEditAnchor_ = 0;
+        distEditCaret_ = distEditBuf_.size();
+        refresh();
+        return true;
+    }
+    if (ctrl && (wp == 'C' || wp == 'X')) {
+        size_t a = std::min(distEditAnchor_, distEditCaret_);
+        size_t b = std::max(distEditAnchor_, distEditCaret_);
+        if (b > a && b <= distEditBuf_.size()) {
+            copyTextToClipboard(canvasHwnd_, distEditBuf_.substr(a, b - a));
+            if (wp == 'X') {
+                deleteDistSelection();
+                refresh();
+            }
+        }
+        return true;
+    }
+    if (ctrl && wp == 'V') {
+        if (OpenClipboard(canvasHwnd_)) {
+            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+                if (const auto* s = static_cast<const wchar_t*>(GlobalLock(h))) {
+                    deleteDistSelection();
+                    for (const wchar_t* p = s; *p && distEditBuf_.size() < 16; ++p) {
+                        wchar_t c = *p;
+                        if (c >= L'０' && c <= L'９') c = static_cast<wchar_t>(L'0' + (c - L'０'));
+                        if (c == L'。' || c == L'．') c = L'.';
+                        if (c == L'－') c = L'-';
+                        if ((c >= L'0' && c <= L'9') ||
+                            (c == L'.' && distEditBuf_.find(L'.') == std::wstring::npos) ||
+                            (c == L'-' && distEditCaret_ == 0 && distEditBuf_.find(L'-') == std::wstring::npos)) {
+                            distEditBuf_.insert(distEditBuf_.begin() + distEditCaret_, c);
+                            ++distEditCaret_;
+                        }
+                    }
+                    distEditAnchor_ = distEditCaret_;
+                    GlobalUnlock(h);
+                }
+            }
+            CloseClipboard();
+        }
+        refresh();
+        return true;
+    }
+    if (wp == VK_BACK) {
+        if (!deleteDistSelection() && distEditCaret_ > 0 && !distEditBuf_.empty()) {
+            distEditBuf_.erase(distEditCaret_ - 1, 1);
+            --distEditCaret_;
+            distEditAnchor_ = distEditCaret_;
+        }
+        refresh();
+        return true;
+    }
+    if (wp == VK_DELETE) {
+        if (!deleteDistSelection() && distEditCaret_ < distEditBuf_.size()) {
+            distEditBuf_.erase(distEditCaret_, 1);
+        }
+        refresh();
+        return true;
+    }
+    if (wp == VK_LEFT) {
+        if (!shift && distEditAnchor_ != distEditCaret_) {
+            distEditCaret_ = distEditAnchor_ = std::min(distEditAnchor_, distEditCaret_);
+        } else if (distEditCaret_ > 0) {
+            --distEditCaret_;
+            if (!shift) distEditAnchor_ = distEditCaret_;
+        }
+        refresh();
+        return true;
+    }
+    if (wp == VK_RIGHT) {
+        if (!shift && distEditAnchor_ != distEditCaret_) {
+            distEditCaret_ = distEditAnchor_ = std::max(distEditAnchor_, distEditCaret_);
+        } else if (distEditCaret_ < distEditBuf_.size()) {
+            ++distEditCaret_;
+            if (!shift) distEditAnchor_ = distEditCaret_;
+        }
+        refresh();
+        return true;
+    }
+    if (wp == VK_HOME) {
+        distEditCaret_ = 0;
+        if (!shift) distEditAnchor_ = distEditCaret_;
+        refresh();
+        return true;
+    }
+    if (wp == VK_END) {
+        distEditCaret_ = distEditBuf_.size();
+        if (!shift) distEditAnchor_ = distEditCaret_;
+        refresh();
+        return true;
+    }
+    return true;
+}
+
+bool PresenterSession::handleDistEditChar(wchar_t ch) {
+    if (!distEditing_) return false;
+    if (ch == L'\r' || ch == L'\n') {
+        commitDistEdit(true);
+        return true;
+    }
+    if (ch == L'\b' || ch < 0x20) return true;
+    if (ch >= L'０' && ch <= L'９') ch = static_cast<wchar_t>(L'0' + (ch - L'０'));
+    if (ch == L'。' || ch == L'．') ch = L'.';
+    if (ch == L'－') ch = L'-';
+
+    const bool isDigit = (ch >= L'0' && ch <= L'9');
+    const bool isDot = (ch == L'.');
+    const bool isMinus = (ch == L'-');
+    if (!isDigit && !isDot && !isMinus) return true;
+
+    const bool hadSel = (distEditAnchor_ != distEditCaret_);
+    size_t selA = std::min(distEditAnchor_, distEditCaret_);
+    size_t selB = std::max(distEditAnchor_, distEditCaret_);
+    std::wstring preview = hadSel ? (distEditBuf_.substr(0, selA) + distEditBuf_.substr(selB)) : distEditBuf_;
+    size_t insertPos = hadSel ? selA : distEditCaret_;
+    if (preview.size() >= 16) return true;
+    if (isDot && preview.find(L'.') != std::wstring::npos) return true;
+    if (isMinus && (insertPos != 0 || preview.find(L'-') != std::wstring::npos)) return true;
+
+    if (hadSel) deleteDistSelection();
+    distEditBuf_.insert(distEditBuf_.begin() + distEditCaret_, ch);
+    ++distEditCaret_;
+    distEditAnchor_ = distEditCaret_;
+    distBlinkBase_ = GetTickCount64();
+    dirty_ = true;
+    renderCanvas();
+    if (outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_)) {
+        InvalidateRect(outlineBarHwnd_, nullptr, FALSE);
+    }
+    return true;
+}
+
+int PresenterSession::findWatermarkItem() const {
+    for (int i = static_cast<int>(items_.size()) - 1; i >= 0; --i) {
+        if (items_[i].tool == Tool::Watermark) return i;
+    }
+    return -1;
+}
+
+int PresenterSession::ensureWatermarkItem(bool pushUndoFirst) {
+    int wi = findWatermarkItem();
+    if (wi >= 0) return wi;
+    if (pushUndoFirst) pushUndo();
+    PresItem a;
+    a.tool = Tool::Watermark;
+    a.text = activeWmText_.empty() ? std::wstring(L"YGShot") : activeWmText_;
+    a.colorRgb = activeWmColor_;
+    a.fontFamily = activeWmFontFamily_.empty() ? std::wstring(L"Microsoft YaHei UI") : activeWmFontFamily_;
+    a.fontSize = activeWmFontSize_;
+    a.watermarkAngle = activeWmAngle_;
+    a.watermarkOpacity = activeWmOpacity_;
+    items_.push_back(std::move(a));
+    return static_cast<int>(items_.size()) - 1;
+}
+
+void PresenterSession::syncWatermarkToItems(bool pushUndoFirst) {
+    int wi = findWatermarkItem();
+    if (wi < 0) {
+        wi = ensureWatermarkItem(pushUndoFirst);
+        return;
+    }
+    if (pushUndoFirst) pushUndo();
+    auto& a = items_[wi];
+    a.text = activeWmText_;
+    a.colorRgb = activeWmColor_;
+    a.fontFamily = activeWmFontFamily_.empty() ? std::wstring(L"Microsoft YaHei UI") : activeWmFontFamily_;
+    a.fontSize = activeWmFontSize_;
+    a.watermarkAngle = activeWmAngle_;
+    a.watermarkOpacity = activeWmOpacity_;
+}
+
+void PresenterSession::applyWmAngleFromX(int x) {
+    int span = rectW(wmAngleTrack_);
+    if (span <= 1) return;
+    float t = std::clamp(static_cast<float>(x - wmAngleTrack_.left) / static_cast<float>(span), 0.0f, 1.0f);
+    activeWmAngle_ = std::round(-180.0f + t * 360.0f);
+    bool needUndo = !sliderUndoPushed_;
+    if (needUndo) sliderUndoPushed_ = true;
+    syncWatermarkToItems(needUndo);
+    dirty_ = true;
+    renderCanvas();
+    if (outlineBarHwnd_) InvalidateRect(outlineBarHwnd_, nullptr, FALSE);
+}
+
+void PresenterSession::applyWmOpacityFromX(int x) {
+    int span = rectW(wmOpacityTrack_);
+    if (span <= 1) return;
+    float t = std::clamp(static_cast<float>(x - wmOpacityTrack_.left) / static_cast<float>(span), 0.0f, 1.0f);
+    float pct = std::round(5.0f + t * 95.0f);
+    activeWmOpacity_ = std::clamp(pct * 0.01f, 0.05f, 1.0f);
+    bool needUndo = !sliderUndoPushed_;
+    if (needUndo) sliderUndoPushed_ = true;
+    syncWatermarkToItems(needUndo);
+    dirty_ = true;
+    renderCanvas();
+    if (outlineBarHwnd_) InvalidateRect(outlineBarHwnd_, nullptr, FALSE);
+}
+
+void PresenterSession::updateWmImePos() {
+    if (!wmEditing_ || !canvasHwnd_ || !subBarHwnd_) return;
+    RECT subScr{};
+    GetWindowRect(subBarHwnd_, &subScr);
+    RECT boxRc{};
+    for (const auto& b : subBtns_) {
+        if (b.id == SubBtnId::WatermarkText) {
+            boxRc = b.rc;
+            break;
+        }
+    }
+    POINT pt{ subScr.left + boxRc.left - virtualBounds_.left + px(6.0f),
+              subScr.top + boxRc.bottom - virtualBounds_.top + px(2.0f) };
+    if (HIMC himc = ImmGetContext(canvasHwnd_)) {
+        COMPOSITIONFORM cf{};
+        cf.dwStyle = CFS_POINT;
+        cf.ptCurrentPos = pt;
+        ImmSetCompositionWindow(himc, &cf);
+        ImmReleaseContext(canvasHwnd_, himc);
+    }
+}
+
+void PresenterSession::beginWmTextEdit() {
+    if (textEditing_) commitTextEdit(true);
+    if (distEditing_) commitDistEdit(true);
+    if (wmEditing_) return;
+    wmEditing_ = true;
+    wmEditBuf_ = activeWmText_;
+    wmImeComp_.clear();
+    wmEditAnchor_ = 0;
+    wmEditCaret_ = wmEditBuf_.size();
+    wmBlinkBase_ = GetTickCount64();
+    registerPassHotkey(false);
+    if (canvasHwnd_) {
+        SetForegroundWindow(canvasHwnd_);
+        SetFocus(canvasHwnd_);
+    }
+    updateWmImePos();
+    if (subBarHwnd_ && IsWindowVisible(subBarHwnd_)) {
+        InvalidateRect(subBarHwnd_, nullptr, FALSE);
+    }
+}
+
+void PresenterSession::commitWmTextEdit(bool apply) {
+    if (!wmEditing_) return;
+    wmEditing_ = false;
+    wmImeComp_.clear();
+    if (apply) {
+        std::wstring trimmed = wmEditBuf_;
+        while (!trimmed.empty() && (trimmed.back() == L' ' || trimmed.back() == L'\t')) trimmed.pop_back();
+        size_t p0 = 0;
+        while (p0 < trimmed.size() && (trimmed[p0] == L' ' || trimmed[p0] == L'\t')) ++p0;
+        trimmed = trimmed.substr(p0);
+        if (trimmed.empty()) trimmed = L"YGShot";
+        if (trimmed != activeWmText_) {
+            activeWmText_ = trimmed;
+            syncWatermarkToItems(true);
+        } else {
+            syncWatermarkToItems(false);
+        }
+    }
+    wmEditBuf_.clear();
+    wmEditCaret_ = wmEditAnchor_ = 0;
+    if (!textEditing_ && !distEditing_) registerPassHotkey(true);
+    dirty_ = true;
+    renderCanvas();
+    if (subBarHwnd_ && IsWindowVisible(subBarHwnd_)) {
+        InvalidateRect(subBarHwnd_, nullptr, FALSE);
+    }
+}
+
+bool PresenterSession::deleteWmSelection() {
+    size_t a = std::min(wmEditAnchor_, wmEditCaret_);
+    size_t b = std::max(wmEditAnchor_, wmEditCaret_);
+    if (b > a && b <= wmEditBuf_.size()) {
+        wmEditBuf_.erase(a, b - a);
+        wmEditAnchor_ = wmEditCaret_ = a;
+        return true;
+    }
+    return false;
+}
+
+void PresenterSession::insertWmEditText(const std::wstring& s) {
+    if (s.empty()) return;
+    deleteWmSelection();
+    constexpr size_t kMaxLen = 40;
+    for (wchar_t ch : s) {
+        if (ch == L'\r' || ch == L'\n') continue;
+        if (wmEditBuf_.size() >= kMaxLen) break;
+        wmEditBuf_.insert(wmEditBuf_.begin() + wmEditCaret_, ch);
+        ++wmEditCaret_;
+    }
+    wmEditAnchor_ = wmEditCaret_;
+}
+
+bool PresenterSession::handleWmEditKey(WPARAM wp, bool ctrl, bool shift) {
+    if (!wmEditing_) return false;
+    auto refreshLive = [&]() {
+        wmBlinkBase_ = GetTickCount64();
+        int wi = findWatermarkItem();
+        if (wi >= 0 && !wmEditBuf_.empty()) {
+            items_[wi].text = wmEditBuf_;
+        }
+        dirty_ = true;
+        renderCanvas();
+        if (subBarHwnd_ && IsWindowVisible(subBarHwnd_)) {
+            InvalidateRect(subBarHwnd_, nullptr, FALSE);
+        }
+    };
+    if (wp == VK_RETURN) { commitWmTextEdit(true); return true; }
+    if (wp == VK_ESCAPE) {
+        int wi = findWatermarkItem();
+        if (wi >= 0) items_[wi].text = activeWmText_;
+        commitWmTextEdit(false);
+        return true;
+    }
+    if (ctrl && wp == 'A') {
+        wmEditAnchor_ = 0;
+        wmEditCaret_ = wmEditBuf_.size();
+        refreshLive();
+        return true;
+    }
+    if (ctrl && (wp == 'C' || wp == 'X')) {
+        size_t a = std::min(wmEditAnchor_, wmEditCaret_);
+        size_t b = std::max(wmEditAnchor_, wmEditCaret_);
+        if (b > a && b <= wmEditBuf_.size()) {
+            copyTextToClipboard(canvasHwnd_, wmEditBuf_.substr(a, b - a));
+            if (wp == 'X') { deleteWmSelection(); refreshLive(); }
+        }
+        return true;
+    }
+    if (ctrl && wp == 'V') {
+        if (OpenClipboard(canvasHwnd_)) {
+            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+                if (const auto* s = static_cast<const wchar_t*>(GlobalLock(h))) {
+                    insertWmEditText(s);
+                    GlobalUnlock(h);
+                }
+            }
+            CloseClipboard();
+        }
+        refreshLive();
+        return true;
+    }
+    if (wp == VK_BACK) {
+        if (!deleteWmSelection() && wmEditCaret_ > 0 && !wmEditBuf_.empty()) {
+            size_t delLen = (wmEditCaret_ >= 2 && wmEditBuf_[wmEditCaret_ - 1] >= 0xDC00 &&
+                             wmEditBuf_[wmEditCaret_ - 1] <= 0xDFFF) ? 2 : 1;
+            wmEditBuf_.erase(wmEditCaret_ - delLen, delLen);
+            wmEditCaret_ -= delLen;
+            wmEditAnchor_ = wmEditCaret_;
+        }
+        refreshLive();
+        return true;
+    }
+    if (wp == VK_DELETE) {
+        if (!deleteWmSelection() && wmEditCaret_ < wmEditBuf_.size()) {
+            size_t delLen = (wmEditBuf_[wmEditCaret_] >= 0xD800 && wmEditBuf_[wmEditCaret_] <= 0xDBFF &&
+                             wmEditCaret_ + 1 < wmEditBuf_.size()) ? 2 : 1;
+            wmEditBuf_.erase(wmEditCaret_, delLen);
+        }
+        refreshLive();
+        return true;
+    }
+    if (wp == VK_LEFT) {
+        if (!shift && wmEditAnchor_ != wmEditCaret_) {
+            wmEditCaret_ = wmEditAnchor_ = std::min(wmEditAnchor_, wmEditCaret_);
+        } else if (wmEditCaret_ > 0) {
+            --wmEditCaret_;
+            if (wmEditCaret_ > 0 && wmEditBuf_[wmEditCaret_] >= 0xDC00 && wmEditBuf_[wmEditCaret_] <= 0xDFFF) --wmEditCaret_;
+            if (!shift) wmEditAnchor_ = wmEditCaret_;
+        }
+        refreshLive();
+        return true;
+    }
+    if (wp == VK_RIGHT) {
+        if (!shift && wmEditAnchor_ != wmEditCaret_) {
+            wmEditCaret_ = wmEditAnchor_ = std::max(wmEditAnchor_, wmEditCaret_);
+        } else if (wmEditCaret_ < wmEditBuf_.size()) {
+            wmEditCaret_ += (wmEditBuf_[wmEditCaret_] >= 0xD800 && wmEditBuf_[wmEditCaret_] <= 0xDBFF &&
+                             wmEditCaret_ + 1 < wmEditBuf_.size()) ? 2 : 1;
+            if (!shift) wmEditAnchor_ = wmEditCaret_;
+        }
+        refreshLive();
+        return true;
+    }
+    if (wp == VK_HOME) {
+        wmEditCaret_ = 0;
+        if (!shift) wmEditAnchor_ = wmEditCaret_;
+        refreshLive();
+        return true;
+    }
+    if (wp == VK_END) {
+        wmEditCaret_ = wmEditBuf_.size();
+        if (!shift) wmEditAnchor_ = wmEditCaret_;
+        refreshLive();
+        return true;
+    }
+    return true;
+}
+
+bool PresenterSession::handleWmEditChar(wchar_t ch) {
+    if (!wmEditing_) return false;
+    if (ch == L'\r' || ch == L'\n') { commitWmTextEdit(true); return true; }
+    if (ch == L'\b' || ch < 0x20) return true;
+    insertWmEditText(std::wstring(1, ch));
+    wmBlinkBase_ = GetTickCount64();
+    int wi = findWatermarkItem();
+    if (wi >= 0 && !wmEditBuf_.empty()) {
+        items_[wi].text = wmEditBuf_;
+    }
+    dirty_ = true;
+    renderCanvas();
+    if (subBarHwnd_ && IsWindowVisible(subBarHwnd_)) {
+        InvalidateRect(subBarHwnd_, nullptr, FALSE);
+    }
+    return true;
 }
 
 bool PresenterSession::deleteActiveTextSelection() {
@@ -1395,20 +2346,43 @@ void PresenterSession::insertActiveText(const std::wstring& s) {
     textBlinkBase_ = GetTickCount64();
 }
 
+bool PresenterSession::showingLaserProps() const {
+    const bool hasSel = (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()));
+    return showLaser_ && laserPropActive_ && !textEditing_ && !hasSel;
+}
+
+bool PresenterSession::shouldShowSubBar() const {
+    if (showingLaserProps()) return true;
+    if (clickThrough_) return false;
+    const bool hasSel = (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()));
+    return textEditing_ || hasSel || tool_ != Tool::None;
+}
+
 void PresenterSession::layoutSubBar() {
     subBtns_.clear();
     subSliderTrack_ = {};
     subSliderHit_ = {};
     if (!subBarHwnd_ || !barHwnd_) return;
 
+    if (!shouldShowSubBar()) {
+        ShowWindow(subBarHwnd_, SW_HIDE);
+        if (outlineBarHwnd_) ShowWindow(outlineBarHwnd_, SW_HIDE);
+        return;
+    }
+
     const bool hasSel = (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()));
+    const bool inLaser = showingLaserProps();
     const Tool effTool = hasSel ? items_[selectedItem_].tool : tool_;
-    const bool inShape = (effTool == Tool::Rect || effTool == Tool::Ellipse || effTool == Tool::Line || effTool == Tool::Arrow);
-    const bool inBrush = (effTool == Tool::Pen || effTool == Tool::Highlighter);
-    const bool inMask  = (effTool == Tool::Mosaic || effTool == Tool::Blur);
-    const bool inText  = (effTool == Tool::Text || textEditing_);
-    const bool inSpot  = (!hasSel && !textEditing_ && tool_ == Tool::Spotlight);
-    const bool needColor = !inMask && !inSpot;
+    const bool inShape = !inLaser && (effTool == Tool::Rect || effTool == Tool::Ellipse ||
+                                      effTool == Tool::Triangle || effTool == Tool::Line ||
+                                      effTool == Tool::Arrow || effTool == Tool::Distance ||
+                                      effTool == Tool::Angle);
+    const bool inBrush = !inLaser && (effTool == Tool::Pen || effTool == Tool::Highlighter);
+    const bool inMask  = !inLaser && (effTool == Tool::Mosaic || effTool == Tool::Blur || effTool == Tool::SmartErase);
+    const bool inText  = !inLaser && (effTool == Tool::Text || textEditing_);
+    const bool inWm    = !inLaser && !textEditing_ && !hasSel && tool_ == Tool::Watermark;
+    const bool inSpot  = !inLaser && (!hasSel && !textEditing_ && tool_ == Tool::Spotlight);
+    const bool needColor = inLaser || (!inMask && !inSpot);
 
     const int padX = px(10.0f);
     const int itemS = px(24.0f);
@@ -1417,25 +2391,39 @@ void PresenterSession::layoutSubBar() {
     const int iy = (subBarH_ - itemS) / 2;
     int x = padX;
 
-    if (inShape) {
-        subBtns_.push_back(SubBtn{ SubBtnId::ToolRect,    RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolRect),    0 }); x += itemS + gap;
-        subBtns_.push_back(SubBtn{ SubBtnId::ToolEllipse, RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolEllipse), 0 }); x += itemS + gap;
-        subBtns_.push_back(SubBtn{ SubBtnId::ToolLine,    RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolLine),    0 }); x += itemS + gap;
-        subBtns_.push_back(SubBtn{ SubBtnId::ToolArrow,   RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolArrow),   0 }); x += itemS;
+    if (inLaser) {
+        x += px(30.0f); // 左侧“激”标识
+    } else if (inShape) {
+        subBtns_.push_back(SubBtn{ SubBtnId::ToolRect,     RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolRect),     0 }); x += itemS + gap;
+        subBtns_.push_back(SubBtn{ SubBtnId::ToolEllipse,  RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolEllipse),  0 }); x += itemS + gap;
+        subBtns_.push_back(SubBtn{ SubBtnId::ToolTriangle, RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolTriangle), 0 }); x += itemS + gap;
+        subBtns_.push_back(SubBtn{ SubBtnId::ToolLine,     RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolLine),     0 }); x += itemS + gap;
+        subBtns_.push_back(SubBtn{ SubBtnId::ToolArrow,    RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolArrow),    0 }); x += itemS + gap;
+        subBtns_.push_back(SubBtn{ SubBtnId::ToolDistance, RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolDistance), 0 }); x += itemS + gap;
+        subBtns_.push_back(SubBtn{ SubBtnId::ToolAngle,    RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolAngle),    0 }); x += itemS;
     } else if (inBrush) {
         subBtns_.push_back(SubBtn{ SubBtnId::ToolPen,         RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolPen),         0 }); x += itemS + gap;
         subBtns_.push_back(SubBtn{ SubBtnId::ToolHighlighter, RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolHighlighter), 0 }); x += itemS;
     } else if (inMask) {
-        subBtns_.push_back(SubBtn{ SubBtnId::ToolMosaic, RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolMosaic),    0 }); x += itemS + gap;
-        subBtns_.push_back(SubBtn{ SubBtnId::ToolBlur,   RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolBlur),      0 }); x += itemS + groupGap - px(2.0f);
-        subBtns_.push_back(SubBtn{ SubBtnId::MaskBrush,  RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolMaskBrush), 0 }); x += itemS + gap;
-        subBtns_.push_back(SubBtn{ SubBtnId::MaskRect,   RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolMaskRect),  0 }); x += itemS;
+        subBtns_.push_back(SubBtn{ SubBtnId::ToolMosaic,     RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolMosaic),     0 }); x += itemS + gap;
+        subBtns_.push_back(SubBtn{ SubBtnId::ToolBlur,       RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolBlur),       0 }); x += itemS + gap;
+        subBtns_.push_back(SubBtn{ SubBtnId::ToolSmartErase, RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolSmartErase), 0 }); x += itemS + groupGap - px(2.0f);
+        subBtns_.push_back(SubBtn{ SubBtnId::MaskBrush,      RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolMaskBrush),  0 }); x += itemS + gap;
+        subBtns_.push_back(SubBtn{ SubBtnId::MaskRect,       RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolMaskRect),   0 }); x += itemS;
+    } else if (!inLaser && effTool == Tool::Magnifier) {
+        subBtns_.push_back(SubBtn{ SubBtnId::MagCircle, RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolMagCircle), 0 }); x += itemS + gap;
+        subBtns_.push_back(SubBtn{ SubBtnId::MagRect,   RECT{ x, iy, x + itemS, iy + itemS }, tr(StrId::ToolMagRect),   0 }); x += itemS;
     } else if (inText) {
         const int fontBtnW = px(88.0f);
         subBtns_.push_back(SubBtn{ SubBtnId::TextFont,    RECT{ x, iy, x + fontBtnW, iy + itemS }, tr(StrId::ToolSelectFont),    0 }); x += fontBtnW + gap + px(2.0f);
         subBtns_.push_back(SubBtn{ SubBtnId::TextBold,    RECT{ x, iy, x + itemS, iy + itemS },    tr(StrId::ToolBold),          0 }); x += itemS + gap;
         subBtns_.push_back(SubBtn{ SubBtnId::TextItalic,  RECT{ x, iy, x + itemS, iy + itemS },    tr(StrId::ToolItalic),        0 }); x += itemS + gap;
         subBtns_.push_back(SubBtn{ SubBtnId::TextOutline, RECT{ x, iy, x + itemS, iy + itemS },    tr(StrId::ToolOutlineToggle), 0 }); x += itemS;
+    } else if (inWm) {
+        const int txtW = px(104.0f);
+        const int fontBtnW = px(88.0f);
+        subBtns_.push_back(SubBtn{ SubBtnId::WatermarkText, RECT{ x, iy, x + txtW, iy + itemS },     tr(StrId::WatermarkTextTip), 0 }); x += txtW + gap + px(2.0f);
+        subBtns_.push_back(SubBtn{ SubBtnId::TextFont,      RECT{ x, iy, x + fontBtnW, iy + itemS }, tr(StrId::ToolSelectFont),   0 }); x += fontBtnW;
     }
 
     if (needColor) {
@@ -1470,28 +2458,40 @@ void PresenterSession::layoutSubBar() {
     x += sliderW + px(8.0f) + px(32.0f) + padX;
 
     subBarW_ = x;
-    RECT barRc{};
-    GetWindowRect(barHwnd_, &barRc);
-    int sx = (barRc.left + barRc.right - subBarW_) / 2;
-    sx = std::clamp<int>(sx, primaryMon_.left + 8, std::max<int>(primaryMon_.left + 8, primaryMon_.right - subBarW_ - 8));
-    int sy = barRc.top - subBarH_ - px(6.0f);
-    SetWindowPos(subBarHwnd_, HWND_TOPMOST, sx, sy, subBarW_, subBarH_, SWP_NOACTIVATE);
-    InvalidateRect(subBarHwnd_, nullptr, FALSE);
+    ShowWindow(subBarHwnd_, SW_SHOWNOACTIVATE);
     layoutOutlineBar();
+    repositionAttachedBars();
+    InvalidateRect(subBarHwnd_, nullptr, FALSE);
 }
 
 void PresenterSession::layoutOutlineBar() {
     outlineBtns_.clear();
     outlineSliderTrack_ = {};
     outlineSliderHit_ = {};
+    wmAngleTrack_ = {};
+    wmAngleHit_ = {};
+    wmOpacityTrack_ = {};
+    wmOpacityHit_ = {};
+    thirdBarIsDist_ = false;
+    thirdBarIsAngle_ = false;
+    thirdBarIsWm_ = false;
     if (!outlineBarHwnd_ || !subBarHwnd_) return;
 
     const bool hasSel = (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()));
     const bool selIsText = hasSel && items_[selectedItem_].tool == Tool::Text;
-    const bool showTextProps = (tool_ == Tool::Text || textEditing_ || selIsText);
+    const bool selIsDist = hasSel && items_[selectedItem_].tool == Tool::Distance;
+    const bool selIsAngle = hasSel && items_[selectedItem_].tool == Tool::Angle;
+    const bool showTextProps = !showingLaserProps() && (tool_ == Tool::Text || textEditing_ || selIsText);
     const bool curOutline = textEditing_ ? activeOutline_ : (selIsText ? items_[selectedItem_].outline : activeOutline_);
+    const bool showOutline = !clickThrough_ && showTextProps && curOutline;
+    const bool showDist = !clickThrough_ && !showingLaserProps() && !textEditing_ && !showOutline &&
+                          (selIsDist || (!hasSel && tool_ == Tool::Distance));
+    const bool showAngle = !clickThrough_ && !showingLaserProps() && !textEditing_ && !showOutline && !showDist &&
+                           (selIsAngle || (!hasSel && tool_ == Tool::Angle));
+    const bool showWm = !clickThrough_ && !showingLaserProps() && !textEditing_ && !showOutline && !showDist && !showAngle &&
+                        (!hasSel && tool_ == Tool::Watermark);
 
-    if (clickThrough_ || !showTextProps || !curOutline) {
+    if (!showOutline && !showDist && !showAngle && !showWm) {
         ShowWindow(outlineBarHwnd_, SW_HIDE);
         return;
     }
@@ -1500,6 +2500,81 @@ void PresenterSession::layoutOutlineBar() {
     const int itemS = px(24.0f);
     const int gap = px(4.0f);
     const int iy = (outlineBarH_ - itemS) / 2;
+
+    if (showDist) {
+        thirdBarIsDist_ = true;
+        int x = padX;
+        const int valW = px(58.0f);
+        outlineBtns_.push_back(SubBtn{ SubBtnId::DistCustom, RECT{ x, iy, x + valW, iy + itemS }, tr(StrId::DistCustomTip), 0 });
+        x += valW + px(10.0f);
+
+        const int uMmW = px(30.0f), uCmW = px(30.0f), uMW = px(24.0f), uKmW = px(30.0f), uMoreW = px(28.0f);
+        const int uGap = px(2.0f);
+        outlineBtns_.push_back(SubBtn{ SubBtnId::DistUnitMm,   RECT{ x, iy, x + uMmW,   iy + itemS }, L"mm", 0 }); x += uMmW + uGap;
+        outlineBtns_.push_back(SubBtn{ SubBtnId::DistUnitCm,   RECT{ x, iy, x + uCmW,   iy + itemS }, L"cm", 0 }); x += uCmW + uGap;
+        outlineBtns_.push_back(SubBtn{ SubBtnId::DistUnitM,    RECT{ x, iy, x + uMW,    iy + itemS }, L"m",  0 }); x += uMW  + uGap;
+        outlineBtns_.push_back(SubBtn{ SubBtnId::DistUnitKm,   RECT{ x, iy, x + uKmW,   iy + itemS }, L"km", 0 }); x += uKmW + uGap;
+        outlineBtns_.push_back(SubBtn{ SubBtnId::DistUnitMore, RECT{ x, iy, x + uMoreW, iy + itemS }, tr(StrId::DistMoreUnits), 0 });
+        x += uMoreW + px(10.0f);
+
+        const int decW = px(78.0f);
+        outlineBtns_.push_back(SubBtn{ SubBtnId::DistDecimals, RECT{ x, iy, x + decW, iy + itemS }, tr(StrId::DistDecTip), 0 });
+        x += decW + padX;
+
+        outlineBarW_ = x;
+        ShowWindow(outlineBarHwnd_, SW_SHOWNOACTIVATE);
+        InvalidateRect(outlineBarHwnd_, nullptr, FALSE);
+        return;
+    }
+
+    if (showAngle) {
+        thirdBarIsAngle_ = true;
+        int x = padX;
+        const int uGap = px(2.0f);
+        const int rW = px(42.0f);
+        outlineBtns_.push_back(SubBtn{ SubBtnId::Angle360, RECT{ x, iy, x + rW, iy + itemS }, tr(StrId::AngleRange360), 0 }); x += rW + uGap;
+        outlineBtns_.push_back(SubBtn{ SubBtnId::Angle180, RECT{ x, iy, x + rW, iy + itemS }, tr(StrId::AngleRange180), 0 }); x += rW + px(10.0f);
+
+        const int degW = px(30.0f), radW = px(36.0f);
+        outlineBtns_.push_back(SubBtn{ SubBtnId::AngleDeg, RECT{ x, iy, x + degW, iy + itemS }, tr(StrId::AngleUnitDeg), 0 }); x += degW + uGap;
+        outlineBtns_.push_back(SubBtn{ SubBtnId::AngleRad, RECT{ x, iy, x + radW, iy + itemS }, tr(StrId::AngleUnitRad), 0 }); x += radW + px(10.0f);
+
+        const int decW = px(78.0f);
+        outlineBtns_.push_back(SubBtn{ SubBtnId::AngleDecimals, RECT{ x, iy, x + decW, iy + itemS }, tr(StrId::DistDecTip), 0 });
+        x += decW + padX;
+
+        outlineBarW_ = x;
+        ShowWindow(outlineBarHwnd_, SW_SHOWNOACTIVATE);
+        InvalidateRect(outlineBarHwnd_, nullptr, FALSE);
+        return;
+    }
+
+    if (showWm) {
+        thirdBarIsWm_ = true;
+        const int midY = outlineBarH_ / 2;
+        const int halfH = std::max(2, px(2.2f));
+        const int sliderW = px(92.0f);
+        const int lblW = px(34.0f);
+        const int valW = px(38.0f);
+        int x = padX + lblW;
+        wmAngleTrack_ = RECT{ x, midY - halfH, x + sliderW, midY + halfH };
+        wmAngleHit_   = RECT{ x - px(8.0f), 0, x + sliderW + px(8.0f), outlineBarH_ };
+        x += sliderW + px(6.0f) + valW + px(6.0f) + lblW;
+
+        wmOpacityTrack_ = RECT{ x, midY - halfH, x + sliderW, midY + halfH };
+        wmOpacityHit_   = RECT{ x - px(8.0f), 0, x + sliderW + px(8.0f), outlineBarH_ };
+        x += sliderW + px(6.0f) + valW + px(6.0f);
+
+        const int clrW = px(68.0f);
+        outlineBtns_.push_back(SubBtn{ SubBtnId::WatermarkClear, RECT{ x, iy, x + clrW, iy + itemS }, tr(StrId::WatermarkClear), 0 });
+        x += clrW + padX;
+
+        outlineBarW_ = x;
+        ShowWindow(outlineBarHwnd_, SW_SHOWNOACTIVATE);
+        InvalidateRect(outlineBarHwnd_, nullptr, FALSE);
+        return;
+    }
+
     int x = padX + px(34.0f); // 左侧“描边”文字标签
 
     const SubBtnId oIds[7] = {
@@ -1525,13 +2600,45 @@ void PresenterSession::layoutOutlineBar() {
     x += sliderW + px(8.0f) + px(28.0f) + padX;
 
     outlineBarW_ = x;
-    RECT subRc{};
-    GetWindowRect(subBarHwnd_, &subRc);
-    int ox = (subRc.left + subRc.right - outlineBarW_) / 2;
-    ox = std::clamp<int>(ox, primaryMon_.left + 8, std::max<int>(primaryMon_.left + 8, primaryMon_.right - outlineBarW_ - 8));
-    int oy = subRc.top - outlineBarH_ - px(6.0f);
-    SetWindowPos(outlineBarHwnd_, HWND_TOPMOST, ox, oy, outlineBarW_, outlineBarH_, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    ShowWindow(outlineBarHwnd_, SW_SHOWNOACTIVATE);
     InvalidateRect(outlineBarHwnd_, nullptr, FALSE);
+}
+
+void PresenterSession::repositionAttachedBars() {
+    if (!barHwnd_ || !subBarHwnd_) return;
+    RECT barRc{};
+    GetWindowRect(barHwnd_, &barRc);
+    HMONITOR mon = MonitorFromRect(&barRc, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    RECT monRc = (mon && GetMonitorInfoW(mon, &mi)) ? mi.rcWork : primaryMon_;
+
+    const bool showOutline = (outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_) && outlineBarW_ > 0);
+    const int gap = px(6.0f);
+    const int neededAbove = subBarH_ + gap + (showOutline ? (outlineBarH_ + gap) : 0);
+    const bool placeBelow = (barRc.top - neededAbove < monRc.top + 8) &&
+                            (barRc.bottom + neededAbove <= monRc.bottom - 4);
+    subBarsBelow_ = placeBelow;
+
+    int sx = (barRc.left + barRc.right - subBarW_) / 2;
+    sx = std::clamp<int>(sx, monRc.left + 8, std::max<int>(monRc.left + 8, monRc.right - subBarW_ - 8));
+    int sy = placeBelow ? (barRc.bottom + gap) : (barRc.top - subBarH_ - gap);
+    SetWindowPos(subBarHwnd_, HWND_TOPMOST, sx, sy, subBarW_, subBarH_, SWP_NOACTIVATE);
+
+    if (showOutline) {
+        int ox = sx + (subBarW_ - outlineBarW_) / 2;
+        ox = std::clamp<int>(ox, monRc.left + 8, std::max<int>(monRc.left + 8, monRc.right - outlineBarW_ - 8));
+        int oy = placeBelow ? (sy + subBarH_ + gap) : (sy - outlineBarH_ - gap);
+        SetWindowPos(outlineBarHwnd_, HWND_TOPMOST, ox, oy, outlineBarW_, outlineBarH_, SWP_NOACTIVATE);
+    }
+}
+
+bool PresenterSession::isPointOnBars(POINT screenPt) const {
+    auto inHwnd = [&](HWND h) {
+        if (!h || !IsWindowVisible(h)) return false;
+        RECT rc{};
+        return GetWindowRect(h, &rc) && PtInRect(&rc, screenPt);
+    };
+    return inHwnd(barHwnd_) || inHwnd(subBarHwnd_) || inHwnd(outlineBarHwnd_);
 }
 
 void PresenterSession::applySubSliderFromX(int x) {
@@ -1545,10 +2652,16 @@ void PresenterSession::applySubSliderFromX(int x) {
     const bool selIsMag  = hasSel && items_[selectedItem_].tool == Tool::Magnifier;
     const bool isZoom    = (selIsMag || (!hasSel && !textEditing_ && tool_ == Tool::Magnifier));
 
-    if (!hasSel && !textEditing_ && tool_ == Tool::Spotlight) {
-        spotlightRadius_ = std::round(70.0f + t * (380.0f - 70.0f));
-    } else if (!hasSel && !textEditing_ && tool_ == Tool::Laser) {
+    if (showingLaserProps()) {
         laserWidth_ = std::round(2.0f + t * (16.0f - 2.0f));
+        if (!laserStrokes_.empty()) laserStrokes_.back().width = laserWidth_;
+    } else if (!hasSel && !textEditing_ && tool_ == Tool::Watermark) {
+        activeWmFontSize_ = std::round(12.0f + t * (96.0f - 12.0f));
+        bool needUndo = !sliderUndoPushed_;
+        if (needUndo) sliderUndoPushed_ = true;
+        syncWatermarkToItems(needUndo);
+    } else if (!hasSel && !textEditing_ && tool_ == Tool::Spotlight) {
+        spotlightRadius_ = std::round(70.0f + t * (380.0f - 70.0f));
     } else if (isZoom) {
         float z = std::clamp(std::round((1.5f + t * (4.0f - 1.5f)) * 10.0f) * 0.1f, 1.5f, 4.0f);
         activeZoom_ = z;
@@ -1624,9 +2737,62 @@ void PresenterSession::renderCanvas() {
     ID2D1StrokeStyle* dashStyle  = dashStyle_.Get();
 
     auto drawOneItem = [&](const PresItem& it, bool isDraft) {
+        if (it.tool == Tool::Watermark) {
+            if (!it.text.empty()) {
+                AnnotationDocument::drawWatermarkTiled(
+                    rt, D2D1::RectF(0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H)),
+                    it.text, it.fontFamily, it.fontSize * dpi_,
+                    it.colorRgb, it.watermarkAngle, it.watermarkOpacity);
+            }
+            return;
+        }
         const float sw = it.width * dpi_;
         auto normR = D2D1::RectF(std::min(it.start.x, it.end.x), std::min(it.start.y, it.end.y),
                                  std::max(it.start.x, it.end.x), std::max(it.start.y, it.end.y));
+        if (it.tool == Tool::SmartErase) {
+            if (!it.maskImg.empty()) {
+                D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+                ComPtr<ID2D1Bitmap> bmp;
+                if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(it.maskImg.width, it.maskImg.height),
+                                               it.maskImg.pixels.data(), static_cast<UINT32>(it.maskImg.stride()),
+                                               bp, &bmp))) {
+                    D2D1_RECT_F dst = D2D1::RectF(
+                        it.maskOrigin.x,
+                        it.maskOrigin.y,
+                        it.maskOrigin.x + static_cast<float>(it.maskImg.width) * it.maskScaleX,
+                        it.maskOrigin.y + static_cast<float>(it.maskImg.height) * it.maskScaleY);
+                    rt->DrawBitmap(bmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                }
+            } else if (isDraft) {
+                // 拖拽/涂抹过程中的青蓝半透明预览，松手瞬间执行内容识别填充
+                ComPtr<ID2D1SolidColorBrush> fillBr, rimBr;
+                if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.28f), &fillBr)) &&
+                    SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.92f), &rimBr))) {
+                    if (!it.pts.empty()) {
+                        const float brushDiam = maskBrushDiameter(it.width) * dpi_;
+                        if (it.pts.size() == 1) {
+                            float r = brushDiam * 0.5f;
+                            rt->FillEllipse(D2D1::Ellipse(it.pts[0], r, r), fillBr.Get());
+                        } else {
+                            ComPtr<ID2D1PathGeometry> geo;
+                            ComPtr<ID2D1GeometrySink> sink;
+                            if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+                                sink->BeginFigure(it.pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                                for (size_t k = 1; k < it.pts.size(); ++k) sink->AddLine(it.pts[k]);
+                                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                                sink->Close();
+                                rt->DrawGeometry(geo.Get(), fillBr.Get(), brushDiam, roundStyle);
+                            }
+                        }
+                    } else {
+                        rt->FillRectangle(normR, fillBr.Get());
+                        rt->DrawRectangle(normR, rimBr.Get(), 1.5f * dpi_, dashStyle);
+                    }
+                }
+            }
+            return;
+        }
         if (it.tool == Tool::Mosaic || it.tool == Tool::Blur) {
             if (!it.maskImg.empty()) {
                 D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
@@ -1673,13 +2839,47 @@ void PresenterSession::renderCanvas() {
             return;
         }
         if (it.tool == Tool::Magnifier) {
+            float z = std::clamp(it.zoom, 1.5f, 4.0f);
+            ComPtr<ID2D1SolidColorBrush> shBr, bgBr, whiteBr, rimBr;
+            if (it.magnifierRect) {
+                float cx = (normR.left + normR.right) * 0.5f;
+                float cy = (normR.top + normR.bottom) * 0.5f;
+                float hw = std::max(16.0f * dpi_, (normR.right - normR.left) * 0.5f);
+                float hh = std::max(14.0f * dpi_, (normR.bottom - normR.top) * 0.5f);
+                D2D1_RECT_F dstRc = D2D1::RectF(cx - hw, cy - hh, cx + hw, cy + hh);
+                float corner = std::min(6.0f * dpi_, std::min(hw, hh) * 0.35f);
+
+                if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.24f), &shBr))) {
+                    D2D1_RECT_F shRc = D2D1::RectF(dstRc.left - 1.5f * dpi_, dstRc.top + 1.5f * dpi_,
+                                                   dstRc.right + 1.5f * dpi_, dstRc.bottom + 4.5f * dpi_);
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(shRc, corner + 1.5f * dpi_, corner + 1.5f * dpi_), shBr.Get());
+                }
+                if (board_ == BoardMode::Transparent && desktopSnapBrush_) {
+                    desktopSnapBrush_->SetTransform(D2D1::Matrix3x2F::Scale(z, z, D2D1::Point2F(cx, cy)));
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(dstRc, corner, corner), desktopSnapBrush_.Get());
+                } else {
+                    D2D1_COLOR_F baseFill = (board_ == BoardMode::Black) ? D2D1::ColorF(0x0F172A, 1.0f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
+                    if (SUCCEEDED(rt->CreateSolidColorBrush(baseFill, &bgBr))) {
+                        rt->FillRoundedRectangle(D2D1::RoundedRect(dstRc, corner, corner), bgBr.Get());
+                    }
+                }
+                if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f), &whiteBr))) {
+                    D2D1_RECT_F inRc = D2D1::RectF(dstRc.left + 1.5f * dpi_, dstRc.top + 1.5f * dpi_,
+                                                   dstRc.right - 1.5f * dpi_, dstRc.bottom - 1.5f * dpi_);
+                    float inC = std::max(1.0f, corner - 1.0f * dpi_);
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(inRc, inC, inC), whiteBr.Get(), 1.6f * dpi_);
+                }
+                if (SUCCEEDED(rt->CreateSolidColorBrush(colorFromRGB(it.colorRgb, 1.0f), &rimBr))) {
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(dstRc, corner, corner), rimBr.Get(), 2.8f * dpi_);
+                }
+                return;
+            }
+
             float cx = (it.start.x + it.end.x) * 0.5f;
             float cy = (it.start.y + it.end.y) * 0.5f;
             float r = std::max(18.0f * dpi_, std::max(std::abs(it.end.x - it.start.x), std::abs(it.end.y - it.start.y)) * 0.5f);
-            float z = std::clamp(it.zoom, 1.5f, 4.0f);
 
             // 直接复用缓存整屏 BitmapBrush 做单次 FillEllipse 缩放填充（GPU 显存采样，零离屏层分配）
-            ComPtr<ID2D1SolidColorBrush> shBr, bgBr, whiteBr, rimBr;
             if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.24f), &shBr))) {
                 rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + 3.0f * dpi_), r + 1.5f * dpi_, r + 1.5f * dpi_), shBr.Get());
             }
@@ -1713,6 +2913,14 @@ void PresenterSession::renderCanvas() {
                 D2D1::Point2F((normR.left + normR.right) * 0.5f, (normR.top + normR.bottom) * 0.5f),
                 (normR.right - normR.left) * 0.5f, (normR.bottom - normR.top) * 0.5f);
             rt->DrawEllipse(el, br.Get(), sw);
+        } else if (it.tool == Tool::Triangle) {
+            AnnotationDocument::drawTriangleShape(rt, normR, it.colorRgb, sw);
+        } else if (it.tool == Tool::Distance) {
+            AnnotationDocument::drawDistanceMeasure(rt, it.start, it.end, it.colorRgb, sw,
+                                                    it.distUnit, it.distDecimals, it.distHasCustom, it.distCustomValue, dpi_);
+        } else if (it.tool == Tool::Angle) {
+            AnnotationDocument::drawAngleMeasure(rt, it.start, it.end, it.angleEnd, true,
+                                                 it.colorRgb, sw, it.angleRange, it.angleUnit, it.angleDecimals, dpi_);
         } else if (it.tool == Tool::Line) {
             rt->DrawLine(it.start, it.end, br.Get(), sw, roundStyle);
         } else if (it.tool == Tool::Arrow) {
@@ -1783,22 +2991,60 @@ void PresenterSession::renderCanvas() {
 
     for (size_t i = 0; i < items_.size(); ++i) {
         if (textEditing_ && static_cast<int>(i) == textEditIdx_) continue;
+        if (distEditing_ && static_cast<int>(i) == distEditIdx_ && items_[i].tool == Tool::Distance) {
+            const auto& it = items_[i];
+            const float sw = it.width * dpi_;
+            AnnotationDocument::DistanceInlineEditDraw ed;
+            const bool showBuf = (!distEditInBar_ || !distEditBuf_.empty());
+            if (showBuf) {
+                ed.editBuf = &distEditBuf_;
+                ed.anchorPos = distEditInBar_ ? distEditCaret_ : distEditAnchor_;
+                ed.caretPos = distEditCaret_;
+                ed.showFrame = !distEditInBar_;
+                ed.caretVisible = !distEditInBar_ && (((now - distBlinkBase_) / 530) % 2 == 0);
+            }
+            AnnotationDocument::drawDistanceMeasure(
+                rt, it.start, it.end, it.colorRgb, sw,
+                it.distUnit, it.distDecimals,
+                showBuf ? true : false, it.distCustomValue, dpi_,
+                showBuf ? &ed : nullptr);
+            continue;
+        }
         drawOneItem(items_[i], false);
     }
-    if (drawing_ && draftItem_.tool != Tool::Laser && draftItem_.tool != Tool::Spotlight &&
-        draftItem_.tool != Tool::Step && draftItem_.tool != Tool::Text) {
-        drawOneItem(draftItem_, true);
+    if ((drawing_ || angleWaitingSecondArm_) && draftItem_.tool != Tool::Spotlight &&
+        draftItem_.tool != Tool::Step && draftItem_.tool != Tool::Text &&
+        draftItem_.tool != Tool::Watermark) {
+        if (draftItem_.tool == Tool::Angle) {
+            AnnotationDocument::drawAngleMeasure(
+                rt, draftItem_.start, draftItem_.end, draftItem_.angleEnd,
+                angleWaitingSecondArm_, draftItem_.colorRgb, draftItem_.width * dpi_,
+                draftItem_.angleRange, draftItem_.angleUnit, draftItem_.angleDecimals, dpi_);
+        } else {
+            drawOneItem(draftItem_, true);
+        }
     }
 
-    // 选中态虚线高亮框 + 文字右下角缩放圆点手柄（与截图模式 100% 一致）
-    if (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size())) {
+    // 选中态虚线高亮框 + 文字右下角缩放圆点手柄 + 角度 3 端点微调手柄（与截图模式 100% 一致）
+    if (!textEditing_ && !(distEditing_ && !distEditInBar_) && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size())) {
         const auto& sel = items_[selectedItem_];
         D2D1_RECT_F b = boundsOfItem(sel);
         float pad = 4.0f * dpi_;
         b.left -= pad; b.top -= pad; b.right += pad; b.bottom += pad;
         ComPtr<ID2D1SolidColorBrush> selBr;
         if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.95f), &selBr))) {
-            rt->DrawRectangle(b, selBr.Get(), 1.5f * dpi_, dashStyle);
+            if (sel.tool == Tool::Angle) {
+                ComPtr<ID2D1SolidColorBrush> whiteBr;
+                if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr))) {
+                    for (D2D1_POINT_2F hp : { sel.start, sel.end, sel.angleEnd }) {
+                        D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f * dpi_, 5.0f * dpi_);
+                        rt->FillEllipse(hdl, whiteBr.Get());
+                        rt->DrawEllipse(hdl, selBr.Get(), 1.8f * dpi_);
+                    }
+                }
+            } else {
+                rt->DrawRectangle(b, selBr.Get(), 1.5f * dpi_, dashStyle);
+            }
             if (sel.tool == Tool::Text) {
                 ComPtr<ID2D1SolidColorBrush> whiteBr;
                 if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr))) {
@@ -1865,8 +3111,9 @@ void PresenterSession::renderCanvas() {
         }
     }
 
-    // 马赛克/模糊涂抹模式：在画布光标处绘制圆形笔刷大小预览圈
-    if (!clickThrough_ && !textEditing_ && (tool_ == Tool::Mosaic || tool_ == Tool::Blur) && maskBrushMode_) {
+    // 马赛克/模糊/智能橡皮擦涂抹模式：在画布光标处绘制圆形笔刷大小预览圈
+    if (!clickThrough_ && !textEditing_ &&
+        (tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase) && maskBrushMode_) {
         float r = maskBrushDiameter(activeStrokeW_) * dpi_ * 0.5f;
         D2D1_ELLIPSE el = D2D1::Ellipse(D2D1::Point2F((float)cursorLocal_.x, (float)cursorLocal_.y), r, r);
         ComPtr<ID2D1SolidColorBrush> outerBr, innerBr;
@@ -1901,32 +3148,160 @@ void PresenterSession::renderCanvas() {
         }
     }
 
-    // 激光笔发光渐隐尾迹（支持自选颜色与粗细）
-    if (laserTrail_.size() >= 2) {
-        constexpr float kLaserLife = 1200.0f;
-        ComPtr<ID2D1SolidColorBrush> glowBr, coreBr;
-        if (SUCCEEDED(rt->CreateSolidColorBrush(colorFromRGB(activeColor_, 1.0f), &glowBr)) &&
-            SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0xFFF8F8, 1.0f), &coreBr))) {
-            float baseW = laserWidth_ * dpi_;
-            for (size_t i = 1; i < laserTrail_.size(); ++i) {
-                float age = static_cast<float>(now - laserTrail_[i].tickMs);
-                float life = std::clamp(1.0f - age / kLaserLife, 0.0f, 1.0f);
-                if (life <= 0.01f) continue;
-                if (std::hypot(laserTrail_[i].pt.x - laserTrail_[i - 1].pt.x,
-                               laserTrail_[i].pt.y - laserTrail_[i - 1].pt.y) > 140.0f * dpi_) continue;
-                glowBr->SetOpacity(life * 0.48f);
-                coreBr->SetOpacity(life * 0.96f);
-                rt->DrawLine(laserTrail_[i - 1].pt, laserTrail_[i].pt, glowBr.Get(), baseW * (0.8f + 1.4f * life), roundStyle);
-                rt->DrawLine(laserTrail_[i - 1].pt, laserTrail_[i].pt, coreBr.Get(), baseW * (0.28f + 0.45f * life), roundStyle);
+    // 流线型锥形激光笔尾迹（参考 Snow Shot：平滑曲线 + 尾部针尖渐粗至圆润笔头，多笔独立互不粘连）
+    if (!laserStrokes_.empty()) {
+        constexpr float kLaserLife = 720.0f;
+
+        auto drawTaperedRibbon = [&](const std::vector<D2D1_POINT_2F>& pts,
+                                     const std::vector<float>& radii,
+                                     ID2D1SolidColorBrush* br,
+                                     float radiusScale) {
+            const size_t n = pts.size();
+            if (n < 2) return;
+            std::vector<D2D1_POINT_2F> leftPts(n), rightPts(n);
+            D2D1_POINT_2F prevDir{ 1.0f, 0.0f };
+            for (size_t k = 0; k < n; ++k) {
+                D2D1_POINT_2F d{ 0.0f, 0.0f };
+                if (k == 0) {
+                    d.x = pts[1].x - pts[0].x;
+                    d.y = pts[1].y - pts[0].y;
+                } else if (k + 1 == n) {
+                    d.x = pts[n - 1].x - pts[n - 2].x;
+                    d.y = pts[n - 1].y - pts[n - 2].y;
+                } else {
+                    float dx1 = pts[k].x - pts[k - 1].x, dy1 = pts[k].y - pts[k - 1].y;
+                    float l1 = std::hypot(dx1, dy1);
+                    float dx2 = pts[k + 1].x - pts[k].x, dy2 = pts[k + 1].y - pts[k].y;
+                    float l2 = std::hypot(dx2, dy2);
+                    if (l1 > 1e-3f) { d.x += dx1 / l1; d.y += dy1 / l1; }
+                    if (l2 > 1e-3f) { d.x += dx2 / l2; d.y += dy2 / l2; }
+                }
+                float dl = std::hypot(d.x, d.y);
+                if (dl > 1e-3f) {
+                    d.x /= dl; d.y /= dl;
+                    prevDir = d;
+                } else {
+                    d = prevDir;
+                }
+                float nx = -d.y, ny = d.x;
+                float r = radii[k] * radiusScale;
+                leftPts[k]  = D2D1::Point2F(pts[k].x + nx * r, pts[k].y + ny * r);
+                rightPts[k] = D2D1::Point2F(pts[k].x - nx * r, pts[k].y - ny * r);
             }
-            const auto& tip = laserTrail_.back();
-            float tipLife = std::clamp(1.0f - static_cast<float>(now - tip.tickMs) / kLaserLife, 0.0f, 1.0f);
-            if (tipLife > 0.05f) {
-                glowBr->SetOpacity(tipLife * 0.55f);
-                coreBr->SetOpacity(tipLife);
-                rt->FillEllipse(D2D1::Ellipse(tip.pt, baseW * 1.45f, baseW * 1.45f), glowBr.Get());
-                rt->FillEllipse(D2D1::Ellipse(tip.pt, baseW * 0.62f, baseW * 0.62f), coreBr.Get());
+
+            ComPtr<ID2D1PathGeometry> geo;
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+                sink->BeginFigure(leftPts[0], D2D1_FIGURE_BEGIN_FILLED);
+                for (size_t k = 1; k < n; ++k) sink->AddLine(leftPts[k]);
+                for (size_t k = n; k > 0; --k) sink->AddLine(rightPts[k - 1]);
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                rt->FillGeometry(geo.Get(), br);
             }
+            // 笔头饱满圆帽 + 急折角圆滑补齐（消除急转弯缝隙）
+            float tipR = radii.back() * radiusScale;
+            if (tipR > 0.35f) {
+                rt->FillEllipse(D2D1::Ellipse(pts.back(), tipR, tipR), br);
+            }
+            for (size_t k = 1; k + 1 < n; ++k) {
+                float r = radii[k] * radiusScale;
+                if (r < 0.8f) continue;
+                float dx1 = pts[k].x - pts[k - 1].x, dy1 = pts[k].y - pts[k - 1].y;
+                float dx2 = pts[k + 1].x - pts[k].x, dy2 = pts[k + 1].y - pts[k].y;
+                float l1 = std::hypot(dx1, dy1), l2 = std::hypot(dx2, dy2);
+                if (l1 > 1e-3f && l2 > 1e-3f) {
+                    float dot = (dx1 * dx2 + dy1 * dy2) / (l1 * l2);
+                    if (dot < 0.80f) {
+                        rt->FillEllipse(D2D1::Ellipse(pts[k], r, r), br);
+                    }
+                }
+            }
+        };
+
+        for (const auto& stroke : laserStrokes_) {
+            struct SamplePt { D2D1_POINT_2F pt; float age; };
+            std::vector<SamplePt> alive;
+            alive.reserve(stroke.pts.size());
+            for (const auto& p : stroke.pts) {
+                float age = static_cast<float>(now - p.tickMs);
+                if (age < kLaserLife) {
+                    alive.push_back(SamplePt{ p.pt, age });
+                }
+            }
+            if (alive.empty()) continue;
+
+            const float headR = std::max(1.5f * dpi_, stroke.width * 0.58f * dpi_);
+            const float tipLife = std::clamp(1.0f - alive.back().age / kLaserLife, 0.0f, 1.0f);
+            const float tipFade = std::clamp(tipLife * 1.45f, 0.0f, 1.0f);
+
+            ComPtr<ID2D1SolidColorBrush> mainBr, haloBr;
+            if (FAILED(rt->CreateSolidColorBrush(colorFromRGB(stroke.colorRgb, 0.96f * tipFade), &mainBr)) ||
+                FAILED(rt->CreateSolidColorBrush(colorFromRGB(stroke.colorRgb, 0.12f * tipFade), &haloBr))) {
+                continue;
+            }
+
+            if (alive.size() == 1) {
+                float r = headR * std::sqrt(tipLife);
+                if (r > 0.35f) {
+                    rt->FillEllipse(D2D1::Ellipse(alive[0].pt, r * 1.28f, r * 1.28f), haloBr.Get());
+                    rt->FillEllipse(D2D1::Ellipse(alive[0].pt, r, r), mainBr.Get());
+                }
+                continue;
+            }
+
+            // 2 轮 Chaikin 曲线平滑（保留首尾锚点，拐角丝滑圆润）
+            std::vector<SamplePt> smooth = std::move(alive);
+            for (int iter = 0; iter < 2 && smooth.size() >= 3 && smooth.size() < 420; ++iter) {
+                std::vector<SamplePt> next;
+                next.reserve(smooth.size() * 2);
+                next.push_back(smooth.front());
+                for (size_t k = 0; k + 1 < smooth.size(); ++k) {
+                    const auto& a = smooth[k];
+                    const auto& b = smooth[k + 1];
+                    next.push_back(SamplePt{
+                        D2D1::Point2F(0.75f * a.pt.x + 0.25f * b.pt.x, 0.75f * a.pt.y + 0.25f * b.pt.y),
+                        0.75f * a.age + 0.25f * b.age
+                    });
+                    next.push_back(SamplePt{
+                        D2D1::Point2F(0.25f * a.pt.x + 0.75f * b.pt.x, 0.25f * a.pt.y + 0.75f * b.pt.y),
+                        0.25f * a.age + 0.75f * b.age
+                    });
+                }
+                next.push_back(smooth.back());
+                smooth = std::move(next);
+            }
+
+            // 计算弧长并生成尾部针尖 → 笔头圆润的锥形半径序列
+            const size_t m = smooth.size();
+            std::vector<D2D1_POINT_2F> pts(m);
+            std::vector<float> arc(m, 0.0f);
+            pts[0] = smooth[0].pt;
+            for (size_t k = 1; k < m; ++k) {
+                pts[k] = smooth[k].pt;
+                arc[k] = arc[k - 1] + std::hypot(pts[k].x - pts[k - 1].x, pts[k].y - pts[k - 1].y);
+            }
+            const float totalLen = arc.back();
+            if (totalLen < 0.8f) {
+                float r = headR * std::sqrt(tipLife);
+                if (r > 0.35f) {
+                    rt->FillEllipse(D2D1::Ellipse(pts.back(), r * 1.45f, r * 1.45f), haloBr.Get());
+                    rt->FillEllipse(D2D1::Ellipse(pts.back(), r, r), mainBr.Get());
+                }
+                continue;
+            }
+
+            std::vector<float> radii(m, 0.0f);
+            for (size_t k = 0; k < m; ++k) {
+                float u = arc[k] / totalLen; // 0 = 尾尖, 1 = 笔头
+                float life = std::clamp(1.0f - smooth[k].age / kLaserLife, 0.0f, 1.0f);
+                float taper = std::pow(u, 1.32f);
+                radii[k] = (k == 0) ? 0.0f : (headR * taper * (0.28f + 0.72f * life));
+            }
+            radii.back() = headR * std::sqrt(tipLife);
+
+            drawTaperedRibbon(pts, radii, haloBr.Get(), 1.28f);
+            drawTaperedRibbon(pts, radii, mainBr.Get(), 1.0f);
         }
     }
 
@@ -1982,19 +3357,21 @@ void PresenterSession::renderCanvas() {
 
     // 悬停在主条、二级条按钮或拖动条上时绘制名称提示胶囊
     const wchar_t* tip = nullptr;
-    float tipCx = 0.0f, tipTopY = 0.0f;
+    std::wstring tipBuf;
+    float tipCx = 0.0f, tipTopY = 0.0f, tipBotY = 0.0f;
     if (hoverMain_ >= 0 && hoverMain_ < MbCount && barHwnd_) {
         static constexpr StrId kMainTipIds[MbCount] = {
             StrId::PresPass,
-            StrId::PresLaser,
             StrId::ToolGroupShape,
             StrId::ToolGroupBrush,
             StrId::ToolGroupMask,
             StrId::PresMagnifier,
             StrId::PresStep,
-            StrId::PresText,
+            StrId::ToolText,
+            StrId::ToolWatermark,
             StrId::PresSpotlight,
             StrId::PresBoard,
+            StrId::PresLaser,
             StrId::PresRipple,
             StrId::PresKeyOsd,
             StrId::ToolUndo,
@@ -2006,37 +3383,63 @@ void PresenterSession::renderCanvas() {
         GetWindowRect(barHwnd_, &barScr);
         RECT br = mainButtonRect(hoverMain_);
         tip = tr(kMainTipIds[hoverMain_]);
+        if (hoverMain_ == MbPass && !passHotkey_.empty()) {
+            tipBuf = std::wstring(tip) + L" (" + formatHotkey(passHotkey_) + L")";
+            tip = tipBuf.c_str();
+        }
         tipCx = static_cast<float>(barScr.left - virtualBounds_.left + (br.left + br.right) / 2);
-        tipTopY = static_cast<float>((outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_))
-                                     ? (barScr.top - subBarH_ - outlineBarH_ - px(16.0f) - virtualBounds_.top)
-                                     : ((subBarHwnd_ && IsWindowVisible(subBarHwnd_))
-                                        ? (barScr.top - subBarH_ - px(10.0f) - virtualBounds_.top)
-                                        : (barScr.top - virtualBounds_.top)));
+        const bool subVis = (subBarHwnd_ && IsWindowVisible(subBarHwnd_));
+        const bool outVis = (outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_));
+        if (subBarsBelow_) {
+            tipTopY = static_cast<float>(barScr.top - virtualBounds_.top);
+            tipBotY = static_cast<float>(barScr.bottom - virtualBounds_.top +
+                                         (subVis ? (subBarH_ + px(6.0f)) : 0) +
+                                         (outVis ? (outlineBarH_ + px(6.0f)) : 0));
+        } else {
+            tipTopY = static_cast<float>(outVis
+                                         ? (barScr.top - subBarH_ - outlineBarH_ - px(16.0f) - virtualBounds_.top)
+                                         : (subVis
+                                            ? (barScr.top - subBarH_ - px(10.0f) - virtualBounds_.top)
+                                            : (barScr.top - virtualBounds_.top)));
+            tipBotY = static_cast<float>(barScr.bottom - virtualBounds_.top);
+        }
     } else if (hoverSub_ >= 0 && hoverSub_ < static_cast<int>(subBtns_.size()) && subBarHwnd_) {
         RECT subScr{};
         GetWindowRect(subBarHwnd_, &subScr);
         const RECT& br = subBtns_[hoverSub_].rc;
         tip = subBtns_[hoverSub_].tip;
         tipCx = static_cast<float>(subScr.left - virtualBounds_.left + (br.left + br.right) / 2);
-        tipTopY = static_cast<float>((outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_))
-                                     ? (subScr.top - outlineBarH_ - px(6.0f) - virtualBounds_.top)
-                                     : (subScr.top - virtualBounds_.top));
+        const bool outVis = (outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_));
+        if (subBarsBelow_) {
+            tipTopY = static_cast<float>(subScr.top - barH_ - px(6.0f) - virtualBounds_.top);
+            tipBotY = static_cast<float>(subScr.bottom - virtualBounds_.top + (outVis ? (outlineBarH_ + px(6.0f)) : 0));
+        } else {
+            tipTopY = static_cast<float>(outVis ? (subScr.top - outlineBarH_ - px(6.0f) - virtualBounds_.top)
+                                                : (subScr.top - virtualBounds_.top));
+            tipBotY = static_cast<float>(subScr.bottom + barH_ + px(6.0f) - virtualBounds_.top);
+        }
     } else if (hoverSlider_ && !draggingSlider_ && subBarHwnd_) {
         RECT subScr{};
         GetWindowRect(subBarHwnd_, &subScr);
         const bool hasSel = (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()));
         const Tool effTool = hasSel ? items_[selectedItem_].tool : tool_;
-        tip = (!hasSel && !textEditing_ && tool_ == Tool::Spotlight) ? tr(StrId::SliderSpot)
-            : (!hasSel && !textEditing_ && tool_ == Tool::Laser)     ? tr(StrId::SliderLaser)
-            : (effTool == Tool::Text || textEditing_)                ? tr(StrId::SliderFont)
+        tip = showingLaserProps()                                     ? tr(StrId::SliderLaser)
+            : (!hasSel && !textEditing_ && tool_ == Tool::Spotlight) ? tr(StrId::SliderSpot)
+            : (effTool == Tool::Text || effTool == Tool::Watermark || textEditing_) ? tr(StrId::SliderFont)
             : (effTool == Tool::Step)                                ? tr(StrId::SliderStep)
             : (effTool == Tool::Magnifier)                           ? tr(StrId::SliderZoom)
-            : (effTool == Tool::Mosaic || effTool == Tool::Blur)     ? tr(StrId::SliderMask)
+            : (effTool == Tool::Mosaic || effTool == Tool::Blur || effTool == Tool::SmartErase) ? tr(StrId::SliderMask)
                                                                      : tr(StrId::SliderStroke);
         tipCx = static_cast<float>(subScr.left - virtualBounds_.left + (subSliderTrack_.left + subSliderTrack_.right) / 2);
-        tipTopY = static_cast<float>((outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_))
-                                     ? (subScr.top - outlineBarH_ - px(6.0f) - virtualBounds_.top)
-                                     : (subScr.top - virtualBounds_.top));
+        const bool outVis = (outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_));
+        if (subBarsBelow_) {
+            tipTopY = static_cast<float>(subScr.top - barH_ - px(6.0f) - virtualBounds_.top);
+            tipBotY = static_cast<float>(subScr.bottom - virtualBounds_.top + (outVis ? (outlineBarH_ + px(6.0f)) : 0));
+        } else {
+            tipTopY = static_cast<float>(outVis ? (subScr.top - outlineBarH_ - px(6.0f) - virtualBounds_.top)
+                                                : (subScr.top - virtualBounds_.top));
+            tipBotY = static_cast<float>(subScr.bottom + barH_ + px(6.0f) - virtualBounds_.top);
+        }
     } else if (hoverOutline_ >= 0 && hoverOutline_ < static_cast<int>(outlineBtns_.size()) && outlineBarHwnd_) {
         RECT outScr{};
         GetWindowRect(outlineBarHwnd_, &outScr);
@@ -2044,12 +3447,28 @@ void PresenterSession::renderCanvas() {
         tip = outlineBtns_[hoverOutline_].tip;
         tipCx = static_cast<float>(outScr.left - virtualBounds_.left + (br.left + br.right) / 2);
         tipTopY = static_cast<float>(outScr.top - virtualBounds_.top);
+        tipBotY = static_cast<float>(outScr.bottom - virtualBounds_.top);
     } else if (hoverOutlineSlider_ && !draggingOutlineSlider_ && outlineBarHwnd_) {
         RECT outScr{};
         GetWindowRect(outlineBarHwnd_, &outScr);
         tip = tr(StrId::SliderOutline);
         tipCx = static_cast<float>(outScr.left - virtualBounds_.left + (outlineSliderTrack_.left + outlineSliderTrack_.right) / 2);
         tipTopY = static_cast<float>(outScr.top - virtualBounds_.top);
+        tipBotY = static_cast<float>(outScr.bottom - virtualBounds_.top);
+    } else if (hoverWmAngle_ && !draggingWmAngle_ && outlineBarHwnd_) {
+        RECT outScr{};
+        GetWindowRect(outlineBarHwnd_, &outScr);
+        tip = tr(StrId::LblAngle);
+        tipCx = static_cast<float>(outScr.left - virtualBounds_.left + (wmAngleTrack_.left + wmAngleTrack_.right) / 2);
+        tipTopY = static_cast<float>(outScr.top - virtualBounds_.top);
+        tipBotY = static_cast<float>(outScr.bottom - virtualBounds_.top);
+    } else if (hoverWmOpacity_ && !draggingWmOpacity_ && outlineBarHwnd_) {
+        RECT outScr{};
+        GetWindowRect(outlineBarHwnd_, &outScr);
+        tip = tr(StrId::LblOpacity);
+        tipCx = static_cast<float>(outScr.left - virtualBounds_.left + (wmOpacityTrack_.left + wmOpacityTrack_.right) / 2);
+        tipTopY = static_cast<float>(outScr.top - virtualBounds_.top);
+        tipBotY = static_cast<float>(outScr.bottom - virtualBounds_.top);
     }
 
     if (tip && tip[0] != L'\0') {
@@ -2066,7 +3485,9 @@ void PresenterSession::renderCanvas() {
                 float tw = tm.widthIncludingTrailingWhitespace + padX * 2.0f;
                 float th = tm.height + padY * 2.0f;
                 float tx = std::clamp(tipCx - tw * 0.5f, 8.0f * dpi_, std::max(8.0f * dpi_, static_cast<float>(W) - tw - 8.0f * dpi_));
-                float ty = tipTopY - th - 8.0f * dpi_;
+                float ty = (subBarsBelow_ || (tipTopY - th - 8.0f * dpi_ < 6.0f * dpi_))
+                    ? (tipBotY + 8.0f * dpi_)
+                    : (tipTopY - th - 8.0f * dpi_);
                 D2D1_RECT_F tr = D2D1::RectF(tx, ty, tx + tw, ty + th);
                 ComPtr<ID2D1SolidColorBrush> tBg, tBd, tFg;
                 if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.94f), &tBg)) &&
@@ -2114,7 +3535,7 @@ void PresenterSession::renderCanvas() {
 RECT PresenterSession::mainButtonRect(int idx) const {
     int bw = px(30.0f);
     int gap = px(4.0f);
-    int x = px(8.0f) + idx * (bw + gap);
+    int x = px(18.0f) + idx * (bw + gap);
     int y = (barH_ - px(28.0f)) / 2;
     return RECT{ x, y, x + bw, y + px(28.0f) };
 }
@@ -2163,6 +3584,21 @@ void PresenterSession::drawBar(HDC dc) {
 
         uiRt_->DrawRectangle(D2D1::RectF(0.5f, 0.5f, barW_ - 0.5f, barH_ - 0.5f), borderBr.Get(), 1.0f);
 
+        // 左侧 6 点拖动手柄（提示主工具条可任意拖动）
+        {
+            float gx0 = 7.0f * dpi_;
+            float gx1 = 11.5f * dpi_;
+            float gyMid = barH_ * 0.5f;
+            float gStep = 5.0f * dpi_;
+            float gRad = 1.35f * dpi_;
+            ID2D1SolidColorBrush* gBr = draggingBar_ ? dotActBr.Get() : dotBr.Get();
+            for (int row = -1; row <= 1; ++row) {
+                float gy = gyMid + row * gStep;
+                uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(gx0, gy), gRad, gRad), gBr);
+                uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(gx1, gy), gRad, gRad), gBr);
+            }
+        }
+
         ComPtr<IDWriteTextFormat> fmt;
         gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
                                        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
@@ -2172,23 +3608,26 @@ void PresenterSession::drawBar(HDC dc) {
             fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
 
-        const bool inShape = (tool_ == Tool::Rect || tool_ == Tool::Ellipse || tool_ == Tool::Line || tool_ == Tool::Arrow);
+        const bool inShape = (tool_ == Tool::Rect || tool_ == Tool::Ellipse || tool_ == Tool::Triangle ||
+                              tool_ == Tool::Line || tool_ == Tool::Arrow || tool_ == Tool::Distance ||
+                              tool_ == Tool::Angle);
         const bool inBrush = (tool_ == Tool::Pen || tool_ == Tool::Highlighter);
-        const bool inMask  = (tool_ == Tool::Mosaic || tool_ == Tool::Blur);
+        const bool inMask  = (tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase);
 
         for (int i = 0; i < MbCount; ++i) {
             RECT r = mainButtonRect(i);
             D2D1_RECT_F br = D2D1::RectF((float)r.left, (float)r.top, (float)r.right, (float)r.bottom);
             bool on = (i == MbPass && clickThrough_) ||
-                      (!clickThrough_ && i == MbLaser && tool_ == Tool::Laser) ||
                       (!clickThrough_ && i == MbGroupShape && inShape) ||
                       (!clickThrough_ && i == MbGroupBrush && inBrush) ||
                       (!clickThrough_ && i == MbGroupMask && inMask) ||
                       (!clickThrough_ && i == MbMagnifier && tool_ == Tool::Magnifier) ||
                       (!clickThrough_ && i == MbStep && tool_ == Tool::Step) ||
                       (!clickThrough_ && i == MbText && tool_ == Tool::Text) ||
+                      (!clickThrough_ && i == MbWatermark && tool_ == Tool::Watermark) ||
                       (!clickThrough_ && i == MbSpotlight && tool_ == Tool::Spotlight) ||
                       (i == MbBoard && board_ != BoardMode::Transparent) ||
+                      (i == MbLaser && showLaser_) ||
                       (i == MbRipple && showRipple_) ||
                       (i == MbKeyOsd && showKeyOsd_);
 
@@ -2205,16 +3644,22 @@ void PresenterSession::drawBar(HDC dc) {
             else if (i == MbRedo && redoStack_.empty()) fg = D2D1::ColorF(0x64748B);
 
             if (i == MbGroupShape) {
-                int g = (lastShapeTool_ == Tool::Ellipse) ? 1
-                      : (lastShapeTool_ == Tool::Line)    ? 7
-                      : (lastShapeTool_ == Tool::Arrow)   ? 2 : 0;
+                int g = (lastShapeTool_ == Tool::Ellipse)  ? 1
+                      : (lastShapeTool_ == Tool::Triangle) ? 11
+                      : (lastShapeTool_ == Tool::Line)     ? 7
+                      : (lastShapeTool_ == Tool::Arrow)    ? 2
+                      : (lastShapeTool_ == Tool::Distance) ? 12
+                      : (lastShapeTool_ == Tool::Angle)    ? 13 : 0;
                 drawVectorGlyphD2D(uiRt_.Get(), br, g, fg, dpi_);
             } else if (i == MbGroupBrush) {
                 drawVectorGlyphD2D(uiRt_.Get(), br, (lastBrushTool_ == Tool::Highlighter) ? 4 : 3, fg, dpi_);
             } else if (i == MbGroupMask) {
-                drawVectorGlyphD2D(uiRt_.Get(), br, (lastMaskTool_ == Tool::Blur) ? 6 : 5, fg, dpi_);
+                int mg = (lastMaskTool_ == Tool::SmartErase) ? 15 : ((lastMaskTool_ == Tool::Blur) ? 6 : 5);
+                drawVectorGlyphD2D(uiRt_.Get(), br, mg, fg, dpi_);
             } else if (i == MbMagnifier) {
                 drawVectorGlyphD2D(uiRt_.Get(), br, 8, fg, dpi_);
+            } else if (i == MbWatermark) {
+                drawVectorGlyphD2D(uiRt_.Get(), br, 14, fg, dpi_);
             } else if (i == MbStep) {
                 ComPtr<ID2D1SolidColorBrush> fgBr;
                 uiRt_->CreateSolidColorBrush(fg, &fgBr);
@@ -2309,13 +3754,19 @@ void PresenterSession::drawSubBar(HDC dc) {
 
         const bool hasSel = (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()));
         const bool selIsText = hasSel && items_[selectedItem_].tool == Tool::Text;
+        const bool inLaser = showingLaserProps();
+        const bool inWm = !inLaser && !textEditing_ && !hasSel && tool_ == Tool::Watermark;
         const Tool effTool = hasSel ? items_[selectedItem_].tool : tool_;
-        const uint32_t curCol = hasSel ? items_[selectedItem_].colorRgb : activeColor_;
+        const uint32_t curCol = inLaser ? laserColor_ : (inWm ? activeWmColor_ : (hasSel ? items_[selectedItem_].colorRgb : activeColor_));
         const bool curBold    = textEditing_ ? activeBold_    : (selIsText ? items_[selectedItem_].bold    : activeBold_);
         const bool curItalic  = textEditing_ ? activeItalic_  : (selIsText ? items_[selectedItem_].italic  : activeItalic_);
         const bool curOutline = textEditing_ ? activeOutline_ : (selIsText ? items_[selectedItem_].outline : activeOutline_);
 
-        if (!hasSel && !textEditing_ && tool_ == Tool::Spotlight && lblFmt) {
+        if (inLaser && lblFmt) {
+            const wchar_t* lLbl = tr(StrId::GlyphLaser);
+            uiRt_->DrawTextW(lLbl, static_cast<UINT32>(wcslen(lLbl)), lblFmt.Get(),
+                             D2D1::RectF(6.0f * dpi_, 0.0f, 36.0f * dpi_, (float)subBarH_), dotBr.Get());
+        } else if (!hasSel && !textEditing_ && tool_ == Tool::Spotlight && lblFmt) {
             const wchar_t* apLbl = tr(StrId::LblAperture);
             uiRt_->DrawTextW(apLbl, static_cast<UINT32>(wcslen(apLbl)), lblFmt.Get(),
                              D2D1::RectF(6.0f * dpi_, 0.0f, 44.0f * dpi_, (float)subBarH_), dotBr.Get());
@@ -2334,34 +3785,114 @@ void PresenterSession::drawSubBar(HDC dc) {
             bool hov = (hoverSub_ == static_cast<int>(i));
 
             if (b.id == SubBtnId::ToolRect || b.id == SubBtnId::ToolEllipse ||
-                b.id == SubBtnId::ToolLine || b.id == SubBtnId::ToolArrow ||
+                b.id == SubBtnId::ToolTriangle || b.id == SubBtnId::ToolLine ||
+                b.id == SubBtnId::ToolArrow || b.id == SubBtnId::ToolDistance ||
+                b.id == SubBtnId::ToolAngle ||
                 b.id == SubBtnId::ToolPen || b.id == SubBtnId::ToolHighlighter ||
-                b.id == SubBtnId::ToolMosaic || b.id == SubBtnId::ToolBlur ||
-                b.id == SubBtnId::MaskBrush || b.id == SubBtnId::MaskRect) {
+                b.id == SubBtnId::ToolMosaic || b.id == SubBtnId::ToolBlur || b.id == SubBtnId::ToolSmartErase ||
+                b.id == SubBtnId::MaskBrush || b.id == SubBtnId::MaskRect ||
+                b.id == SubBtnId::MagCircle || b.id == SubBtnId::MagRect) {
                 bool curBrush = hasSel ? !items_[selectedItem_].pts.empty() : maskBrushMode_;
+                bool curMagRect = (hasSel && items_[selectedItem_].tool == Tool::Magnifier)
+                                ? items_[selectedItem_].magnifierRect : magnifierRectMode_;
                 bool on = (b.id == SubBtnId::ToolRect        && effTool == Tool::Rect) ||
                           (b.id == SubBtnId::ToolEllipse     && effTool == Tool::Ellipse) ||
+                          (b.id == SubBtnId::ToolTriangle    && effTool == Tool::Triangle) ||
                           (b.id == SubBtnId::ToolLine        && effTool == Tool::Line) ||
                           (b.id == SubBtnId::ToolArrow       && effTool == Tool::Arrow) ||
+                          (b.id == SubBtnId::ToolDistance    && effTool == Tool::Distance) ||
+                          (b.id == SubBtnId::ToolAngle       && effTool == Tool::Angle) ||
                           (b.id == SubBtnId::ToolPen         && effTool == Tool::Pen) ||
                           (b.id == SubBtnId::ToolHighlighter && effTool == Tool::Highlighter) ||
                           (b.id == SubBtnId::ToolMosaic      && effTool == Tool::Mosaic) ||
                           (b.id == SubBtnId::ToolBlur        && effTool == Tool::Blur) ||
+                          (b.id == SubBtnId::ToolSmartErase  && effTool == Tool::SmartErase) ||
                           (b.id == SubBtnId::MaskBrush       && curBrush) ||
-                          (b.id == SubBtnId::MaskRect        && !curBrush);
+                          (b.id == SubBtnId::MaskRect        && !curBrush) ||
+                          (b.id == SubBtnId::MagCircle       && !curMagRect) ||
+                          (b.id == SubBtnId::MagRect         && curMagRect);
                 if (on) uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), activeBr.Get());
                 else if (hov) uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), hoverBr.Get());
 
-                int glyph = (b.id == SubBtnId::ToolRect) ? 0
-                          : (b.id == SubBtnId::ToolEllipse) ? 1
+                int glyph = (b.id == SubBtnId::ToolRect || b.id == SubBtnId::MagRect) ? 0
+                          : (b.id == SubBtnId::ToolEllipse || b.id == SubBtnId::MagCircle) ? 1
+                          : (b.id == SubBtnId::ToolTriangle) ? 11
                           : (b.id == SubBtnId::ToolLine) ? 7
                           : (b.id == SubBtnId::ToolArrow) ? 2
+                          : (b.id == SubBtnId::ToolDistance) ? 12
+                          : (b.id == SubBtnId::ToolAngle) ? 13
                           : (b.id == SubBtnId::ToolPen) ? 3
                           : (b.id == SubBtnId::ToolHighlighter) ? 4
                           : (b.id == SubBtnId::ToolMosaic) ? 5
                           : (b.id == SubBtnId::ToolBlur) ? 6
+                          : (b.id == SubBtnId::ToolSmartErase) ? 15
                           : (b.id == SubBtnId::MaskBrush) ? 9 : 10;
                 drawVectorGlyphD2D(uiRt_.Get(), br, glyph, D2D1::ColorF(0xF1F5F9), dpi_);
+            } else if (b.id == SubBtnId::WatermarkText) {
+                ComPtr<ID2D1SolidColorBrush> boxBg, boxBd;
+                uiRt_->CreateSolidColorBrush(wmEditing_ ? D2D1::ColorF(0x0F172A, 0.94f)
+                                                        : (hov ? D2D1::ColorF(0x334155, 0.98f) : D2D1::ColorF(0x0F172A, 0.60f)), &boxBg);
+                uiRt_->CreateSolidColorBrush((wmEditing_ || hov) ? D2D1::ColorF(0x38BDF8, 1.0f) : D2D1::ColorF(0x64748B, 0.85f), &boxBd);
+                uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), boxBg.Get());
+                uiRt_->DrawRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), boxBd.Get(), (wmEditing_ ? 1.5f : 1.0f) * dpi_);
+
+                std::wstring disp = wmEditing_ ? wmEditBuf_ : activeWmText_;
+                if (wmEditing_ && !wmImeComp_.empty()) {
+                    size_t pos = std::min(wmEditCaret_, disp.size());
+                    disp.insert(pos, wmImeComp_);
+                }
+                ComPtr<IDWriteTextFormat> tf;
+                if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                                             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                             11.5f * dpi_, L"zh-CN", &tf))) {
+                    tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    D2D1_RECT_F trc = D2D1::RectF(br.left + 6.0f * dpi_, br.top, br.right - 6.0f * dpi_, br.bottom);
+                    float tw = std::max(4.0f, trc.right - trc.left);
+                    float th = std::max(4.0f, trc.bottom - trc.top);
+                    ComPtr<IDWriteTextLayout> eLayout;
+                    if (SUCCEEDED(gfx().dwrite->CreateTextLayout(disp.c_str(), static_cast<UINT32>(disp.size()),
+                                                                 tf.Get(), tw, th, &eLayout)) && eLayout) {
+                        if (wmEditing_) {
+                            const size_t s0 = std::min(std::min(wmEditAnchor_, wmEditCaret_), wmEditBuf_.size());
+                            const size_t s1 = std::min(std::max(wmEditAnchor_, wmEditCaret_), wmEditBuf_.size());
+                            if (s1 > s0 && wmImeComp_.empty()) {
+                                DWRITE_HIT_TEST_METRICS htm[4]{};
+                                UINT32 cnt = 0;
+                                if (SUCCEEDED(eLayout->HitTestTextRange(static_cast<UINT32>(s0), static_cast<UINT32>(s1 - s0),
+                                                                        trc.left, trc.top, htm, ARRAYSIZE(htm), &cnt)) && cnt > 0) {
+                                    ComPtr<ID2D1SolidColorBrush> selBr;
+                                    if (SUCCEEDED(uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.38f), &selBr))) {
+                                        for (UINT32 k = 0; k < cnt; ++k) {
+                                            uiRt_->FillRectangle(D2D1::RectF(htm[k].left, htm[k].top + 1.0f * dpi_,
+                                                                             std::min(trc.right, htm[k].left + htm[k].width),
+                                                                             htm[k].top + htm[k].height - 1.0f * dpi_),
+                                                                 selBr.Get());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        uiRt_->DrawTextLayout(D2D1::Point2F(trc.left, trc.top), eLayout.Get(), dotBr.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        if (wmEditing_ && (((GetTickCount64() - wmBlinkBase_) / 530) % 2) == 0) {
+                            float cxPos = 0.0f, cyPos = 0.0f;
+                            DWRITE_HIT_TEST_METRICS chm{};
+                            size_t cIdx = std::min(wmEditCaret_ + wmImeComp_.size(), disp.size());
+                            if (disp.empty()) {
+                                cxPos = 0.0f;
+                                cyPos = th * 0.2f;
+                                chm.height = th * 0.6f;
+                            } else {
+                                eLayout->HitTestTextPosition(static_cast<UINT32>(cIdx), FALSE, &cxPos, &cyPos, &chm);
+                            }
+                            float x = std::clamp(trc.left + cxPos, trc.left + 1.0f * dpi_, trc.right - 1.0f * dpi_);
+                            float y0 = trc.top + std::max(3.0f * dpi_, cyPos);
+                            float y1 = trc.top + std::min(th - 3.0f * dpi_, cyPos + std::max(11.0f * dpi_, chm.height));
+                            uiRt_->DrawLine(D2D1::Point2F(x, y0), D2D1::Point2F(x, y1), boxBd.Get(), std::max(1.5f, 1.6f * dpi_));
+                        }
+                    }
+                }
             } else if (b.id == SubBtnId::TextFont) {
                 ComPtr<ID2D1SolidColorBrush> boxBg, boxBd, arrowBr;
                 uiRt_->CreateSolidColorBrush(hov ? D2D1::ColorF(0x334155, 0.98f) : D2D1::ColorF(0x0F172A, 0.60f), &boxBg);
@@ -2370,8 +3901,9 @@ void PresenterSession::drawSubBar(HDC dc) {
                 uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), boxBg.Get());
                 uiRt_->DrawRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), boxBd.Get(), 1.0f * dpi_);
 
-                const std::wstring& curFam = textEditing_ ? activeFontFamily_
-                                           : (selIsText ? items_[selectedItem_].fontFamily : activeFontFamily_);
+                const std::wstring& curFam = inWm ? activeWmFontFamily_
+                                           : (textEditing_ ? activeFontFamily_
+                                                           : (selIsText ? items_[selectedItem_].fontFamily : activeFontFamily_));
                 std::wstring lbl = friendlyFontLabel(curFam);
                 ComPtr<IDWriteTextFormat> ff;
                 if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
@@ -2452,10 +3984,11 @@ void PresenterSession::drawSubBar(HDC dc) {
         // 与截图工具栏 100% 同款的 Direct2D 抗锯齿圆角水平拖动条 + 光晕滑块 + 实时数值
         if (rectW(subSliderTrack_) > 0) {
             const bool selIsMag = hasSel && items_[selectedItem_].tool == Tool::Magnifier;
-            const bool isZoomSlider = selIsMag || (!hasSel && !textEditing_ && tool_ == Tool::Magnifier);
+            const bool isZoomSlider = !inLaser && (selIsMag || (!hasSel && !textEditing_ && tool_ == Tool::Magnifier));
             float minV = 1.0f, maxV = 20.0f, curV = hasSel ? items_[selectedItem_].width : activeStrokeW_;
-            if (!hasSel && !textEditing_ && tool_ == Tool::Spotlight) { minV = 70.0f; maxV = 380.0f; curV = spotlightRadius_; }
-            else if (!hasSel && !textEditing_ && tool_ == Tool::Laser) { minV = 2.0f; maxV = 16.0f; curV = laserWidth_; }
+            if (inLaser) { minV = 2.0f; maxV = 16.0f; curV = laserWidth_; }
+            else if (inWm) { minV = 12.0f; maxV = 96.0f; curV = activeWmFontSize_; }
+            else if (!hasSel && !textEditing_ && tool_ == Tool::Spotlight) { minV = 70.0f; maxV = 380.0f; curV = spotlightRadius_; }
             else if (isZoomSlider) {
                 minV = 1.5f; maxV = 4.0f;
                 curV = selIsMag ? items_[selectedItem_].zoom : activeZoom_;
@@ -2533,6 +4066,291 @@ void PresenterSession::drawOutlineBar(HDC dc) {
         if (lblFmt) {
             lblFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             lblFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+
+        if (thirdBarIsDist_) {
+            const bool selIsDist = (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+                                    items_[selectedItem_].tool == Tool::Distance);
+            const DistanceUnit curUnit = selIsDist ? items_[selectedItem_].distUnit : activeDistUnit_;
+            const int curDec = selIsDist ? items_[selectedItem_].distDecimals : activeDistDecimals_;
+            const bool curHasVal = selIsDist ? items_[selectedItem_].distHasCustom : activeDistHasCustom_;
+            const double curVal = selIsDist ? items_[selectedItem_].distCustomValue : activeDistCustomVal_;
+            const bool isMoreUnit = (curUnit != DistanceUnit::Mm && curUnit != DistanceUnit::Cm &&
+                                     curUnit != DistanceUnit::M  && curUnit != DistanceUnit::Km);
+            static constexpr StrId kDecStrs[4] = {
+                StrId::DistDec0, StrId::DistDec1, StrId::DistDec2, StrId::DistDec3
+            };
+
+            ComPtr<ID2D1SolidColorBrush> boxBg, hoverBr, activeBr, boxBd, arrowBr;
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.60f), &boxBg);
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x334155, 0.96f), &hoverBr);
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x0284C7, 0.96f), &activeBr);
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x64748B, 0.85f), &boxBd);
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xCBD5E1, 0.95f), &arrowBr);
+
+            for (size_t i = 0; i < outlineBtns_.size(); ++i) {
+                const auto& b = outlineBtns_[i];
+                D2D1_RECT_F br = D2D1::RectF((float)b.rc.left, (float)b.rc.top, (float)b.rc.right, (float)b.rc.bottom);
+                const bool hov = (hoverOutline_ == static_cast<int>(i));
+                if (b.id == SubBtnId::DistCustom || b.id == SubBtnId::DistDecimals) {
+                    const bool editingBarBox = (b.id == SubBtnId::DistCustom && distEditing_ && distEditInBar_);
+                    const bool editingSyncBox = (b.id == SubBtnId::DistCustom && distEditing_ && !distEditInBar_);
+                    ComPtr<ID2D1SolidColorBrush> editBoxBg, editBoxBd;
+                    uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.92f), &editBoxBg);
+                    uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 1.0f), &editBoxBd);
+                    uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_),
+                                                editingBarBox ? editBoxBg.Get() : (hov ? hoverBr.Get() : boxBg.Get()));
+                    uiRt_->DrawRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_),
+                                                (editingBarBox || editingSyncBox) ? editBoxBd.Get()
+                                                : ((hov || (b.id == SubBtnId::DistCustom && curHasVal)) ? ringBr.Get() : boxBd.Get()),
+                                                (editingBarBox ? 1.5f : 1.0f) * dpi_);
+                    std::wstring txt;
+                    if (b.id == SubBtnId::DistCustom) {
+                        if (editingBarBox) {
+                            txt = distEditBuf_;
+                        } else if (editingSyncBox) {
+                            txt = distEditBuf_.empty() ? std::wstring(tr(StrId::DistAuto)) : distEditBuf_;
+                        } else {
+                            txt = curHasVal ? formatDistanceShortNumber(curVal) : std::wstring(tr(StrId::DistAuto));
+                        }
+                    } else {
+                        txt = std::wstring(tr(kDecStrs[std::clamp(curDec, 0, 3)]));
+                    }
+                    if (editingBarBox && lblFmt) {
+                        D2D1_RECT_F trc = D2D1::RectF(br.left + 4.0f * dpi_, br.top, br.right - 4.0f * dpi_, br.bottom);
+                        ComPtr<IDWriteTextLayout> eLayout;
+                        float tw = std::max(4.0f, trc.right - trc.left);
+                        float th = std::max(4.0f, trc.bottom - trc.top);
+                        if (SUCCEEDED(gfx().dwrite->CreateTextLayout(txt.c_str(), static_cast<UINT32>(txt.size()),
+                                                                     lblFmt.Get(), tw, th, &eLayout)) && eLayout) {
+                            const size_t s0 = std::min(std::min(distEditAnchor_, distEditCaret_), txt.size());
+                            const size_t s1 = std::min(std::max(distEditAnchor_, distEditCaret_), txt.size());
+                            if (s1 > s0 && !txt.empty()) {
+                                DWRITE_HIT_TEST_METRICS htm[4]{};
+                                UINT32 cnt = 0;
+                                if (SUCCEEDED(eLayout->HitTestTextRange(static_cast<UINT32>(s0), static_cast<UINT32>(s1 - s0),
+                                                                        trc.left, trc.top, htm, ARRAYSIZE(htm), &cnt)) && cnt > 0) {
+                                    ComPtr<ID2D1SolidColorBrush> selBr;
+                                    if (SUCCEEDED(uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.38f), &selBr))) {
+                                        for (UINT32 k = 0; k < cnt; ++k) {
+                                            uiRt_->FillRectangle(D2D1::RectF(htm[k].left, htm[k].top + 1.0f * dpi_,
+                                                                             htm[k].left + htm[k].width,
+                                                                             htm[k].top + htm[k].height - 1.0f * dpi_),
+                                                                 selBr.Get());
+                                        }
+                                    }
+                                }
+                            }
+                            uiRt_->DrawTextLayout(D2D1::Point2F(trc.left, trc.top), eLayout.Get(), dotBr.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                            if ((((GetTickCount64() - distBlinkBase_) / 530) % 2) == 0) {
+                                float cx = 0.0f, cy = 0.0f;
+                                DWRITE_HIT_TEST_METRICS chm{};
+                                size_t cIdx = std::min(distEditCaret_, txt.size());
+                                if (txt.empty()) {
+                                    cx = tw * 0.5f;
+                                    cy = th * 0.2f;
+                                    chm.height = th * 0.6f;
+                                } else {
+                                    eLayout->HitTestTextPosition(static_cast<UINT32>(cIdx), FALSE, &cx, &cy, &chm);
+                                }
+                                float x = std::clamp(trc.left + cx, trc.left + 1.0f * dpi_, trc.right - 1.0f * dpi_);
+                                float y0 = trc.top + std::max(3.0f * dpi_, cy);
+                                float y1 = trc.top + std::min(th - 3.0f * dpi_, cy + std::max(11.0f * dpi_, chm.height));
+                                uiRt_->DrawLine(D2D1::Point2F(x, y0), D2D1::Point2F(x, y1), editBoxBd.Get(), std::max(1.5f, 1.6f * dpi_));
+                            }
+                        }
+                    } else if (lblFmt) {
+                        D2D1_RECT_F trc = (b.id == SubBtnId::DistDecimals)
+                            ? D2D1::RectF(br.left + 4.0f * dpi_, br.top, br.right - 14.0f * dpi_, br.bottom)
+                            : br;
+                        uiRt_->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()), lblFmt.Get(), trc, dotBr.Get());
+                    }
+                    if (b.id == SubBtnId::DistDecimals) {
+                        float ax = br.right - 8.5f * dpi_;
+                        float ay = (br.top + br.bottom) * 0.5f - 1.5f * dpi_;
+                        ComPtr<ID2D1PathGeometry> tri;
+                        ComPtr<ID2D1GeometrySink> sink;
+                        if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&tri)) && SUCCEEDED(tri->Open(&sink))) {
+                            sink->BeginFigure(D2D1::Point2F(ax - 3.0f * dpi_, ay), D2D1_FIGURE_BEGIN_FILLED);
+                            sink->AddLine(D2D1::Point2F(ax + 3.0f * dpi_, ay));
+                            sink->AddLine(D2D1::Point2F(ax, ay + 3.5f * dpi_));
+                            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                            sink->Close();
+                            uiRt_->FillGeometry(tri.Get(), arrowBr.Get());
+                        }
+                    }
+                } else {
+                    bool on = (b.id == SubBtnId::DistUnitMm   && curUnit == DistanceUnit::Mm) ||
+                              (b.id == SubBtnId::DistUnitCm   && curUnit == DistanceUnit::Cm) ||
+                              (b.id == SubBtnId::DistUnitM    && curUnit == DistanceUnit::M) ||
+                              (b.id == SubBtnId::DistUnitKm   && curUnit == DistanceUnit::Km) ||
+                              (b.id == SubBtnId::DistUnitMore && isMoreUnit);
+                    uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_),
+                                                on ? activeBr.Get() : (hov ? hoverBr.Get() : boxBg.Get()));
+                    uiRt_->DrawRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_),
+                                                on ? ringBr.Get() : boxBd.Get(), 0.9f * dpi_);
+                    const wchar_t* ulbl = (b.id == SubBtnId::DistUnitMm) ? L"mm"
+                                        : (b.id == SubBtnId::DistUnitCm) ? L"cm"
+                                        : (b.id == SubBtnId::DistUnitM)  ? L"m"
+                                        : (b.id == SubBtnId::DistUnitKm) ? L"km"
+                                        : (isMoreUnit ? distanceUnitLabel(curUnit) : L"⋮");
+                    if (lblFmt) {
+                        uiRt_->DrawTextW(ulbl, static_cast<UINT32>(wcslen(ulbl)), lblFmt.Get(), br, dotBr.Get());
+                    }
+                }
+            }
+            uiRt_->EndDraw();
+            BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            return;
+        }
+
+        if (thirdBarIsAngle_) {
+            const bool hasSel = (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()));
+            const bool selIsAngle = hasSel && items_[selectedItem_].tool == Tool::Angle;
+            const AngleRange curRange = selIsAngle ? items_[selectedItem_].angleRange : activeAngleRange_;
+            const AngleUnit curUnit = selIsAngle ? items_[selectedItem_].angleUnit : activeAngleUnit_;
+            const int curDec = selIsAngle ? items_[selectedItem_].angleDecimals : activeAngleDecimals_;
+            static constexpr StrId kDecStrs[4] = {
+                StrId::DistDec0, StrId::DistDec1, StrId::DistDec2, StrId::DistDec3
+            };
+
+            ComPtr<ID2D1SolidColorBrush> boxBg, hoverBr, activeBr, boxBd, arrowBr;
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.60f), &boxBg);
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x334155, 0.96f), &hoverBr);
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x0284C7, 0.96f), &activeBr);
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x64748B, 0.85f), &boxBd);
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xCBD5E1, 0.95f), &arrowBr);
+
+            for (size_t i = 0; i < outlineBtns_.size(); ++i) {
+                const auto& b = outlineBtns_[i];
+                D2D1_RECT_F br = D2D1::RectF((float)b.rc.left, (float)b.rc.top, (float)b.rc.right, (float)b.rc.bottom);
+                const bool hov = (hoverOutline_ == static_cast<int>(i));
+                if (b.id == SubBtnId::AngleDecimals) {
+                    uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_),
+                                                hov ? hoverBr.Get() : boxBg.Get());
+                    uiRt_->DrawRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_),
+                                                hov ? ringBr.Get() : boxBd.Get(), 1.0f * dpi_);
+                    std::wstring txt = tr(kDecStrs[std::clamp(curDec, 0, 3)]);
+                    if (lblFmt) {
+                        D2D1_RECT_F trc = D2D1::RectF(br.left + 4.0f * dpi_, br.top, br.right - 14.0f * dpi_, br.bottom);
+                        uiRt_->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()), lblFmt.Get(), trc, dotBr.Get());
+                    }
+                    float ax = br.right - 8.5f * dpi_;
+                    float ay = (br.top + br.bottom) * 0.5f - 1.5f * dpi_;
+                    ComPtr<ID2D1PathGeometry> tri;
+                    ComPtr<ID2D1GeometrySink> sink;
+                    if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&tri)) && SUCCEEDED(tri->Open(&sink))) {
+                        sink->BeginFigure(D2D1::Point2F(ax - 3.0f * dpi_, ay), D2D1_FIGURE_BEGIN_FILLED);
+                        sink->AddLine(D2D1::Point2F(ax + 3.0f * dpi_, ay));
+                        sink->AddLine(D2D1::Point2F(ax, ay + 3.5f * dpi_));
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        sink->Close();
+                        uiRt_->FillGeometry(tri.Get(), arrowBr.Get());
+                    }
+                } else {
+                    bool on = (b.id == SubBtnId::Angle360 && curRange == AngleRange::Deg360) ||
+                              (b.id == SubBtnId::Angle180 && curRange == AngleRange::Deg180) ||
+                              (b.id == SubBtnId::AngleDeg && curUnit == AngleUnit::Degree) ||
+                              (b.id == SubBtnId::AngleRad && curUnit == AngleUnit::Radian);
+                    uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_),
+                                                on ? activeBr.Get() : (hov ? hoverBr.Get() : boxBg.Get()));
+                    uiRt_->DrawRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_),
+                                                on ? ringBr.Get() : boxBd.Get(), 0.9f * dpi_);
+                    const wchar_t* albl = (b.id == SubBtnId::Angle360) ? L"360°"
+                                        : (b.id == SubBtnId::Angle180) ? L"180°"
+                                        : (b.id == SubBtnId::AngleDeg) ? L"°"
+                                                                       : L"rad";
+                    if (lblFmt) {
+                        uiRt_->DrawTextW(albl, static_cast<UINT32>(wcslen(albl)), lblFmt.Get(), br, dotBr.Get());
+                    }
+                }
+            }
+            uiRt_->EndDraw();
+            BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            return;
+        }
+
+        if (thirdBarIsWm_) {
+            auto drawWmSlider = [&](const wchar_t* tag, const RECT& trackRc, float val, float mn, float mx,
+                                    bool active, const wchar_t* fmtSuffix) {
+                D2D1_RECT_F tr = D2D1::RectF((float)trackRc.left, (float)trackRc.top,
+                                             (float)trackRc.right, (float)trackRc.bottom);
+                if (lblFmt) {
+                    D2D1_RECT_F lr = D2D1::RectF(tr.left - 34.0f * dpi_, 0.0f, tr.left - 4.0f * dpi_, (float)outlineBarH_);
+                    uiRt_->DrawTextW(tag, static_cast<UINT32>(wcslen(tag)), lblFmt.Get(), lr, dotBr.Get());
+                }
+                float clamped = std::clamp(val, mn, mx);
+                float ratio = (clamped - mn) / (mx - mn);
+                float thumbX = tr.left + (tr.right - tr.left) * ratio;
+                float midY = (tr.top + tr.bottom) * 0.5f;
+                float trR = (tr.bottom - tr.top) * 0.5f;
+                ComPtr<ID2D1SolidColorBrush> railBr, fillBr, thumbBr;
+                uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x475569, 0.95f), &railBr);
+                uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x22C55E, 0.98f), &fillBr);
+                uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &thumbBr);
+                uiRt_->FillRoundedRectangle(D2D1::RoundedRect(tr, trR, trR), railBr.Get());
+                D2D1_RECT_F filled = D2D1::RectF(tr.left, tr.top, std::max(tr.left + trR * 2.0f, thumbX), tr.bottom);
+                uiRt_->FillRoundedRectangle(D2D1::RoundedRect(filled, trR, trR), fillBr.Get());
+                float thumbR = active ? (7.2f * dpi_) : (6.2f * dpi_);
+                if (active) {
+                    ComPtr<ID2D1SolidColorBrush> haloBr;
+                    uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x22C55E, 0.30f), &haloBr);
+                    uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, midY), thumbR + 3.0f * dpi_, thumbR + 3.0f * dpi_), haloBr.Get());
+                }
+                uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, midY), thumbR, thumbR), thumbBr.Get());
+                uiRt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, midY), thumbR, thumbR), fillBr.Get(), 1.6f * dpi_);
+                wchar_t vbuf[24]{};
+                swprintf_s(vbuf, L"%d%s", static_cast<int>(std::lround(clamped)), fmtSuffix);
+                if (lblFmt) {
+                    D2D1_RECT_F vr = D2D1::RectF(tr.right + 6.0f * dpi_, 0.0f, tr.right + 42.0f * dpi_, (float)outlineBarH_);
+                    uiRt_->DrawTextW(vbuf, static_cast<UINT32>(wcslen(vbuf)), lblFmt.Get(), vr, dotBr.Get());
+                }
+            };
+            drawWmSlider(tr(StrId::LblAngle), wmAngleTrack_, activeWmAngle_, -180.0f, 180.0f,
+                         draggingWmAngle_ || hoverWmAngle_, L"°");
+            drawWmSlider(tr(StrId::LblOpacity), wmOpacityTrack_, activeWmOpacity_ * 100.0f, 5.0f, 100.0f,
+                         draggingWmOpacity_ || hoverWmOpacity_, L"%");
+
+            ComPtr<ID2D1SolidColorBrush> boxBg, hoverBr, boxBd, clrFg;
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.60f), &boxBg);
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x334155, 0.96f), &hoverBr);
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x64748B, 0.85f), &boxBd);
+            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xFCA5A5, 1.0f), &clrFg);
+            for (size_t i = 0; i < outlineBtns_.size(); ++i) {
+                const auto& b = outlineBtns_[i];
+                if (b.id != SubBtnId::WatermarkClear) continue;
+                D2D1_RECT_F br = D2D1::RectF((float)b.rc.left, (float)b.rc.top, (float)b.rc.right, (float)b.rc.bottom);
+                const bool hov = (hoverOutline_ == static_cast<int>(i));
+                uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_),
+                                            hov ? hoverBr.Get() : boxBg.Get());
+                uiRt_->DrawRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_),
+                                            hov ? ringBr.Get() : boxBd.Get(), 1.0f * dpi_);
+                const wchar_t* cl = tr(StrId::WatermarkClear);
+                ComPtr<IDWriteTextFormat> clrFmt;
+                if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                                             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                             11.5f * dpi_, L"zh-CN", &clrFmt))) {
+                    clrFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    clrFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    clrFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    uiRt_->DrawTextW(cl, static_cast<UINT32>(wcslen(cl)), clrFmt.Get(), br, clrFg.Get());
+                }
+            }
+            uiRt_->EndDraw();
+            BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            return;
+        }
+
+        if (lblFmt) {
             const wchar_t* outLbl = tr(StrId::LblOutline);
             uiRt_->DrawTextW(outLbl, static_cast<UINT32>(wcslen(outLbl)), lblFmt.Get(),
                              D2D1::RectF(6.0f * dpi_, 0.0f, 42.0f * dpi_, (float)outlineBarH_), dotBr.Get());
@@ -2628,42 +4446,107 @@ void PresenterSession::drawOutlineBar(HDC dc) {
 }
 
 void PresenterSession::onMainButtonClick(int idx) {
-    if (textEditing_ && idx != MbBoard && idx != MbRipple && idx != MbKeyOsd) {
+    if (angleWaitingSecondArm_) {
+        angleWaitingSecondArm_ = false;
+        draftItem_ = PresItem{};
+        dirty_ = true;
+    }
+    if (distEditing_) {
+        commitDistEdit(true);
+    }
+    if (wmEditing_) {
+        commitWmTextEdit(true);
+    }
+    if (textEditing_ && idx != MbBoard && idx != MbLaser && idx != MbRipple && idx != MbKeyOsd) {
         commitTextEdit(true);
     }
-    if (idx != MbBoard && idx != MbRipple && idx != MbKeyOsd) {
+    if (idx != MbBoard && idx != MbLaser && idx != MbRipple && idx != MbKeyOsd) {
         selectedItem_ = -1;
         hoverItem_ = -1;
     }
+    auto toggleTool = [&](Tool t) {
+        laserPropActive_ = false;
+        if (!clickThrough_ && tool_ == t) {
+            tool_ = Tool::None;
+        } else {
+            clickThrough_ = false;
+            tool_ = t;
+        }
+        applyClickThroughStyle();
+    };
     switch (idx) {
     case MbPass:
         clickThrough_ = !clickThrough_;
+        if (clickThrough_) laserPropActive_ = false;
         applyClickThroughStyle();
         break;
-    case MbLaser:
-        clickThrough_ = false; tool_ = Tool::Laser; applyClickThroughStyle();
-        break;
     case MbGroupShape:
-        clickThrough_ = false; tool_ = lastShapeTool_; applyClickThroughStyle();
+        laserPropActive_ = false;
+        if (!clickThrough_ && (tool_ == Tool::Rect || tool_ == Tool::Ellipse || tool_ == Tool::Triangle ||
+                               tool_ == Tool::Line || tool_ == Tool::Arrow || tool_ == Tool::Distance ||
+                               tool_ == Tool::Angle)) {
+            tool_ = Tool::None;
+        } else {
+            clickThrough_ = false;
+            tool_ = lastShapeTool_;
+        }
+        applyClickThroughStyle();
         break;
     case MbGroupBrush:
-        clickThrough_ = false; tool_ = lastBrushTool_; applyClickThroughStyle();
+        laserPropActive_ = false;
+        if (!clickThrough_ && (tool_ == Tool::Pen || tool_ == Tool::Highlighter)) {
+            tool_ = Tool::None;
+        } else {
+            clickThrough_ = false;
+            tool_ = lastBrushTool_;
+        }
+        applyClickThroughStyle();
         break;
     case MbGroupMask:
-        clickThrough_ = false; tool_ = lastMaskTool_; applyClickThroughStyle();
+        laserPropActive_ = false;
+        if (!clickThrough_ && (tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase)) {
+            tool_ = Tool::None;
+        } else {
+            clickThrough_ = false;
+            tool_ = lastMaskTool_;
+        }
+        applyClickThroughStyle();
         break;
     case MbMagnifier:
-        clickThrough_ = false; tool_ = Tool::Magnifier; applyClickThroughStyle();
+        toggleTool(Tool::Magnifier);
         break;
     case MbStep:
-        clickThrough_ = false; tool_ = Tool::Step; applyClickThroughStyle();
+        toggleTool(Tool::Step);
         break;
     case MbText:
-        clickThrough_ = false; tool_ = Tool::Text; applyClickThroughStyle();
+        toggleTool(Tool::Text);
+        break;
+    case MbWatermark:
+        laserPropActive_ = false;
+        if (!clickThrough_ && tool_ == Tool::Watermark) {
+            tool_ = Tool::None;
+        } else {
+            clickThrough_ = false;
+            tool_ = Tool::Watermark;
+            int wi = findWatermarkItem();
+            if (wi >= 0) {
+                const auto& a = items_[wi];
+                activeWmText_ = a.text;
+                activeWmColor_ = a.colorRgb;
+                activeWmFontFamily_ = a.fontFamily;
+                activeWmFontSize_ = a.fontSize;
+                activeWmAngle_ = a.watermarkAngle;
+                activeWmOpacity_ = a.watermarkOpacity;
+            } else {
+                ensureWatermarkItem(true);
+            }
+        }
+        applyClickThroughStyle();
         break;
     case MbSpotlight:
+        laserPropActive_ = false;
         if (!clickThrough_ && tool_ == Tool::Spotlight) {
-            tool_ = (prevTool_ == Tool::Spotlight) ? Tool::Laser : prevTool_;
+            tool_ = (prevTool_ == Tool::Spotlight) ? Tool::None : prevTool_;
         } else {
             if (tool_ != Tool::Spotlight) prevTool_ = tool_;
             clickThrough_ = false;
@@ -2674,6 +4557,17 @@ void PresenterSession::onMainButtonClick(int idx) {
     case MbBoard:
         board_ = (board_ == BoardMode::Transparent) ? BoardMode::White
                : (board_ == BoardMode::White ? BoardMode::Black : BoardMode::Transparent);
+        dirty_ = true;
+        break;
+    case MbLaser:
+        showLaser_ = !showLaser_;
+        if (showLaser_) {
+            laserPropActive_ = true;
+        } else {
+            laserPropActive_ = false;
+            laserStrokes_.clear();
+        }
+        layoutSubBar();
         dirty_ = true;
         break;
     case MbRipple:
@@ -2707,7 +4601,7 @@ void PresenterSession::onMainButtonClick(int idx) {
             pushUndo();
             items_.clear();
         }
-        laserTrail_.clear();
+        laserStrokes_.clear();
         layoutSubBar();
         dirty_ = true;
         break;
@@ -2720,13 +4614,35 @@ void PresenterSession::onMainButtonClick(int idx) {
 }
 
 void PresenterSession::onSubButtonClick(SubBtnId id) {
+    if (id != SubBtnId::DistCustom && distEditing_) {
+        commitDistEdit(true);
+    }
+    if (id != SubBtnId::WatermarkText && wmEditing_) {
+        commitWmTextEdit(true);
+    }
     bool relayout = false;
     const bool hasSel = (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()));
     const bool selIsText = hasSel && items_[selectedItem_].tool == Tool::Text;
+    const bool inWm = !showingLaserProps() && !hasSel && !textEditing_ && tool_ == Tool::Watermark;
 
     auto applyColor = [&](uint32_t rgb) {
+        if (showingLaserProps()) {
+            laserColor_ = rgb;
+            if (!laserStrokes_.empty()) laserStrokes_.back().colorRgb = rgb;
+            return;
+        }
+        if (inWm) {
+            activeWmColor_ = rgb;
+            syncWatermarkToItems(true);
+            return;
+        }
         activeColor_ = rgb;
-        if (hasSel && items_[selectedItem_].tool != Tool::Mosaic && items_[selectedItem_].tool != Tool::Blur) {
+        if (angleWaitingSecondArm_ && draftItem_.tool == Tool::Angle) {
+            draftItem_.colorRgb = rgb;
+        }
+        if (hasSel && items_[selectedItem_].tool != Tool::Mosaic &&
+            items_[selectedItem_].tool != Tool::Blur &&
+            items_[selectedItem_].tool != Tool::SmartErase) {
             pushUndo();
             items_[selectedItem_].colorRgb = rgb;
         }
@@ -2742,13 +4658,16 @@ void PresenterSession::onSubButtonClick(SubBtnId id) {
     switch (id) {
     case SubBtnId::ToolRect:        tool_ = lastShapeTool_ = Tool::Rect; selectedItem_ = -1; relayout = true; break;
     case SubBtnId::ToolEllipse:     tool_ = lastShapeTool_ = Tool::Ellipse; selectedItem_ = -1; relayout = true; break;
+    case SubBtnId::ToolTriangle:    tool_ = lastShapeTool_ = Tool::Triangle; selectedItem_ = -1; relayout = true; break;
     case SubBtnId::ToolLine:        tool_ = lastShapeTool_ = Tool::Line; selectedItem_ = -1; relayout = true; break;
     case SubBtnId::ToolArrow:       tool_ = lastShapeTool_ = Tool::Arrow; selectedItem_ = -1; relayout = true; break;
+    case SubBtnId::ToolDistance:    tool_ = lastShapeTool_ = Tool::Distance; selectedItem_ = -1; relayout = true; break;
+    case SubBtnId::ToolAngle:       tool_ = lastShapeTool_ = Tool::Angle; selectedItem_ = -1; relayout = true; break;
     case SubBtnId::ToolPen:         tool_ = lastBrushTool_ = Tool::Pen; selectedItem_ = -1; relayout = true; break;
     case SubBtnId::ToolHighlighter: tool_ = lastBrushTool_ = Tool::Highlighter; selectedItem_ = -1; relayout = true; break;
     case SubBtnId::ToolMosaic:
         tool_ = lastMaskTool_ = Tool::Mosaic;
-        if (hasSel && items_[selectedItem_].tool == Tool::Blur) {
+        if (hasSel && (items_[selectedItem_].tool == Tool::Blur || items_[selectedItem_].tool == Tool::SmartErase)) {
             pushUndo();
             items_[selectedItem_].tool = Tool::Mosaic;
             buildMaskPatch(items_[selectedItem_]);
@@ -2759,7 +4678,7 @@ void PresenterSession::onSubButtonClick(SubBtnId id) {
         break;
     case SubBtnId::ToolBlur:
         tool_ = lastMaskTool_ = Tool::Blur;
-        if (hasSel && items_[selectedItem_].tool == Tool::Mosaic) {
+        if (hasSel && (items_[selectedItem_].tool == Tool::Mosaic || items_[selectedItem_].tool == Tool::SmartErase)) {
             pushUndo();
             items_[selectedItem_].tool = Tool::Blur;
             buildMaskPatch(items_[selectedItem_]);
@@ -2768,16 +4687,50 @@ void PresenterSession::onSubButtonClick(SubBtnId id) {
         }
         relayout = true;
         break;
+    case SubBtnId::ToolSmartErase:
+        tool_ = lastMaskTool_ = Tool::SmartErase;
+        if (hasSel && (items_[selectedItem_].tool == Tool::Mosaic || items_[selectedItem_].tool == Tool::Blur)) {
+            pushUndo();
+            items_[selectedItem_].tool = Tool::SmartErase;
+            buildMaskPatch(items_[selectedItem_]);
+        } else {
+            selectedItem_ = -1;
+            maskBrushMode_ = false; // 智能橡皮擦默认矩形框选（随时可在右侧切换画笔涂抹）
+        }
+        relayout = true;
+        break;
     case SubBtnId::MaskBrush:
         maskBrushMode_ = true;
-        if (tool_ != Tool::Mosaic && tool_ != Tool::Blur) tool_ = lastMaskTool_;
+        if (tool_ != Tool::Mosaic && tool_ != Tool::Blur && tool_ != Tool::SmartErase) tool_ = lastMaskTool_;
         selectedItem_ = -1;
         relayout = true;
         break;
     case SubBtnId::MaskRect:
         maskBrushMode_ = false;
-        if (tool_ != Tool::Mosaic && tool_ != Tool::Blur) tool_ = lastMaskTool_;
+        if (tool_ != Tool::Mosaic && tool_ != Tool::Blur && tool_ != Tool::SmartErase) tool_ = lastMaskTool_;
         selectedItem_ = -1;
+        relayout = true;
+        break;
+    case SubBtnId::MagCircle:
+        magnifierRectMode_ = false;
+        if (hasSel && items_[selectedItem_].tool == Tool::Magnifier) {
+            pushUndo();
+            items_[selectedItem_].magnifierRect = false;
+        } else {
+            tool_ = Tool::Magnifier;
+            selectedItem_ = -1;
+        }
+        relayout = true;
+        break;
+    case SubBtnId::MagRect:
+        magnifierRectMode_ = true;
+        if (hasSel && items_[selectedItem_].tool == Tool::Magnifier) {
+            pushUndo();
+            items_[selectedItem_].magnifierRect = true;
+        } else {
+            tool_ = Tool::Magnifier;
+            selectedItem_ = -1;
+        }
         relayout = true;
         break;
     case SubBtnId::TextFont: {
@@ -2805,17 +4758,46 @@ void PresenterSession::onSubButtonClick(SubBtnId id) {
         dirty_ = true;
         renderCanvas();
         if (subBarHwnd_) InvalidateRect(subBarHwnd_, nullptr, FALSE);
-        std::wstring curFam = textEditing_ ? activeFontFamily_
-                            : (selIsText ? items_[selectedItem_].fontFamily : activeFontFamily_);
+        std::wstring curFam = inWm ? activeWmFontFamily_
+                            : (textEditing_ ? activeFontFamily_
+                                            : (selIsText ? items_[selectedItem_].fontFamily : activeFontFamily_));
         std::wstring picked;
         if (pickFontFamily(curFam, menuPt, picked, hasBtnScr ? &btnScr : nullptr) && !picked.empty()) {
-            activeFontFamily_ = picked;
-            if (selIsText) {
-                pushUndo();
-                items_[selectedItem_].fontFamily = picked;
+            if (inWm) {
+                activeWmFontFamily_ = picked;
+                syncWatermarkToItems(true);
+            } else {
+                activeFontFamily_ = picked;
+                if (selIsText) {
+                    pushUndo();
+                    items_[selectedItem_].fontFamily = picked;
+                }
+                if (textEditing_) updateImePos();
             }
-            if (textEditing_) updateImePos();
         }
+        break;
+    }
+    case SubBtnId::WatermarkText:
+        if (wmEditing_) {
+            wmEditAnchor_ = wmEditCaret_ = wmEditBuf_.size();
+            wmBlinkBase_ = GetTickCount64();
+            if (canvasHwnd_) {
+                SetForegroundWindow(canvasHwnd_);
+                SetFocus(canvasHwnd_);
+            }
+            if (subBarHwnd_ && IsWindowVisible(subBarHwnd_)) InvalidateRect(subBarHwnd_, nullptr, FALSE);
+            return;
+        }
+        beginWmTextEdit();
+        return;
+    case SubBtnId::WatermarkClear: {
+        int wi = findWatermarkItem();
+        if (wi >= 0) {
+            pushUndo();
+            items_.erase(items_.begin() + wi);
+        }
+        tool_ = Tool::None;
+        relayout = true;
         break;
     }
     case SubBtnId::TextBold:
@@ -2862,7 +4844,7 @@ void PresenterSession::onSubButtonClick(SubBtnId id) {
         break;
     }
     case SubBtnId::CustomColor: {
-        uint32_t init = hasSel ? items_[selectedItem_].colorRgb : activeColor_;
+        uint32_t init = showingLaserProps() ? laserColor_ : (inWm ? activeWmColor_ : (hasSel ? items_[selectedItem_].colorRgb : activeColor_));
         uint32_t picked = init;
         if (pickCustomColor(init, picked)) applyColor(picked);
         break;
@@ -2880,6 +4862,166 @@ void PresenterSession::onSubButtonClick(SubBtnId id) {
         if (pickCustomColor(init, picked)) applyOutlineColor(picked);
         break;
     }
+    case SubBtnId::DistUnitMm:
+    case SubBtnId::DistUnitCm:
+    case SubBtnId::DistUnitM:
+    case SubBtnId::DistUnitKm: {
+        DistanceUnit u = (id == SubBtnId::DistUnitMm) ? DistanceUnit::Mm
+                       : (id == SubBtnId::DistUnitCm) ? DistanceUnit::Cm
+                       : (id == SubBtnId::DistUnitM)  ? DistanceUnit::M : DistanceUnit::Km;
+        activeDistUnit_ = u;
+        if (hasSel && items_[selectedItem_].tool == Tool::Distance) {
+            pushUndo();
+            items_[selectedItem_].distUnit = u;
+        }
+        break;
+    }
+    case SubBtnId::DistUnitMore: {
+        const bool selIsDist = hasSel && items_[selectedItem_].tool == Tool::Distance;
+        DistanceUnit curU = selIsDist ? items_[selectedItem_].distUnit : activeDistUnit_;
+        POINT anchor{};
+        RECT excl{};
+        const RECT* pExcl = nullptr;
+        if (outlineBarHwnd_) {
+            RECT outScr{};
+            GetWindowRect(outlineBarHwnd_, &outScr);
+            for (const auto& b : outlineBtns_) {
+                if (b.id == SubBtnId::DistUnitMore) {
+                    anchor = POINT{ outScr.left + b.rc.left, outScr.top + b.rc.bottom + 2 };
+                    excl = RECT{ outScr.left + b.rc.left, outScr.top + b.rc.top,
+                                 outScr.left + b.rc.right, outScr.top + b.rc.bottom };
+                    pExcl = &excl;
+                    break;
+                }
+            }
+        }
+        registerSessionHotkeys(false);
+        inModalDialog_ = true;
+        DistanceUnit picked = curU;
+        bool ok = pickDistanceMoreUnitMenu(canvasHwnd_ ? canvasHwnd_ : barHwnd_, anchor, curU, picked, pExcl);
+        inModalDialog_ = false;
+        if (barHwnd_ && active_) registerSessionHotkeys(true);
+        if (ok) {
+            activeDistUnit_ = picked;
+            if (selIsDist) {
+                pushUndo();
+                items_[selectedItem_].distUnit = picked;
+            }
+        }
+        break;
+    }
+    case SubBtnId::DistDecimals: {
+        const bool selIsDist = hasSel && items_[selectedItem_].tool == Tool::Distance;
+        int curD = selIsDist ? items_[selectedItem_].distDecimals : activeDistDecimals_;
+        POINT anchor{};
+        RECT excl{};
+        const RECT* pExcl = nullptr;
+        if (outlineBarHwnd_) {
+            RECT outScr{};
+            GetWindowRect(outlineBarHwnd_, &outScr);
+            for (const auto& b : outlineBtns_) {
+                if (b.id == SubBtnId::DistDecimals) {
+                    anchor = POINT{ outScr.left + b.rc.left, outScr.top + b.rc.bottom + 2 };
+                    excl = RECT{ outScr.left + b.rc.left, outScr.top + b.rc.top,
+                                 outScr.left + b.rc.right, outScr.top + b.rc.bottom };
+                    pExcl = &excl;
+                    break;
+                }
+            }
+        }
+        registerSessionHotkeys(false);
+        inModalDialog_ = true;
+        int picked = curD;
+        bool ok = pickDistanceDecimalsMenu(canvasHwnd_ ? canvasHwnd_ : barHwnd_, anchor, curD, picked, pExcl);
+        inModalDialog_ = false;
+        if (barHwnd_ && active_) registerSessionHotkeys(true);
+        if (ok) {
+            activeDistDecimals_ = picked;
+            if (selIsDist) {
+                pushUndo();
+                items_[selectedItem_].distDecimals = picked;
+            }
+        }
+        break;
+    }
+    case SubBtnId::DistCustom: {
+        if (distEditing_ && distEditInBar_) {
+            distEditAnchor_ = distEditCaret_ = distEditBuf_.size();
+            distBlinkBase_ = GetTickCount64();
+            if (canvasHwnd_) {
+                SetForegroundWindow(canvasHwnd_);
+                SetFocus(canvasHwnd_);
+            }
+            if (outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_)) InvalidateRect(outlineBarHwnd_, nullptr, FALSE);
+            return;
+        }
+        const bool selIsDist = hasSel && items_[selectedItem_].tool == Tool::Distance;
+        beginDistEdit(selIsDist ? selectedItem_ : -1, true);
+        return;
+    }
+    case SubBtnId::Angle360:
+    case SubBtnId::Angle180: {
+        AngleRange r = (id == SubBtnId::Angle360) ? AngleRange::Deg360 : AngleRange::Deg180;
+        activeAngleRange_ = r;
+        if (angleWaitingSecondArm_ && draftItem_.tool == Tool::Angle) {
+            draftItem_.angleRange = r;
+        }
+        if (hasSel && items_[selectedItem_].tool == Tool::Angle) {
+            pushUndo();
+            items_[selectedItem_].angleRange = r;
+        }
+        break;
+    }
+    case SubBtnId::AngleDeg:
+    case SubBtnId::AngleRad: {
+        AngleUnit u = (id == SubBtnId::AngleDeg) ? AngleUnit::Degree : AngleUnit::Radian;
+        activeAngleUnit_ = u;
+        if (angleWaitingSecondArm_ && draftItem_.tool == Tool::Angle) {
+            draftItem_.angleUnit = u;
+        }
+        if (hasSel && items_[selectedItem_].tool == Tool::Angle) {
+            pushUndo();
+            items_[selectedItem_].angleUnit = u;
+        }
+        break;
+    }
+    case SubBtnId::AngleDecimals: {
+        const bool selIsAngle = hasSel && items_[selectedItem_].tool == Tool::Angle;
+        int curD = selIsAngle ? items_[selectedItem_].angleDecimals : activeAngleDecimals_;
+        POINT anchor{};
+        RECT excl{};
+        const RECT* pExcl = nullptr;
+        if (outlineBarHwnd_) {
+            RECT outScr{};
+            GetWindowRect(outlineBarHwnd_, &outScr);
+            for (const auto& b : outlineBtns_) {
+                if (b.id == SubBtnId::AngleDecimals) {
+                    anchor = POINT{ outScr.left + b.rc.left, outScr.top + b.rc.bottom + 2 };
+                    excl = RECT{ outScr.left + b.rc.left, outScr.top + b.rc.top,
+                                 outScr.left + b.rc.right, outScr.top + b.rc.bottom };
+                    pExcl = &excl;
+                    break;
+                }
+            }
+        }
+        registerSessionHotkeys(false);
+        inModalDialog_ = true;
+        int picked = curD;
+        bool ok = pickDistanceDecimalsMenu(canvasHwnd_ ? canvasHwnd_ : barHwnd_, anchor, curD, picked, pExcl);
+        inModalDialog_ = false;
+        if (barHwnd_ && active_) registerSessionHotkeys(true);
+        if (ok) {
+            activeAngleDecimals_ = picked;
+            if (angleWaitingSecondArm_ && draftItem_.tool == Tool::Angle) {
+                draftItem_.angleDecimals = picked;
+            }
+            if (selIsAngle) {
+                pushUndo();
+                items_[selectedItem_].angleDecimals = picked;
+            }
+        }
+        break;
+    }
     }
     if (relayout) layoutSubBar();
     if (barHwnd_) InvalidateRect(barHwnd_, nullptr, FALSE);
@@ -2894,10 +5036,14 @@ void PresenterSession::onAnimTick() {
     const ULONGLONG now = GetTickCount64();
 
     bool hadAnim = false;
-    if (!laserTrail_.empty()) {
+    if (!laserStrokes_.empty()) {
         hadAnim = true;
-        laserTrail_.erase(std::remove_if(laserTrail_.begin(), laserTrail_.end(),
-            [now](const LaserPoint& p) { return now - p.tickMs >= 1200; }), laserTrail_.end());
+        for (auto& st : laserStrokes_) {
+            st.pts.erase(std::remove_if(st.pts.begin(), st.pts.end(),
+                [now](const LaserPoint& p) { return now - p.tickMs >= 720; }), st.pts.end());
+        }
+        laserStrokes_.erase(std::remove_if(laserStrokes_.begin(), laserStrokes_.end(),
+            [](const LaserStroke& st) { return st.pts.empty(); }), laserStrokes_.end());
     }
     if (!ripples_.empty()) {
         hadAnim = true;
@@ -2920,8 +5066,73 @@ void PresenterSession::onAnimTick() {
             hadAnim = true;
         }
     }
+    if (distEditing_) {
+        static ULONGLONG sLastDistBlinkPhase = 0;
+        ULONGLONG phase = (now - distBlinkBase_) / 530;
+        if (phase != sLastDistBlinkPhase) {
+            sLastDistBlinkPhase = phase;
+            if (distEditInBar_) {
+                if (outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_)) {
+                    InvalidateRect(outlineBarHwnd_, nullptr, FALSE);
+                }
+            } else {
+                hadAnim = true;
+            }
+        }
+    }
+    if (wmEditing_) {
+        static ULONGLONG sLastWmBlinkPhase = 0;
+        ULONGLONG phase = (now - wmBlinkBase_) / 530;
+        if (phase != sLastWmBlinkPhase) {
+            sLastWmBlinkPhase = phase;
+            if (subBarHwnd_ && IsWindowVisible(subBarHwnd_)) {
+                InvalidateRect(subBarHwnd_, nullptr, FALSE);
+            }
+        }
+    }
 
     if (dirty_ || hadAnim) renderCanvas();
+}
+
+void PresenterSession::pushLaserPoint(POINT screenPt) {
+    if (!active_ || !showLaser_ || inModalDialog_) return;
+    // 拖动工具条、悬停在工具条上、或在非穿透画布里拖拽标注时暂不叠加激光尾迹
+    if (draggingBar_ || draggingSlider_ || draggingOutlineSlider_ || draggingWmAngle_ || draggingWmOpacity_ || isPointOnBars(screenPt)) return;
+    if (!clickThrough_ && (drawing_ || movingItem_ || resizingTextItem_ || textSelecting_ || textDraggingBox_ || textResizingBox_ || distEditing_ || wmEditing_ || angleWaitingSecondArm_ || angleDragHandle_ >= 0)) return;
+
+    const ULONGLONG nowMs = GetTickCount64();
+    const D2D1_POINT_2F pt{
+        static_cast<float>(screenPt.x - virtualBounds_.left),
+        static_cast<float>(screenPt.y - virtualBounds_.top)
+    };
+
+    bool startNew = laserStrokes_.empty() || laserStrokes_.back().pts.empty();
+    if (!startNew) {
+        const auto& last = laserStrokes_.back().pts.back();
+        const float dist = std::hypot(pt.x - last.pt.x, pt.y - last.pt.y);
+        if (dist < 1.5f * dpi_) return;
+        if (nowMs - last.tickMs > 180 || dist > 260.0f * dpi_) {
+            startNew = true;
+        }
+    }
+
+    if (startNew) {
+        LaserStroke ls;
+        ls.colorRgb = laserColor_;
+        ls.width = laserWidth_;
+        ls.pts.push_back(LaserPoint{ pt, nowMs });
+        laserStrokes_.push_back(std::move(ls));
+        if (laserStrokes_.size() > 12) laserStrokes_.erase(laserStrokes_.begin());
+    } else {
+        auto& pts = laserStrokes_.back().pts;
+        pts.push_back(LaserPoint{ pt, nowMs });
+        if (pts.size() > 260) pts.erase(pts.begin());
+    }
+    dirty_ = true;
+    if (barHwnd_ && !laserRenderPending_) {
+        laserRenderPending_ = true;
+        PostMessageW(barHwnd_, WM_APP_LASER_UPDATE, 0, 0);
+    }
 }
 
 void PresenterSession::pushRipple(POINT screenPt, bool rightBtn) {
@@ -2937,7 +5148,7 @@ void PresenterSession::pushRipple(POINT screenPt, bool rightBtn) {
 }
 
 void PresenterSession::pushKeyOsd(DWORD vkCode) {
-    if (!active_ || !showKeyOsd_ || textEditing_) return;
+    if (!active_ || !showKeyOsd_ || textEditing_ || wmEditing_) return;
     if (vkCode == VK_CONTROL || vkCode == VK_LCONTROL || vkCode == VK_RCONTROL ||
         vkCode == VK_SHIFT || vkCode == VK_LSHIFT || vkCode == VK_RSHIFT ||
         vkCode == VK_MENU || vkCode == VK_LMENU || vkCode == VK_RMENU ||
@@ -2960,9 +5171,27 @@ void PresenterSession::pushKeyOsd(DWORD vkCode) {
 
 LRESULT CALLBACK PresenterSession::mouseHookProc(int nCode, WPARAM wp, LPARAM lp) {
     if (nCode == HC_ACTION && gActivePresenter && gActivePresenter->active_) {
-        if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN) {
+        if (gActivePresenter->passHookActive_ && gActivePresenter->passHotkey_.hasMouse() && gActivePresenter->barHwnd_) {
+            bool block = false;
+            int hit = gActivePresenter->passMatcher_.onMouseEvent(wp, &gActivePresenter->passHotkey_, 1, block);
+            if (hit == 0) {
+                PostMessageW(gActivePresenter->barHwnd_, WM_HOTKEY, kHkPresPass, 0);
+            }
+            if (block) return 1;
+        }
+        if (wp == WM_MOUSEMOVE) {
+            if (gActivePresenter->showLaser_) {
+                const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
+                gActivePresenter->pushLaserPoint(ms->pt);
+            }
+        } else if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN) {
             const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
             gActivePresenter->pushRipple(ms->pt, wp == WM_RBUTTONDOWN);
+            // 穿透模式下点击底层桌面窗口时，自动收起激光笔调色条，避免遮挡演示内容
+            if (wp == WM_LBUTTONDOWN && gActivePresenter->clickThrough_ && gActivePresenter->laserPropActive_ &&
+                !gActivePresenter->inModalDialog_ && !gActivePresenter->isPointOnBars(ms->pt) && gActivePresenter->barHwnd_) {
+                PostMessageW(gActivePresenter->barHwnd_, WM_APP_HIDE_LASER_PROP, 0, 0);
+            }
         }
     }
     return CallNextHookEx(nullptr, nCode, wp, lp);
@@ -2970,8 +5199,16 @@ LRESULT CALLBACK PresenterSession::mouseHookProc(int nCode, WPARAM wp, LPARAM lp
 
 LRESULT CALLBACK PresenterSession::keyHookProc(int nCode, WPARAM wp, LPARAM lp) {
     if (nCode == HC_ACTION && gActivePresenter && gActivePresenter->active_) {
+        const auto* ks = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+        if (gActivePresenter->passHookActive_ && gActivePresenter->barHwnd_) {
+            bool block = false;
+            int hit = gActivePresenter->passMatcher_.onKeyEvent(wp, ks->vkCode, &gActivePresenter->passHotkey_, 1, block);
+            if (hit == 0) {
+                PostMessageW(gActivePresenter->barHwnd_, WM_HOTKEY, kHkPresPass, 0);
+            }
+            if (block) return 1;
+        }
         if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
-            const auto* ks = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
             gActivePresenter->pushKeyOsd(ks->vkCode);
         }
     }
@@ -3057,6 +5294,18 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             POINT sp{};
             GetCursorPos(&sp);
             POINT lpPt{ sp.x - virtualBounds_.left, sp.y - virtualBounds_.top };
+            if (distEditing_ && !distEditInBar_ && distEditIdx_ >= 0 &&
+                distEditIdx_ < static_cast<int>(items_.size()) &&
+                items_[distEditIdx_].tool == Tool::Distance) {
+                const auto& it = items_[distEditIdx_];
+                const float sw = it.width * dpi_;
+                std::wstring lbl = distEditBuf_ + L" " + distanceUnitLabel(it.distUnit);
+                D2D1_RECT_F rc = AnnotationDocument::distanceLabelRect(it.start, it.end, sw, lbl, dpi_);
+                if (distEditSelecting_ || (lpPt.x >= rc.left && lpPt.x <= rc.right && lpPt.y >= rc.top && lpPt.y <= rc.bottom)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                    return TRUE;
+                }
+            }
             if (textEditing_) {
                 D2D1_RECT_F tb{}, outer{};
                 measureActiveTextBounds(tb, outer);
@@ -3074,6 +5323,16 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 return TRUE;
             }
             if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+                items_[selectedItem_].tool == Tool::Angle) {
+                const auto& a = items_[selectedItem_];
+                for (D2D1_POINT_2F hp : { a.start, a.end, a.angleEnd }) {
+                    if (std::hypot(lpPt.x - hp.x, lpPt.y - hp.y) <= 10.0f * dpi_) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
+            }
+            if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
                 items_[selectedItem_].tool == Tool::Text) {
                 D2D1_RECT_F b = boundsOfItem(items_[selectedItem_]);
                 float pad = 4.0f * dpi_;
@@ -3082,25 +5341,74 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     return TRUE;
                 }
             }
-            if (movingItem_ || (tool_ != Tool::Laser && tool_ != Tool::Spotlight && hoverItem_ >= 0)) {
+            if (movingItem_) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return TRUE;
+            }
+            if (tool_ != Tool::Spotlight && hoverItem_ >= 0) {
+                SetCursor(LoadCursorW(nullptr, hoverItem_ == selectedItem_ ? IDC_SIZEALL : IDC_HAND));
                 return TRUE;
             }
             if (tool_ == Tool::Text) {
                 SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
                 return TRUE;
             }
-            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            SetCursor(LoadCursorW(nullptr, (tool_ == Tool::None || tool_ == Tool::Watermark) ? IDC_ARROW : IDC_CROSS));
             return TRUE;
         }
         break;
 
     case WM_IME_STARTCOMPOSITION:
-        updateImePos();
+        if (wmEditing_) updateWmImePos();
+        else updateImePos();
+        break;
+
+    case WM_IME_COMPOSITION:
+        if (wmEditing_) {
+            if (lp & GCS_COMPSTR) {
+                if (HIMC himc = ImmGetContext(hwnd)) {
+                    LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
+                    if (bytes > 0) {
+                        wmImeComp_.resize(static_cast<size_t>(bytes) / sizeof(wchar_t));
+                        ImmGetCompositionStringW(himc, GCS_COMPSTR, wmImeComp_.data(), static_cast<DWORD>(bytes));
+                    } else {
+                        wmImeComp_.clear();
+                    }
+                    ImmReleaseContext(hwnd, himc);
+                }
+                if (subBarHwnd_ && IsWindowVisible(subBarHwnd_)) InvalidateRect(subBarHwnd_, nullptr, FALSE);
+            }
+            if (lp & GCS_RESULTSTR) {
+                wmImeComp_.clear();
+            }
+        }
+        break;
+
+    case WM_IME_ENDCOMPOSITION:
+        if (wmEditing_) {
+            wmImeComp_.clear();
+            if (subBarHwnd_ && IsWindowVisible(subBarHwnd_)) InvalidateRect(subBarHwnd_, nullptr, FALSE);
+        }
         break;
 
     case WM_LBUTTONDBLCLK: {
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (distEditing_ && !distEditInBar_ && distEditIdx_ >= 0 &&
+            distEditIdx_ < static_cast<int>(items_.size()) &&
+            items_[distEditIdx_].tool == Tool::Distance) {
+            const auto& it = items_[distEditIdx_];
+            const float sw = it.width * dpi_;
+            std::wstring lbl = distEditBuf_ + L" " + distanceUnitLabel(it.distUnit);
+            D2D1_RECT_F rc = AnnotationDocument::distanceLabelRect(it.start, it.end, sw, lbl, dpi_);
+            if (pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom) {
+                distEditAnchor_ = 0;
+                distEditCaret_ = distEditBuf_.size();
+                distBlinkBase_ = GetTickCount64();
+                dirty_ = true;
+                renderCanvas();
+                return 0;
+            }
+        }
         if (textEditing_) {
             D2D1_RECT_F tb{}, outer{};
             measureActiveTextBounds(tb, outer);
@@ -3126,10 +5434,30 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (barHwnd_) InvalidateRect(barHwnd_, nullptr, FALSE);
             return 0;
         }
+        int hitAny = hitTestItem(pt);
+        if (hitAny >= 0 && items_[hitAny].tool == Tool::Distance) {
+            beginDistEdit(hitAny, false);
+            return 0;
+        }
         return 0;
     }
 
     case WM_RBUTTONUP:
+        if (angleWaitingSecondArm_) {
+            angleWaitingSecondArm_ = false;
+            draftItem_ = PresItem{};
+            dirty_ = true;
+            renderCanvas();
+            return 0;
+        }
+        if (wmEditing_) {
+            commitWmTextEdit(true);
+            return 0;
+        }
+        if (distEditing_) {
+            commitDistEdit(true);
+            return 0;
+        }
         if (textEditing_) {
             commitTextEdit(true);
             return 0;
@@ -3147,6 +5475,36 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         cursorLocal_ = pt;
         if (GetFocus() != hwnd) SetFocus(hwnd);
+        if (wmEditing_) {
+            commitWmTextEdit(true);
+            return 0;
+        }
+        if (distEditing_) {
+            if (!distEditInBar_ && distEditIdx_ >= 0 && distEditIdx_ < static_cast<int>(items_.size()) &&
+                items_[distEditIdx_].tool == Tool::Distance) {
+                const auto& it = items_[distEditIdx_];
+                const float sw = it.width * dpi_;
+                std::wstring lbl = distEditBuf_ + L" " + distanceUnitLabel(it.distUnit);
+                D2D1_RECT_F rc = AnnotationDocument::distanceLabelRect(it.start, it.end, sw, lbl, dpi_);
+                if (pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom) {
+                    size_t pos = AnnotationDocument::hitTestDistanceInlineCaret(
+                        it.start, it.end, sw, it.distUnit, distEditBuf_,
+                        D2D1::Point2F((float)pt.x, (float)pt.y), dpi_);
+                    distEditCaret_ = pos;
+                    if (!(GetKeyState(VK_SHIFT) & 0x8000)) {
+                        distEditAnchor_ = pos;
+                    }
+                    distEditSelecting_ = true;
+                    SetCapture(hwnd);
+                    distBlinkBase_ = GetTickCount64();
+                    dirty_ = true;
+                    renderCanvas();
+                    return 0;
+                }
+            }
+            commitDistEdit(true);
+            return 0;
+        }
         if (textEditing_) {
             D2D1_RECT_F tb{}, outer{};
             measureActiveTextBounds(tb, outer);
@@ -3190,6 +5548,53 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
 
+        // 角度两步绘制第 2 步：单击确定第二条边完成绘制
+        if (angleWaitingSecondArm_ && draftItem_.tool == Tool::Angle) {
+            float ex = static_cast<float>(pt.x);
+            float ey = static_cast<float>(pt.y);
+            if (GetKeyState(VK_SHIFT) & 0x8000) {
+                float ddx = ex - draftItem_.start.x;
+                float ddy = ey - draftItem_.start.y;
+                float len = std::hypot(ddx, ddy);
+                if (len > 1.0f) {
+                    constexpr float kPi12 = 0.2617993878f;
+                    float baseA = std::atan2(draftItem_.end.y - draftItem_.start.y, draftItem_.end.x - draftItem_.start.x);
+                    float snapped = baseA + std::round((std::atan2(ddy, ddx) - baseA) / kPi12) * kPi12;
+                    ex = draftItem_.start.x + std::cos(snapped) * len;
+                    ey = draftItem_.start.y + std::sin(snapped) * len;
+                }
+            }
+            draftItem_.angleEnd = D2D1::Point2F(ex, ey);
+            if (std::hypot(draftItem_.angleEnd.x - draftItem_.start.x, draftItem_.angleEnd.y - draftItem_.start.y) >= 4.0f) {
+                pushUndo();
+                items_.push_back(std::move(draftItem_));
+            }
+            angleWaitingSecondArm_ = false;
+            draftItem_ = PresItem{};
+            selectedItem_ = -1;
+            hoverItem_ = -1;
+            layoutSubBar();
+            dirty_ = true;
+            renderCanvas();
+            if (barHwnd_) InvalidateRect(barHwnd_, nullptr, FALSE);
+            return 0;
+        }
+
+        // 检测是否点中已选中角度图元的 3 个圆点端点手柄（直接拖拽微调顶点/任意一边）
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+            items_[selectedItem_].tool == Tool::Angle) {
+            const auto& a = items_[selectedItem_];
+            D2D1_POINT_2F pts[3] = { a.start, a.end, a.angleEnd };
+            for (int k = 0; k < 3; ++k) {
+                if (std::hypot(pt.x - pts[k].x, pt.y - pts[k].y) <= 10.0f * dpi_) {
+                    angleDragHandle_ = k;
+                    itemDragUndoPushed_ = false;
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
+        }
+
         // 检测是否点中已选中文字图元的右下角缩放圆点手柄（直接拖拽调字号）
         if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
             items_[selectedItem_].tool == Tool::Text) {
@@ -3206,29 +5611,38 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
         }
 
-        // 非激光笔/非聚光灯/非涂抹打码模式下：点中已有图元直接选中/拖动/Delete 删除
-        const bool paintingMaskNow = (tool_ == Tool::Mosaic || tool_ == Tool::Blur) && maskBrushMode_;
-        if (!paintingMaskNow && tool_ != Tool::Laser && tool_ != Tool::Spotlight) {
+        // 非聚光灯/非涂抹打码模式下：已选中图元直接拖动；未选中图元进入待判定（单击才选中出蓝框，直接拖拽则按当前工具新建标注）
+        const bool paintingMaskNow = (tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase) && maskBrushMode_;
+        if (!paintingMaskNow && tool_ != Tool::Spotlight) {
             int hit = hitTestItem(pt);
             if (hit >= 0) {
-                selectedItem_ = hit;
-                if (items_[hit].tool == Tool::Magnifier || items_[hit].tool == Tool::Mosaic || items_[hit].tool == Tool::Blur) {
-                    ensureDesktopSnap();
+                if (hit == selectedItem_) {
+                    if (items_[hit].tool == Tool::Magnifier || items_[hit].tool == Tool::Mosaic ||
+                        items_[hit].tool == Tool::Blur || items_[hit].tool == Tool::SmartErase) {
+                        ensureDesktopSnap();
+                    }
+                    itemDragLast_ = pt;
+                    itemDragUndoPushed_ = false;
+                    movingItem_ = true;
+                    SetCapture(hwnd);
+                    dirty_ = true;
+                    renderCanvas();
+                    return 0;
                 }
-                itemDragLast_ = pt;
-                itemDragUndoPushed_ = false;
-                movingItem_ = true;
+                pendingSelect_ = true;
+                pendingSelectIdx_ = hit;
+                pendingPressPt_ = pt;
                 SetCapture(hwnd);
-                layoutSubBar();
-                dirty_ = true;
-                renderCanvas();
                 return 0;
             }
         }
 
-        if (selectedItem_ >= 0) {
+        if (selectedItem_ >= 0 || laserPropActive_) {
             selectedItem_ = -1;
+            laserPropActive_ = false;
             layoutSubBar();
+            dirty_ = true;
+            renderCanvas();
         }
 
         if (tool_ == Tool::Text) {
@@ -3245,33 +5659,39 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             st.start = D2D1::Point2F((float)pt.x, (float)pt.y);
             st.end = st.start;
             items_.push_back(std::move(st));
-            selectedItem_ = static_cast<int>(items_.size()) - 1;
+            selectedItem_ = -1;
+            hoverItem_ = -1;
             layoutSubBar();
             dirty_ = true;
             renderCanvas();
             if (barHwnd_) InvalidateRect(barHwnd_, nullptr, FALSE);
             return 0;
         }
-        if (tool_ == Tool::Laser) {
-            drawing_ = true;
-            laserTrail_.push_back(LaserPoint{ D2D1::Point2F((float)pt.x, (float)pt.y), GetTickCount64() });
-            SetCapture(hwnd);
-            dirty_ = true;
-            renderCanvas();
-        } else if (tool_ != Tool::Spotlight) {
-            if (tool_ == Tool::Magnifier || tool_ == Tool::Mosaic || tool_ == Tool::Blur) {
+        if (tool_ != Tool::None && tool_ != Tool::Spotlight && tool_ != Tool::Watermark) {
+            if (tool_ == Tool::Magnifier || tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase) {
                 ensureDesktopSnap();
             }
             drawing_ = true;
+            shiftLineActive_ = false;
+            shiftAnchorIdx_ = 0;
             draftItem_ = PresItem{};
             draftItem_.tool = tool_;
             draftItem_.colorRgb = activeColor_;
             draftItem_.width = activeStrokeW_;
             draftItem_.zoom = activeZoom_;
+            draftItem_.magnifierRect = magnifierRectMode_;
+            draftItem_.distUnit = activeDistUnit_;
+            draftItem_.distDecimals = activeDistDecimals_;
+            draftItem_.distHasCustom = activeDistHasCustom_;
+            draftItem_.distCustomValue = activeDistCustomVal_;
+            draftItem_.angleRange = activeAngleRange_;
+            draftItem_.angleUnit = activeAngleUnit_;
+            draftItem_.angleDecimals = activeAngleDecimals_;
             draftItem_.start = D2D1::Point2F((float)pt.x, (float)pt.y);
             draftItem_.end = draftItem_.start;
+            draftItem_.angleEnd = draftItem_.start;
             if (tool_ == Tool::Pen || tool_ == Tool::Highlighter ||
-                ((tool_ == Tool::Mosaic || tool_ == Tool::Blur) && maskBrushMode_)) {
+                ((tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase) && maskBrushMode_)) {
                 draftItem_.pts.push_back(draftItem_.start);
                 if (tool_ == Tool::Mosaic || tool_ == Tool::Blur) {
                     buildMaskPatch(draftItem_);
@@ -3279,7 +5699,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             SetCapture(hwnd);
             dirty_ = true;
-            if (tool_ == Tool::Mosaic || tool_ == Tool::Blur) {
+            if (tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase) {
                 renderCanvas();
             }
         }
@@ -3298,6 +5718,71 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 dirty_ = true;
                 renderCanvas();
             }
+            return 0;
+        }
+        if (distEditSelecting_ && distEditing_ && !distEditInBar_ && distEditIdx_ >= 0 &&
+            distEditIdx_ < static_cast<int>(items_.size()) &&
+            items_[distEditIdx_].tool == Tool::Distance) {
+            const auto& it = items_[distEditIdx_];
+            const float sw = it.width * dpi_;
+            size_t np = AnnotationDocument::hitTestDistanceInlineCaret(
+                it.start, it.end, sw, it.distUnit, distEditBuf_,
+                D2D1::Point2F((float)pt.x, (float)pt.y), dpi_);
+            if (np != distEditCaret_) {
+                distEditCaret_ = np;
+                distBlinkBase_ = GetTickCount64();
+                dirty_ = true;
+                renderCanvas();
+            }
+            return 0;
+        }
+        if (angleDragHandle_ >= 0 && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+            items_[selectedItem_].tool == Tool::Angle) {
+            auto& a = items_[selectedItem_];
+            if (!itemDragUndoPushed_) {
+                pushUndo();
+                itemDragUndoPushed_ = true;
+            }
+            float ex = static_cast<float>(pt.x);
+            float ey = static_cast<float>(pt.y);
+            if ((GetKeyState(VK_SHIFT) & 0x8000) && (angleDragHandle_ == 1 || angleDragHandle_ == 2)) {
+                float ddx = ex - a.start.x;
+                float ddy = ey - a.start.y;
+                float len = std::hypot(ddx, ddy);
+                if (len > 1.0f) {
+                    constexpr float kPi12 = 0.2617993878f;
+                    D2D1_POINT_2F refArm = (angleDragHandle_ == 1) ? a.angleEnd : a.end;
+                    float baseA = std::atan2(refArm.y - a.start.y, refArm.x - a.start.x);
+                    float snapped = baseA + std::round((std::atan2(ddy, ddx) - baseA) / kPi12) * kPi12;
+                    ex = a.start.x + std::cos(snapped) * len;
+                    ey = a.start.y + std::sin(snapped) * len;
+                }
+            }
+            if (angleDragHandle_ == 0) a.start = D2D1::Point2F(ex, ey);
+            else if (angleDragHandle_ == 1) a.end = D2D1::Point2F(ex, ey);
+            else if (angleDragHandle_ == 2) a.angleEnd = D2D1::Point2F(ex, ey);
+            dirty_ = true;
+            renderCanvas();
+            return 0;
+        }
+        if (angleWaitingSecondArm_ && draftItem_.tool == Tool::Angle) {
+            float ex = static_cast<float>(pt.x);
+            float ey = static_cast<float>(pt.y);
+            if (GetKeyState(VK_SHIFT) & 0x8000) {
+                float ddx = ex - draftItem_.start.x;
+                float ddy = ey - draftItem_.start.y;
+                float len = std::hypot(ddx, ddy);
+                if (len > 1.0f) {
+                    constexpr float kPi12 = 0.2617993878f;
+                    float baseA = std::atan2(draftItem_.end.y - draftItem_.start.y, draftItem_.end.x - draftItem_.start.x);
+                    float snapped = baseA + std::round((std::atan2(ddy, ddx) - baseA) / kPi12) * kPi12;
+                    ex = draftItem_.start.x + std::cos(snapped) * len;
+                    ey = draftItem_.start.y + std::sin(snapped) * len;
+                }
+            }
+            draftItem_.angleEnd = D2D1::Point2F(ex, ey);
+            dirty_ = true;
+            renderCanvas();
             return 0;
         }
         if (textSelecting_ && textEditing_) {
@@ -3336,6 +5821,87 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             return 0;
         }
+        if (pendingSelect_) {
+            float moved = std::hypot(static_cast<float>(pt.x - pendingPressPt_.x),
+                                     static_cast<float>(pt.y - pendingPressPt_.y));
+            if (moved >= 5.0f * dpi_) {
+                if (tool_ == Tool::None || tool_ == Tool::Watermark) {
+                    // 无激活标注工具或水印满铺模式：拖拽即选中并移动该图元（与截图模式一致）
+                    pendingSelect_ = false;
+                    if (pendingSelectIdx_ >= 0 && pendingSelectIdx_ < static_cast<int>(items_.size())) {
+                        selectedItem_ = pendingSelectIdx_;
+                        hoverItem_ = selectedItem_;
+                        if (items_[selectedItem_].tool == Tool::Magnifier ||
+                            items_[selectedItem_].tool == Tool::Mosaic ||
+                            items_[selectedItem_].tool == Tool::Blur ||
+                            items_[selectedItem_].tool == Tool::SmartErase) {
+                            ensureDesktopSnap();
+                        }
+                        pushUndo();
+                        itemDragUndoPushed_ = true;
+                        moveItem(selectedItem_, static_cast<float>(pt.x - pendingPressPt_.x),
+                                 static_cast<float>(pt.y - pendingPressPt_.y));
+                        itemDragLast_ = pt;
+                        movingItem_ = true;
+                        layoutSubBar();
+                        SendMessageW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+                        dirty_ = true;
+                        renderCanvas();
+                    }
+                    pendingSelectIdx_ = -1;
+                } else if (tool_ != Tool::Text && tool_ != Tool::Step && tool_ != Tool::Spotlight) {
+                    // 未选中旧图元时直接按下拖拽：转为新建当前工具标注，避免误拖旧元素
+                    pendingSelect_ = false;
+                    pendingSelectIdx_ = -1;
+                    selectedItem_ = -1;
+                    hoverItem_ = -1;
+                    laserPropActive_ = false;
+                    layoutSubBar();
+                    if (tool_ == Tool::Magnifier || tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase) {
+                        ensureDesktopSnap();
+                    }
+                    drawing_ = true;
+                    shiftLineActive_ = false;
+                    shiftAnchorIdx_ = 0;
+                    draftItem_ = PresItem{};
+                    draftItem_.tool = tool_;
+                    draftItem_.colorRgb = activeColor_;
+                    draftItem_.width = activeStrokeW_;
+                    draftItem_.zoom = activeZoom_;
+            draftItem_.magnifierRect = magnifierRectMode_;
+            draftItem_.distUnit = activeDistUnit_;
+            draftItem_.distDecimals = activeDistDecimals_;
+            draftItem_.distHasCustom = activeDistHasCustom_;
+            draftItem_.distCustomValue = activeDistCustomVal_;
+            draftItem_.angleRange = activeAngleRange_;
+            draftItem_.angleUnit = activeAngleUnit_;
+            draftItem_.angleDecimals = activeAngleDecimals_;
+                    draftItem_.start = D2D1::Point2F(static_cast<float>(pendingPressPt_.x), static_cast<float>(pendingPressPt_.y));
+                    float initEx = static_cast<float>(pt.x);
+                    float initEy = static_cast<float>(pt.y);
+                    const bool shiftDownNow = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    if (tool_ == Tool::Pen || tool_ == Tool::Highlighter ||
+                        ((tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase) && maskBrushMode_)) {
+                        draftItem_.pts.push_back(draftItem_.start);
+                        if (shiftDownNow) {
+                            shiftLineActive_ = true;
+                            shiftAnchorIdx_ = 0;
+                        }
+                        draftItem_.end = D2D1::Point2F(initEx, initEy);
+                        draftItem_.pts.push_back(draftItem_.end);
+                        if (tool_ == Tool::Mosaic || tool_ == Tool::Blur) {
+                            buildMaskPatch(draftItem_);
+                        }
+                    } else {
+                        draftItem_.end = D2D1::Point2F(initEx, initEy);
+                    }
+                    SendMessageW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+                    dirty_ = true;
+                    renderCanvas();
+                }
+            }
+            return 0;
+        }
         if (movingItem_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size())) {
             int dx = pt.x - itemDragLast_.x;
             int dy = pt.y - itemDragLast_.y;
@@ -3357,16 +5923,32 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (drawing_) {
             float ex = static_cast<float>(pt.x);
             float ey = static_cast<float>(pt.y);
-            if (tool_ == Tool::Laser) {
-                laserTrail_.push_back(LaserPoint{ D2D1::Point2F(ex, ey), GetTickCount64() });
-                if (laserTrail_.size() > 160) laserTrail_.erase(laserTrail_.begin());
-                dirty_ = true;
-            } else if (tool_ == Tool::Pen || tool_ == Tool::Highlighter ||
-                       ((tool_ == Tool::Mosaic || tool_ == Tool::Blur) && !draftItem_.pts.empty())) {
-                D2D1_POINT_2F p{ ex, ey };
-                if (draftItem_.pts.empty() ||
-                    std::hypot(p.x - draftItem_.pts.back().x, p.y - draftItem_.pts.back().y) >= 2.0f) {
-                    draftItem_.pts.push_back(p);
+            if (tool_ == Tool::Pen || tool_ == Tool::Highlighter ||
+                ((tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase) && !draftItem_.pts.empty())) {
+                const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                bool updated = false;
+                if (shiftDown && !draftItem_.pts.empty()) {
+                    if (!shiftLineActive_) {
+                        shiftLineActive_ = true;
+                        shiftAnchorIdx_ = draftItem_.pts.size() - 1;
+                    }
+                    // 按住 Shift：从锚点到当前鼠标位置拉出 360° 任意角度笔直直线
+                    D2D1_POINT_2F endPt{ ex, ey };
+                    draftItem_.end = endPt;
+                    draftItem_.pts.resize(shiftAnchorIdx_ + 1);
+                    draftItem_.pts.push_back(endPt);
+                    updated = true;
+                } else {
+                    shiftLineActive_ = false;
+                    D2D1_POINT_2F p{ ex, ey };
+                    if (draftItem_.pts.empty() ||
+                        std::hypot(p.x - draftItem_.pts.back().x, p.y - draftItem_.pts.back().y) >= 2.0f) {
+                        draftItem_.end = p;
+                        draftItem_.pts.push_back(p);
+                        updated = true;
+                    }
+                }
+                if (updated) {
                     dirty_ = true;
                     if (tool_ == Tool::Mosaic || tool_ == Tool::Blur) {
                         ULONGLONG nowMs = GetTickCount64();
@@ -3375,17 +5957,26 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                             buildMaskPatch(draftItem_);
                             renderCanvas();
                         }
+                    } else if (tool_ == Tool::SmartErase || useGpuCanvas_) {
+                        const ULONGLONG minInterval = useGpuCanvas_ ? 6 : 12;
+                        ULONGLONG nowMs = GetTickCount64();
+                        if (nowMs - lastDragRenderMs_ >= minInterval) {
+                            lastDragRenderMs_ = nowMs;
+                            renderCanvas();
+                        }
                     }
                 }
             } else {
                 if (GetKeyState(VK_SHIFT) & 0x8000) {
                     float ddx = ex - draftItem_.start.x;
                     float ddy = ey - draftItem_.start.y;
-                    if (tool_ == Tool::Rect || tool_ == Tool::Ellipse) {
+                    if (tool_ == Tool::Rect || tool_ == Tool::Ellipse || tool_ == Tool::Triangle ||
+                        (tool_ == Tool::Magnifier && draftItem_.magnifierRect)) {
                         float side = std::max(std::abs(ddx), std::abs(ddy));
                         ex = draftItem_.start.x + (ddx >= 0 ? side : -side);
                         ey = draftItem_.start.y + (ddy >= 0 ? side : -side);
-                    } else if (tool_ == Tool::Line || tool_ == Tool::Arrow) {
+                    } else if (tool_ == Tool::Line || tool_ == Tool::Arrow || tool_ == Tool::Distance ||
+                               tool_ == Tool::Angle) {
                         float len = std::hypot(ddx, ddy);
                         if (len > 1.0f) {
                             constexpr float kPi4 = 0.78539816f;
@@ -3404,7 +5995,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                         buildMaskPatch(draftItem_);
                         renderCanvas();
                     }
-                } else if (tool_ == Tool::Magnifier || useGpuCanvas_) {
+                } else if (tool_ == Tool::Magnifier || tool_ == Tool::SmartErase || useGpuCanvas_) {
                     const ULONGLONG minInterval = useGpuCanvas_ ? 6 : 12;
                     ULONGLONG nowMs = GetTickCount64();
                     if (nowMs - lastDragRenderMs_ >= minInterval) {
@@ -3413,21 +6004,37 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     }
                 }
             }
-        } else if (tool_ == Tool::Spotlight || ((tool_ == Tool::Mosaic || tool_ == Tool::Blur) && maskBrushMode_)) {
+        } else if (tool_ == Tool::Spotlight || ((tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase) && maskBrushMode_)) {
             hoverItem_ = -1;
             dirty_ = true;
-        } else if (!textEditing_ && tool_ != Tool::Laser) {
+        } else if (!textEditing_) {
+            int prevHover = hoverItem_;
             hoverItem_ = hitTestItem(pt);
+            if (hoverItem_ != prevHover) {
+                SendMessageW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd),
+                             MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+            }
         } else {
             hoverItem_ = -1;
         }
         return 0;
     }
     case WM_LBUTTONUP:
+        if (distEditSelecting_) {
+            distEditSelecting_ = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
         if (textSelecting_ || textDraggingBox_ || textResizingBox_) {
             textSelecting_ = false;
             textDraggingBox_ = false;
             textResizingBox_ = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
+        if (angleDragHandle_ >= 0) {
+            angleDragHandle_ = -1;
+            itemDragUndoPushed_ = false;
             if (GetCapture() == hwnd) ReleaseCapture();
             return 0;
         }
@@ -3437,13 +6044,27 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (GetCapture() == hwnd) ReleaseCapture();
             return 0;
         }
+        if (pendingSelect_) {
+            pendingSelect_ = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (pendingSelectIdx_ >= 0 && pendingSelectIdx_ < static_cast<int>(items_.size())) {
+                selectedItem_ = pendingSelectIdx_;
+                hoverItem_ = selectedItem_;
+                layoutSubBar();
+                dirty_ = true;
+                renderCanvas();
+                SendMessageW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+            }
+            pendingSelectIdx_ = -1;
+            return 0;
+        }
         if (movingItem_) {
             movingItem_ = false;
             if (GetCapture() == hwnd) ReleaseCapture();
-            // 若拖动的是马赛克/模糊块，松手时按新位置刷新局部遮挡像素（放大镜直接走整屏缓存零闪烁实时渲染）
+            // 若拖动的是马赛克/模糊/智能橡皮擦块，松手时按新位置刷新局部遮挡像素（放大镜直接走整屏缓存零闪烁实时渲染）
             if (itemDragUndoPushed_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size())) {
                 auto& it = items_[selectedItem_];
-                if (it.tool == Tool::Mosaic || it.tool == Tool::Blur) {
+                if (it.tool == Tool::Mosaic || it.tool == Tool::Blur || it.tool == Tool::SmartErase) {
                     buildMaskPatch(it);
                 }
             }
@@ -3454,36 +6075,59 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
         if (drawing_) {
             drawing_ = false;
+            shiftLineActive_ = false;
+            shiftAnchorIdx_ = 0;
             if (GetCapture() == hwnd) ReleaseCapture();
-            if (draftItem_.tool != Tool::Laser && draftItem_.tool != Tool::Spotlight) {
+            if (draftItem_.tool == Tool::Angle) {
+                float span = std::hypot(draftItem_.end.x - draftItem_.start.x, draftItem_.end.y - draftItem_.start.y);
+                if (span >= 6.0f * dpi_) {
+                    angleWaitingSecondArm_ = true;
+                    draftItem_.angleEnd = draftItem_.end;
+                } else {
+                    angleWaitingSecondArm_ = false;
+                    draftItem_ = PresItem{};
+                }
+                dirty_ = true;
+                renderCanvas();
+                return 0;
+            }
+            if (draftItem_.tool != Tool::Spotlight) {
                 float span = std::hypot(draftItem_.end.x - draftItem_.start.x, draftItem_.end.y - draftItem_.start.y);
                 if (draftItem_.tool == Tool::Magnifier && span < 8.0f * dpi_) {
-                    const float defR = 58.0f * dpi_;
                     D2D1_POINT_2F c = draftItem_.start;
-                    draftItem_.start = D2D1::Point2F(c.x - defR, c.y - defR);
-                    draftItem_.end   = D2D1::Point2F(c.x + defR, c.y + defR);
-                    span = defR * 2.0f;
+                    if (draftItem_.magnifierRect) {
+                        draftItem_.start = D2D1::Point2F(c.x - 75.0f * dpi_, c.y - 45.0f * dpi_);
+                        draftItem_.end   = D2D1::Point2F(c.x + 75.0f * dpi_, c.y + 45.0f * dpi_);
+                        span = 150.0f * dpi_;
+                    } else {
+                        const float defR = 58.0f * dpi_;
+                        draftItem_.start = D2D1::Point2F(c.x - defR, c.y - defR);
+                        draftItem_.end   = D2D1::Point2F(c.x + defR, c.y + defR);
+                        span = defR * 2.0f;
+                    }
                 }
-                const bool isMaskBrush = (draftItem_.tool == Tool::Mosaic || draftItem_.tool == Tool::Blur) &&
+                const bool isMaskBrush = (draftItem_.tool == Tool::Mosaic || draftItem_.tool == Tool::Blur || draftItem_.tool == Tool::SmartErase) &&
                                          !draftItem_.pts.empty();
                 bool valid = (draftItem_.tool == Tool::Pen || draftItem_.tool == Tool::Highlighter)
                            ? (draftItem_.pts.size() >= 2)
                            : (isMaskBrush ? true : (span >= 4.0f));
                 if (valid) {
-                    const bool needPatch = (draftItem_.tool == Tool::Mosaic || draftItem_.tool == Tool::Blur);
+                    const bool needPatch = (draftItem_.tool == Tool::Mosaic || draftItem_.tool == Tool::Blur || draftItem_.tool == Tool::SmartErase);
                     if (needPatch) {
                         buildMaskPatch(draftItem_);
                     }
                     if (!needPatch || !draftItem_.maskImg.empty()) {
                         pushUndo();
                         items_.push_back(std::move(draftItem_));
-                        selectedItem_ = static_cast<int>(items_.size()) - 1;
+                        selectedItem_ = -1;
+                        hoverItem_ = -1;
                         layoutSubBar();
                         if (barHwnd_) InvalidateRect(barHwnd_, nullptr, FALSE);
                     }
                 }
             }
             draftItem_ = PresItem{};
+            SendMessageW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
             dirty_ = true;
             renderCanvas();
         }
@@ -3493,6 +6137,14 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
         if (tool_ == Tool::Spotlight) {
             spotlightRadius_ = std::clamp(spotlightRadius_ + (delta > 0 ? 18.0f : -18.0f), 70.0f, 380.0f);
+            dirty_ = true;
+            renderCanvas();
+            if (subBarHwnd_) InvalidateRect(subBarHwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (!textEditing_ && selectedItem_ < 0 && tool_ == Tool::Watermark) {
+            activeWmFontSize_ = std::clamp(activeWmFontSize_ + (delta > 0 ? 2.0f : -2.0f), 12.0f, 96.0f);
+            syncWatermarkToItems(true);
             dirty_ = true;
             renderCanvas();
             if (subBarHwnd_) InvalidateRect(subBarHwnd_, nullptr, FALSE);
@@ -3533,6 +6185,14 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     }
 
     case WM_CHAR:
+        if (wmEditing_) {
+            handleWmEditChar(static_cast<wchar_t>(wp));
+            return 0;
+        }
+        if (distEditing_) {
+            handleDistEditChar(static_cast<wchar_t>(wp));
+            return 0;
+        }
         if (textEditing_) {
             wchar_t ch = static_cast<wchar_t>(wp);
             if (ch == VK_BACK) {
@@ -3572,6 +6232,14 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     case WM_KEYDOWN: {
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (wmEditing_) {
+            handleWmEditKey(wp, ctrl, shift);
+            return 0;
+        }
+        if (distEditing_) {
+            handleDistEditKey(wp, ctrl, shift);
+            return 0;
+        }
         if (textEditing_) {
             if (ctrl && wp == VK_RETURN) { commitTextEdit(true); return 0; }
             if (ctrl && wp == 'A') {
@@ -3727,9 +6395,41 @@ LRESULT PresenterSession::handleBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         if (wp == kTimerAnim) onAnimTick();
         return 0;
 
+    case WM_APP_LASER_UPDATE:
+        laserRenderPending_ = false;
+        if (active_ && dirty_) {
+            const ULONGLONG nowMs = GetTickCount64();
+            const ULONGLONG minInterval = useGpuCanvas_ ? 6 : 12;
+            if (nowMs - lastDragRenderMs_ >= minInterval) {
+                lastDragRenderMs_ = nowMs;
+                renderCanvas();
+            }
+        }
+        return 0;
+
+    case WM_APP_HIDE_LASER_PROP:
+        if (active_ && laserPropActive_) {
+            laserPropActive_ = false;
+            layoutSubBar();
+            dirty_ = true;
+            renderCanvas();
+        }
+        return 0;
+
     case WM_HOTKEY:
         if (wp == kHkPresExit) {
-            if (textEditing_) {
+            if (angleWaitingSecondArm_) {
+                angleWaitingSecondArm_ = false;
+                draftItem_ = PresItem{};
+                dirty_ = true;
+                renderCanvas();
+            } else if (wmEditing_) {
+                int wi = findWatermarkItem();
+                if (wi >= 0) items_[wi].text = activeWmText_;
+                commitWmTextEdit(false);
+            } else if (distEditing_) {
+                commitDistEdit(false);
+            } else if (textEditing_) {
                 commitTextEdit(true);
             } else if (selectedItem_ >= 0) {
                 selectedItem_ = -1;
@@ -3737,7 +6437,7 @@ LRESULT PresenterSession::handleBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 dirty_ = true;
                 renderCanvas();
             } else if (!clickThrough_ && tool_ == Tool::Spotlight) {
-                tool_ = (prevTool_ == Tool::Spotlight) ? Tool::Laser : prevTool_;
+                tool_ = (prevTool_ == Tool::Spotlight) ? Tool::None : prevTool_;
                 layoutSubBar();
                 dirty_ = true;
                 renderCanvas();
@@ -3745,18 +6445,59 @@ LRESULT PresenterSession::handleBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             } else {
                 stop();
             }
+        } else if (wp == kHkPresPass) {
+            if (!textEditing_ && !distEditing_ && !wmEditing_) {
+                drawing_ = false;
+                onMainButtonClick(MbPass);
+            }
         }
         return 0;
 
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {
-            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            if (draggingBar_) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return TRUE;
+            }
+            POINT scr{};
+            GetCursorPos(&scr);
+            ScreenToClient(hwnd, &scr);
+            SetCursor(LoadCursorW(nullptr, hitMainButton(scr) >= 0 ? IDC_HAND : IDC_SIZEALL));
             return TRUE;
         }
         break;
 
     case WM_MOUSEMOVE: {
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (draggingBar_ || barDragCandidate_) {
+            POINT scr{};
+            GetCursorPos(&scr);
+            if (!draggingBar_) {
+                float moved = std::hypot(static_cast<float>(scr.x - barDragPressScr_.x),
+                                         static_cast<float>(scr.y - barDragPressScr_.y));
+                if (moved >= 5.0f * dpi_) {
+                    draggingBar_ = true;
+                    barDragCandidate_ = false;
+                    downMain_ = -1;
+                    hoverMain_ = -1;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                }
+            }
+            if (draggingBar_) {
+                int nx = barDragOrigPos_.x + (scr.x - barDragPressScr_.x);
+                int ny = barDragOrigPos_.y + (scr.y - barDragPressScr_.y);
+                nx = std::clamp<int>(nx, virtualBounds_.left + 4,
+                                     std::max<int>(virtualBounds_.left + 4, virtualBounds_.right - barW_ - 4));
+                ny = std::clamp<int>(ny, virtualBounds_.top + 4,
+                                     std::max<int>(virtualBounds_.top + 4, virtualBounds_.bottom - barH_ - 4));
+                SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                repositionAttachedBars();
+                dirty_ = true;
+                renderCanvas();
+                return 0;
+            }
+        }
         int hit = hitMainButton(pt);
         if (hit != hoverMain_) {
             hoverMain_ = hit;
@@ -3764,6 +6505,8 @@ LRESULT PresenterSession::handleBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             hoverOutline_ = -1;
             hoverSlider_ = false;
             hoverOutlineSlider_ = false;
+            hoverWmAngle_ = false;
+            hoverWmOpacity_ = false;
             InvalidateRect(hwnd, nullptr, FALSE);
             dirty_ = true;
             renderCanvas();
@@ -3773,26 +6516,68 @@ LRESULT PresenterSession::handleBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         return 0;
     }
     case WM_MOUSELEAVE:
-        hoverMain_ = downMain_ = -1;
-        InvalidateRect(hwnd, nullptr, FALSE);
-        dirty_ = true;
-        renderCanvas();
+        if (!draggingBar_) {
+            hoverMain_ = downMain_ = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            dirty_ = true;
+            renderCanvas();
+        }
         return 0;
 
-    case WM_LBUTTONDOWN:
-        downMain_ = hitMainButton(POINT{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) });
+    case WM_LBUTTONDOWN: {
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int hit = hitMainButton(pt);
+        POINT scr{};
+        GetCursorPos(&scr);
+        RECT barRc{};
+        GetWindowRect(hwnd, &barRc);
+        barDragPressScr_ = scr;
+        barDragOrigPos_ = POINT{ barRc.left, barRc.top };
+        if (hit < 0) {
+            draggingBar_ = true;
+            barDragCandidate_ = false;
+            downMain_ = -1;
+            hoverMain_ = -1;
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        } else {
+            downMain_ = hit;
+            barDragCandidate_ = true;
+            draggingBar_ = false;
+        }
         SetCapture(hwnd);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    }
+
+    case WM_RBUTTONUP: {
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (hitMainButton(pt) == MbLaser) {
+            // 右键点击“激”可随时展开/收起激光笔颜色与粗细设置条（穿透状态下也能随时换色）
+            if (!showLaser_) {
+                showLaser_ = true;
+                laserPropActive_ = true;
+            } else {
+                laserPropActive_ = !laserPropActive_;
+            }
+            layoutSubBar();
+            dirty_ = true;
+            renderCanvas();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
 
     case WM_LBUTTONUP: {
         if (GetCapture() == hwnd) ReleaseCapture();
+        const bool wasDragging = draggingBar_;
+        draggingBar_ = false;
+        barDragCandidate_ = false;
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int hit = hitMainButton(pt);
         int was = downMain_;
         downMain_ = -1;
         InvalidateRect(hwnd, nullptr, FALSE);
-        if (hit >= 0 && hit == was) onMainButtonClick(hit);
+        if (!wasDragging && hit >= 0 && hit == was) onMainButtonClick(hit);
         return 0;
     }
     }
@@ -3813,7 +6598,13 @@ LRESULT PresenterSession::handleSubBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     }
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {
-            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            int hit = hitSubButton(pt);
+            bool onWmEdit = (hit >= 0 && hit < static_cast<int>(subBtns_.size()) &&
+                             subBtns_[hit].id == SubBtnId::WatermarkText && wmEditing_);
+            SetCursor(LoadCursorW(nullptr, onWmEdit ? IDC_IBEAM : IDC_HAND));
             return TRUE;
         }
         break;
@@ -3832,6 +6623,8 @@ LRESULT PresenterSession::handleSubBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             hoverMain_ = -1;
             hoverOutline_ = -1;
             hoverOutlineSlider_ = false;
+            hoverWmAngle_ = false;
+            hoverWmOpacity_ = false;
             InvalidateRect(hwnd, nullptr, FALSE);
             dirty_ = true;
             renderCanvas();
@@ -3853,6 +6646,7 @@ LRESULT PresenterSession::handleSubBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     case WM_LBUTTONDOWN: {
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         if (rectW(subSliderHit_) > 0 && PtInRect(&subSliderHit_, pt)) {
+            if (wmEditing_) commitWmTextEdit(true);
             draggingSlider_ = true;
             sliderUndoPushed_ = false;
             SetCapture(hwnd);
@@ -3864,14 +6658,15 @@ LRESULT PresenterSession::handleSubBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+
     case WM_LBUTTONUP: {
         if (GetCapture() == hwnd) ReleaseCapture();
         if (draggingSlider_) {
             draggingSlider_ = false;
-            // 若拖动调节了已选中马赛克/模糊块的强度，松手时立即重新渲染遮挡块
+            // 若拖动调节了已选中马赛克/模糊/智能橡皮擦块的强度/笔刷大小，松手时立即重新渲染
             if (sliderUndoPushed_ && !textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size())) {
                 auto& it = items_[selectedItem_];
-                if (it.tool == Tool::Mosaic || it.tool == Tool::Blur) {
+                if (it.tool == Tool::Mosaic || it.tool == Tool::Blur || it.tool == Tool::SmartErase) {
                     buildMaskPatch(it);
                     dirty_ = true;
                     renderCanvas();
@@ -3909,7 +6704,14 @@ LRESULT PresenterSession::handleOutlineBarMsg(HWND hwnd, UINT msg, WPARAM wp, LP
     }
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {
-            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            int hit = hitOutlineButton(pt);
+            bool onDistEdit = (distEditing_ && distEditInBar_ && hit >= 0 &&
+                               hit < static_cast<int>(outlineBtns_.size()) &&
+                               outlineBtns_[hit].id == SubBtnId::DistCustom);
+            SetCursor(LoadCursorW(nullptr, onDistEdit ? IDC_IBEAM : IDC_HAND));
             return TRUE;
         }
         break;
@@ -3920,11 +6722,24 @@ LRESULT PresenterSession::handleOutlineBarMsg(HWND hwnd, UINT msg, WPARAM wp, LP
             applyOutlineSliderFromX(pt.x);
             return 0;
         }
+        if (draggingWmAngle_) {
+            applyWmAngleFromX(pt.x);
+            return 0;
+        }
+        if (draggingWmOpacity_) {
+            applyWmOpacityFromX(pt.x);
+            return 0;
+        }
         int hit = hitOutlineButton(pt);
         bool onSl = (hit < 0 && rectW(outlineSliderHit_) > 0 && PtInRect(&outlineSliderHit_, pt));
-        if (hit != hoverOutline_ || onSl != hoverOutlineSlider_) {
+        bool onWmAng = (hit < 0 && rectW(wmAngleHit_) > 0 && PtInRect(&wmAngleHit_, pt));
+        bool onWmOpa = (hit < 0 && !onWmAng && rectW(wmOpacityHit_) > 0 && PtInRect(&wmOpacityHit_, pt));
+        if (hit != hoverOutline_ || onSl != hoverOutlineSlider_ ||
+            onWmAng != hoverWmAngle_ || onWmOpa != hoverWmOpacity_) {
             hoverOutline_ = hit;
             hoverOutlineSlider_ = onSl;
+            hoverWmAngle_ = onWmAng;
+            hoverWmOpacity_ = onWmOpa;
             hoverMain_ = -1;
             hoverSub_ = -1;
             hoverSlider_ = false;
@@ -3937,9 +6752,11 @@ LRESULT PresenterSession::handleOutlineBarMsg(HWND hwnd, UINT msg, WPARAM wp, LP
         return 0;
     }
     case WM_MOUSELEAVE:
-        if (!draggingOutlineSlider_) {
+        if (!draggingOutlineSlider_ && !draggingWmAngle_ && !draggingWmOpacity_) {
             hoverOutline_ = downOutline_ = -1;
             hoverOutlineSlider_ = false;
+            hoverWmAngle_ = false;
+            hoverWmOpacity_ = false;
             InvalidateRect(hwnd, nullptr, FALSE);
             dirty_ = true;
             renderCanvas();
@@ -3955,15 +6772,34 @@ LRESULT PresenterSession::handleOutlineBarMsg(HWND hwnd, UINT msg, WPARAM wp, LP
             applyOutlineSliderFromX(pt.x);
             return 0;
         }
+        if (rectW(wmAngleHit_) > 0 && PtInRect(&wmAngleHit_, pt)) {
+            if (wmEditing_) commitWmTextEdit(true);
+            draggingWmAngle_ = true;
+            sliderUndoPushed_ = false;
+            SetCapture(hwnd);
+            applyWmAngleFromX(pt.x);
+            return 0;
+        }
+        if (rectW(wmOpacityHit_) > 0 && PtInRect(&wmOpacityHit_, pt)) {
+            if (wmEditing_) commitWmTextEdit(true);
+            draggingWmOpacity_ = true;
+            sliderUndoPushed_ = false;
+            SetCapture(hwnd);
+            applyWmOpacityFromX(pt.x);
+            return 0;
+        }
         downOutline_ = hitOutlineButton(pt);
         SetCapture(hwnd);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+
     case WM_LBUTTONUP: {
         if (GetCapture() == hwnd) ReleaseCapture();
-        if (draggingOutlineSlider_) {
+        if (draggingOutlineSlider_ || draggingWmAngle_ || draggingWmOpacity_) {
             draggingOutlineSlider_ = false;
+            draggingWmAngle_ = false;
+            draggingWmOpacity_ = false;
             sliderUndoPushed_ = false;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;

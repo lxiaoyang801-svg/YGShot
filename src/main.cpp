@@ -19,6 +19,7 @@ namespace {
 
 constexpr wchar_t kHostClass[] = L"YGShot_MessageHost";
 constexpr UINT_PTR kTimerWarmup = 1001;
+constexpr UINT_PTR kTimerTrayRetry = 1002;
 
 int runCaptureBenchCli() {
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -81,6 +82,11 @@ struct AppState {
     bool capHkOk = true;
     bool canHkOk = true;
     bool hotkeysSuspended = false;
+    HHOOK hkKeyHook = nullptr;
+    HHOOK hkMouseHook = nullptr;
+    yg::HotkeyHookMatcher hkMatcher;
+    UINT wmTaskbarCreated = 0;
+    int trayRetryLeft = 0;
     yg::TrayManager tray;
     yg::OverlayWindow overlay;
     yg::ScrollCaptureSession scroll;
@@ -90,10 +96,44 @@ struct AppState {
 
 AppState* gApp = nullptr;
 
+LRESULT CALLBACK globalHkKeyProc(int nCode, WPARAM wp, LPARAM lp) {
+    if (nCode == HC_ACTION && gApp && !gApp->hotkeysSuspended && !gApp->autoQuit && gApp->hostHwnd) {
+        const auto* ks = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+        yg::HotkeySpec specs[2] = { gApp->settings.hkCapture, gApp->settings.hkCanvas };
+        bool block = false;
+        int hit = gApp->hkMatcher.onKeyEvent(wp, ks->vkCode, specs, 2, block);
+        if (hit == 0) {
+            PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_CAPTURE, 0);
+        } else if (hit == 1) {
+            PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_PRESENTER, 0);
+        }
+        if (block) return 1;
+    }
+    return CallNextHookEx(nullptr, nCode, wp, lp);
+}
+
+LRESULT CALLBACK globalHkMouseProc(int nCode, WPARAM wp, LPARAM lp) {
+    if (nCode == HC_ACTION && gApp && !gApp->hotkeysSuspended && !gApp->autoQuit && gApp->hostHwnd) {
+        yg::HotkeySpec specs[2] = { gApp->settings.hkCapture, gApp->settings.hkCanvas };
+        bool block = false;
+        int hit = gApp->hkMatcher.onMouseEvent(wp, specs, 2, block);
+        if (hit == 0) {
+            PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_CAPTURE, 0);
+        } else if (hit == 1) {
+            PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_PRESENTER, 0);
+        }
+        if (block) return 1;
+    }
+    return CallNextHookEx(nullptr, nCode, wp, lp);
+}
+
 void unregisterGlobalHotkeys() {
     if (!gApp || !gApp->hostHwnd || gApp->autoQuit) return;
     UnregisterHotKey(gApp->hostHwnd, yg::HOTKEY_CAPTURE);
     UnregisterHotKey(gApp->hostHwnd, yg::HOTKEY_PRESENTER);
+    if (gApp->hkKeyHook)   { UnhookWindowsHookEx(gApp->hkKeyHook);   gApp->hkKeyHook = nullptr; }
+    if (gApp->hkMouseHook) { UnhookWindowsHookEx(gApp->hkMouseHook); gApp->hkMouseHook = nullptr; }
+    gApp->hkMatcher.reset();
 }
 
 void registerGlobalHotkeys(bool notifyConflict) {
@@ -102,14 +142,40 @@ void registerGlobalHotkeys(bool notifyConflict) {
 
     gApp->capHkOk = true;
     gApp->canHkOk = true;
+    bool needKeyHook = false;
+    bool needMouseHook = false;
     if (!gApp->hotkeysSuspended) {
-        if (!gApp->settings.hkCapture.empty()) {
-            gApp->capHkOk = RegisterHotKey(gApp->hostHwnd, yg::HOTKEY_CAPTURE,
-                                           gApp->settings.hkCapture.mods, gApp->settings.hkCapture.vk) != FALSE;
+        const auto& cap = gApp->settings.hkCapture;
+        if (!cap.empty()) {
+            if (cap.canUseRegisterHotKey()) {
+                gApp->capHkOk = RegisterHotKey(gApp->hostHwnd, yg::HOTKEY_CAPTURE, cap.mods, cap.vk) != FALSE;
+            } else {
+                if (cap.hasMouse()) needMouseHook = true;
+                else                needKeyHook = true;
+            }
         }
-        if (!gApp->settings.hkCanvas.empty()) {
-            gApp->canHkOk = RegisterHotKey(gApp->hostHwnd, yg::HOTKEY_PRESENTER,
-                                           gApp->settings.hkCanvas.mods, gApp->settings.hkCanvas.vk) != FALSE;
+        const auto& can = gApp->settings.hkCanvas;
+        if (!can.empty()) {
+            if (can.canUseRegisterHotKey()) {
+                gApp->canHkOk = RegisterHotKey(gApp->hostHwnd, yg::HOTKEY_PRESENTER, can.mods, can.vk) != FALSE;
+            } else {
+                if (can.hasMouse()) needMouseHook = true;
+                else                needKeyHook = true;
+            }
+        }
+        if (needKeyHook) {
+            gApp->hkKeyHook = SetWindowsHookExW(WH_KEYBOARD_LL, globalHkKeyProc, gApp->hInst, 0);
+        }
+        if (needMouseHook) {
+            gApp->hkMouseHook = SetWindowsHookExW(WH_MOUSE_LL, globalHkMouseProc, gApp->hInst, 0);
+        }
+        if (needKeyHook && !gApp->hkKeyHook) {
+            if (!cap.empty() && !cap.canUseRegisterHotKey() && !cap.hasMouse()) gApp->capHkOk = false;
+            if (!can.empty() && !can.canUseRegisterHotKey() && !can.hasMouse()) gApp->canHkOk = false;
+        }
+        if (needMouseHook && !gApp->hkMouseHook) {
+            if (!cap.empty() && cap.hasMouse()) gApp->capHkOk = false;
+            if (!can.empty() && can.hasMouse()) gApp->canHkOk = false;
         }
     }
 
@@ -136,14 +202,17 @@ void openSettingsCenter(yg::SettingsPage page) {
     scb.onApplySettings = [](const yg::AppSettings& s, bool& outCapOk, bool& outCanOk) {
         if (!gApp) return;
         gApp->settings = s;
+        yg::setActiveAppSettings(s);
         yg::langInitFromCode(s.langCode);
         registerGlobalHotkeys(false);
+        gApp->presenter.setPassHotkey(s.hkCanvasPass);
         outCapOk = gApp->capHkOk;
         outCanOk = gApp->canHkOk;
     };
     scb.onSuspendHotkeys = [](bool suspend) {
         if (!gApp) return;
         gApp->hotkeysSuspended = suspend;
+        gApp->presenter.setPassHotkeySuspended(suspend);
         if (suspend) unregisterGlobalHotkeys();
         else registerGlobalHotkeys(false);
     };
@@ -168,7 +237,7 @@ void togglePresenterSession() {
     }
     if (gApp->overlay.isOpen()) gApp->overlay.close();
     if (gApp->scroll.isActive()) gApp->scroll.cancel();
-    gApp->presenter.start(gApp->hInst, []() {
+    gApp->presenter.start(gApp->hInst, gApp->settings.hkCanvasPass, []() {
         yg::trimWorkingSet();
     });
 }
@@ -258,6 +327,18 @@ void pinFromClipboard() {
 }
 
 LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    // 资源管理器（explorer.exe）重启后会广播 TaskbarCreated，立即重建托盘图标（若托盘未就绪则短时重试）
+    if (gApp && !gApp->autoQuit && gApp->wmTaskbarCreated != 0 && msg == gApp->wmTaskbarCreated) {
+        if (gApp->tray.readd()) {
+            gApp->trayRetryLeft = 0;
+            KillTimer(hwnd, kTimerTrayRetry);
+        } else {
+            gApp->trayRetryLeft = 12;
+            SetTimer(hwnd, kTimerTrayRetry, 500, nullptr);
+        }
+        return 0;
+    }
+
     switch (msg) {
     case WM_HOTKEY:
         if (wp == yg::HOTKEY_CAPTURE) {
@@ -326,6 +407,11 @@ LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, kTimerWarmup);
             yg::gfx().init();
             yg::DxgiCapturer::instance().warmup();
+        } else if (wp == kTimerTrayRetry && gApp && !gApp->autoQuit) {
+            if (gApp->tray.readd() || --gApp->trayRetryLeft <= 0) {
+                gApp->trayRetryLeft = 0;
+                KillTimer(hwnd, kTimerTrayRetry);
+            }
         }
         return 0;
 
@@ -335,6 +421,7 @@ LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DESTROY:
         KillTimer(hwnd, kTimerWarmup);
+        KillTimer(hwnd, kTimerTrayRetry);
         PostQuitMessage(0);
         return 0;
     }
@@ -392,6 +479,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
     app.hInst = hInst;
     app.autoQuit = (args.find(L"--auto-quit") != std::wstring::npos);
     app.settings = yg::loadAppSettings();
+    yg::setActiveAppSettings(app.settings);
     yg::langInitFromCode(app.settings.langCode);
     gApp = &app;
 
@@ -410,8 +498,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
         return 1;
     }
 
+    app.wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    if (app.wmTaskbarCreated != 0) {
+        // 放行 UIPI 过滤，确保即使以管理员权限运行也能收到 explorer.exe 重启广播
+        ChangeWindowMessageFilterEx(app.hostHwnd, app.wmTaskbarCreated, MSGFLT_ALLOW, nullptr);
+    }
+
     if (!app.autoQuit) {
-        app.tray.init(app.hostHwnd);
+        if (!app.tray.init(app.hostHwnd)) {
+            app.trayRetryLeft = 12;
+            SetTimer(app.hostHwnd, kTimerTrayRetry, 500, nullptr);
+        }
         registerGlobalHotkeys(true);
         // 延迟 300ms 静默预热 Direct2D 工厂与 DXGI 抓屏管线，消除首次按热键冷启动延迟
         SetTimer(app.hostHwnd, kTimerWarmup, 300, nullptr);

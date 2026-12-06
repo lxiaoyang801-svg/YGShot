@@ -7,6 +7,13 @@ struct OcrLine {
     RECT rc{};
     float score = 0.0f;
     int row = 0;
+    int paragraphId = 0;
+    bool rotated = false;
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float rw = 0.0f;
+    float rh = 0.0f;
+    float angleRad = 0.0f; // 文本行阅读方向与水平 +X 轴夹角（弧度）
     std::wstring text;
 };
 

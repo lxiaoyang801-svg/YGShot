@@ -51,7 +51,9 @@ public:
             canvas_.resize(static_cast<size_t>(canvasH_) * rowBytes_);
             canvasLum_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(cols_));
             canvasFeat_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(cols_));
+            canvasStatic_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(maskCols_));
             full_ = (canvasH_ >= maxRows_);
+            if (fixedBottom_ > 0) bottomBarTrimmed_ = true;
             dirtyFromRow_ = std::min(dirtyFromRow_, canvasH_);
         }
     }
@@ -104,6 +106,8 @@ private:
     int canvasBadAt(const FrameProfile& cur, int frameTop, int rowStep, int colStep) const;
     Placed scanAround(const FrameProfile& cur, int predicted, int win) const;
     void syncCanvasCache(int dstStart, int srcStart, int rows, const FrameProfile& cur);
+    void detectStaticOverlay(const uint8_t* frame, int shift, int prevPos);
+    void cleanStaticCellsInCanvas(const uint8_t* frame, const FrameProfile& cur);
     void growDown(const uint8_t* frame, const FrameProfile& cur);
     void growUp(const uint8_t* frame, const FrameProfile& cur);
     void updateBands(const Step& s);
@@ -112,6 +116,7 @@ private:
     int w_ = 0;
     int h_ = 0;
     int cols_ = 0;
+    int maskCols_ = 0;
     size_t rowBytes_ = 0;
     int maxRows_ = 0;
 
@@ -119,10 +124,14 @@ private:
     bool lost_ = false;
     bool full_ = false;
     bool tailRefreshed_ = false;
+    bool bottomBarTrimmed_ = false;
 
     std::vector<uint8_t> canvas_;
-    std::vector<uint8_t> canvasLum_;  // canvasH_ * cols_（高速缓存对齐查找表）
-    std::vector<uint8_t> canvasFeat_; // canvasH_ * cols_
+    std::vector<uint8_t> canvasLum_;    // canvasH_ * cols_（高速缓存对齐查找表）
+    std::vector<uint8_t> canvasFeat_;   // canvasH_ * cols_
+    std::vector<uint8_t> canvasStatic_; // canvasH_ * maskCols_（1 = 该 8px 格曾被静态悬浮物遮挡，待纯净帧洗净）
+    std::vector<uint8_t> frameStatic_;  // h_ * maskCols_（当前帧检测到的屏幕固定悬浮物掩码）
+    std::vector<uint8_t> staticRaw_;    // 复用临时缓冲
     int canvasH_ = 0;
     int pos_ = 0;
     int predicted_ = 0;

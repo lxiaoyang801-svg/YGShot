@@ -1,35 +1,44 @@
 #pragma once
 #include "common.h"
+#include "annotation.h"
+#include "settings.h"
 
 namespace yg {
 
-// 全屏实时演示画布（F4 唤起）：
-// 支持穿透(Tab)、激光笔、形状组(矩形/椭圆/箭头)、画笔组(画笔/荧光笔)、遮挡组(马赛克/高斯模糊)、
-// 序号步骤(①)、多行文字(T，支持IME/回车换行/字号/粗斜体/描边/自选色)、聚光灯(Esc返回)、
-// 透明/白板/黑板、点击波纹、按键OSD、7预设色+自选颜色色环、SnowAir风格拖动条与Undo/Redo
+// 全屏实时演示画布：
+// 支持穿透(默认Tab，可自定义)、激光笔、形状组(矩形/椭圆/直线/箭头)、画笔组(画笔/荧光笔)、遮挡组(马赛克/高斯模糊/智能橡皮擦)、
+// 放大镜、序号步骤(①)、多行文字(T)、聚光灯(Esc返回)、透明/白板/黑板、点击波纹、按键OSD与Undo/Redo
 class PresenterSession {
 public:
     PresenterSession();
     ~PresenterSession();
 
-    bool start(HINSTANCE hInst, std::function<void()> onClosed = nullptr);
+    bool start(HINSTANCE hInst, HotkeySpec passHotkey = defaultCanvasPassHotkey(),
+               std::function<void()> onClosed = nullptr);
+    void setPassHotkey(HotkeySpec passHotkey);
+    void setPassHotkeySuspended(bool suspend);
     void stop();
     bool isActive() const { return active_; }
 
 private:
     enum class Tool {
-        Laser,
+        None,
         Rect,
         Ellipse,
+        Triangle,
         Line,
         Arrow,
+        Distance,
+        Angle,
         Pen,
         Highlighter,
         Mosaic,
         Blur,
+        SmartErase,
         Magnifier,
         Step,
         Text,
+        Watermark,
         Spotlight,
     };
 
@@ -40,8 +49,17 @@ private:
         uint32_t colorRgb = 0xEF4444;
         float width = 4.0f;
         float zoom = 2.0f; // 放大镜专用倍率 (1.5x ~ 4.0x)
+        bool magnifierRect = false; // 放大镜形态：false=圆形, true=方形框选
+        DistanceUnit distUnit = DistanceUnit::Mm;
+        int distDecimals = 2;
+        bool distHasCustom = false;
+        double distCustomValue = 0.0;
+        AngleRange angleRange = AngleRange::Deg180;
+        AngleUnit angleUnit = AngleUnit::Degree;
+        int angleDecimals = 0;
         D2D1_POINT_2F start{};
         D2D1_POINT_2F end{};
+        D2D1_POINT_2F angleEnd{};
         std::vector<D2D1_POINT_2F> pts;
         // 序号步骤专用
         int stepNumber = 1;
@@ -54,6 +72,9 @@ private:
         bool outline = false;
         uint32_t outlineColorRgb = 0xFFFFFF;
         float outlineWidth = 3.0f;
+        // 水印专用参数
+        float watermarkAngle = -30.0f;
+        float watermarkOpacity = 0.25f;
         // 马赛克/高斯模糊专用局部处理后像素块（BGRA 32bpp）及在画布上的左上角原点与缩放比
         ImageBuffer maskImg;
         D2D1_POINT_2F maskOrigin{ 0.0f, 0.0f };
@@ -66,6 +87,12 @@ private:
         ULONGLONG tickMs = 0;
     };
 
+    struct LaserStroke {
+        uint32_t colorRgb = 0xEF4444;
+        float width = 6.0f;
+        std::vector<LaserPoint> pts;
+    };
+
     struct Ripple {
         D2D1_POINT_2F pt{};
         uint32_t colorRgb = 0x38BDF8;
@@ -74,15 +101,16 @@ private:
 
     enum MainBtnId {
         MbPass = 0,
-        MbLaser,
         MbGroupShape,
         MbGroupBrush,
         MbGroupMask,
         MbMagnifier,
         MbStep,
         MbText,
+        MbWatermark,
         MbSpotlight,
         MbBoard,
+        MbLaser,
         MbRipple,
         MbKeyOsd,
         MbUndo,
@@ -93,13 +121,17 @@ private:
     };
 
     enum class SubBtnId {
-        ToolRect, ToolEllipse, ToolLine, ToolArrow,
+        ToolRect, ToolEllipse, ToolTriangle, ToolLine, ToolArrow, ToolDistance, ToolAngle,
         ToolPen, ToolHighlighter,
-        ToolMosaic, ToolBlur, MaskBrush, MaskRect,
+        ToolMosaic, ToolBlur, ToolSmartErase, MaskBrush, MaskRect,
+        MagCircle, MagRect,
         TextFont, TextBold, TextItalic, TextOutline,
+        WatermarkText, WatermarkClear,
         Color0, Color1, Color2, Color3, Color4, Color5, Color6, CustomColor,
         OutlineColor0, OutlineColor1, OutlineColor2, OutlineColor3,
         OutlineColor4, OutlineColor5, OutlineColor6, OutlineCustomColor,
+        DistCustom, DistUnitMm, DistUnitCm, DistUnitM, DistUnitKm, DistUnitMore, DistDecimals,
+        Angle360, Angle180, AngleDeg, AngleRad, AngleDecimals,
     };
 
     struct SubBtn {
@@ -127,14 +159,32 @@ private:
     ID2D1RenderTarget* activeCanvasRt() const;
     void setCanvasHiddenForCapture(bool hidden);
     void applyClickThroughStyle();
+    void registerSessionHotkeys(bool enable);
+    void registerPassHotkey(bool enable);
     void renderCanvas();
     void drawBar(HDC dc);
     void layoutSubBar();
     void drawSubBar(HDC dc);
     void layoutOutlineBar();
     void drawOutlineBar(HDC dc);
+    void repositionAttachedBars();
+    bool showingLaserProps() const;
+    bool shouldShowSubBar() const;
+    bool isPointOnBars(POINT screenPt) const;
     void applySubSliderFromX(int x);
     void applyOutlineSliderFromX(int x);
+    void applyWmAngleFromX(int x);
+    void applyWmOpacityFromX(int x);
+    int findWatermarkItem() const;
+    int ensureWatermarkItem(bool pushUndoFirst);
+    void syncWatermarkToItems(bool pushUndoFirst);
+    void beginWmTextEdit();
+    void commitWmTextEdit(bool apply);
+    bool deleteWmSelection();
+    void insertWmEditText(const std::wstring& s);
+    bool handleWmEditKey(WPARAM wp, bool ctrl, bool shift);
+    bool handleWmEditChar(wchar_t ch);
+    void updateWmImePos();
     bool pickCustomColor(uint32_t initialRgb, uint32_t& outRgb);
     bool pickFontFamily(const std::wstring& currentFamily, POINT screenPt, std::wstring& outFamily,
                         const RECT* excludeScreenRect = nullptr);
@@ -155,6 +205,12 @@ private:
     size_t hitTestActiveTextPos(POINT localPt) const;
     D2D1_RECT_F activeTextEditRect() const;
 
+    void beginDistEdit(int itemIdx, bool inBar);
+    void commitDistEdit(bool apply);
+    bool deleteDistSelection();
+    bool handleDistEditKey(WPARAM wp, bool ctrl, bool shift);
+    bool handleDistEditChar(wchar_t ch);
+
     RECT mainButtonRect(int idx) const;
     int hitMainButton(POINT pt) const;
     int hitSubButton(POINT pt) const;
@@ -162,6 +218,7 @@ private:
     void onMainButtonClick(int idx);
     void onSubButtonClick(SubBtnId id);
     void onAnimTick();
+    void pushLaserPoint(POINT screenPt);
     void pushRipple(POINT screenPt, bool rightBtn);
     void pushKeyOsd(DWORD vkCode);
     void pushUndo();
@@ -187,6 +244,14 @@ private:
     int outlineBarH_ = 0;
     int hoverMain_ = -1;
     int downMain_ = -1;
+    bool barDragCandidate_ = false;
+    bool draggingBar_ = false;
+    POINT barDragPressScr_{};
+    POINT barDragOrigPos_{};
+    bool subBarsBelow_ = false;
+    bool thirdBarIsDist_ = false;
+    bool thirdBarIsAngle_ = false;
+    bool thirdBarIsWm_ = false;
     int hoverSub_ = -1;
     int downSub_ = -1;
     int hoverOutline_ = -1;
@@ -195,6 +260,10 @@ private:
     bool draggingSlider_ = false;
     bool hoverOutlineSlider_ = false;
     bool draggingOutlineSlider_ = false;
+    bool hoverWmAngle_ = false;
+    bool draggingWmAngle_ = false;
+    bool hoverWmOpacity_ = false;
+    bool draggingWmOpacity_ = false;
     bool sliderUndoPushed_ = false;
     std::vector<SubBtn> subBtns_;
     std::vector<SubBtn> outlineBtns_;
@@ -202,6 +271,10 @@ private:
     RECT subSliderHit_{};
     RECT outlineSliderTrack_{};
     RECT outlineSliderHit_{};
+    RECT wmAngleTrack_{};
+    RECT wmAngleHit_{};
+    RECT wmOpacityTrack_{};
+    RECT wmOpacityHit_{};
 
     struct GpuCanvas;
     std::unique_ptr<GpuCanvas> gpu_;
@@ -224,21 +297,40 @@ private:
     HHOOK mouseHook_ = nullptr;
     HHOOK keyHook_ = nullptr;
 
-    Tool tool_ = Tool::Laser;
-    Tool prevTool_ = Tool::Laser;
+    Tool tool_ = Tool::None;
+    Tool prevTool_ = Tool::None;
     Tool lastShapeTool_ = Tool::Arrow;
     Tool lastBrushTool_ = Tool::Pen;
     Tool lastMaskTool_  = Tool::Mosaic;
     bool maskBrushMode_ = true; // 马赛克/模糊默认使用画笔自由涂抹，可切回矩形框选
+    bool magnifierRectMode_ = false; // 放大镜形态：false=圆形, true=方形框选
     BoardMode board_ = BoardMode::Transparent;
     bool clickThrough_ = false;
+    bool showLaser_ = false;
+    bool laserPropActive_ = false;
+    bool inModalDialog_ = false;
     bool showRipple_ = true;
     bool showKeyOsd_ = true;
+    bool laserRenderPending_ = false;
+    HotkeySpec passHotkey_ = defaultCanvasPassHotkey();
+    bool passHotkeySuspended_ = false;
+    bool passHookActive_ = false;
+    HotkeyHookMatcher passMatcher_;
 
     uint32_t activeColor_ = 0xEF4444;
+    uint32_t laserColor_ = 0xEF4444;
+    float laserWidth_ = 6.5f;     // 2..16
     float activeStrokeW_ = 4.0f;  // 1..20
     float activeZoom_ = 2.0f;     // 1.5..4.0
-    float laserWidth_ = 6.0f;     // 2..16
+    DistanceUnit activeDistUnit_ = DistanceUnit::Mm;
+    int activeDistDecimals_ = 2;
+    bool activeDistHasCustom_ = false;
+    double activeDistCustomVal_ = 0.0;
+    AngleRange activeAngleRange_ = AngleRange::Deg180;
+    AngleUnit activeAngleUnit_ = AngleUnit::Degree;
+    int activeAngleDecimals_ = 0;
+    bool angleWaitingSecondArm_ = false;
+    int angleDragHandle_ = -1;
     float spotlightRadius_ = 150.0f; // 70..380 (逻辑值 * dpi_)
     float activeFontSize_ = 26.0f; // 12..120
     std::wstring activeFontFamily_ = L"Microsoft YaHei UI";
@@ -247,6 +339,20 @@ private:
     bool activeOutline_ = false;
     uint32_t activeOutlineColor_ = 0xFFFFFF;
     float activeOutlineWidth_ = 3.0f;
+    // 水印活跃参数（默认参考 SnowAir：斜向平铺低透明度水印）
+    std::wstring activeWmText_ = L"YGShot";
+    uint32_t activeWmColor_ = 0x64748B;
+    std::wstring activeWmFontFamily_ = L"Microsoft YaHei UI";
+    float activeWmFontSize_ = 26.0f;
+    float activeWmAngle_ = -30.0f;
+    float activeWmOpacity_ = 0.25f;
+    // 水印文字原位内联编辑状态
+    bool wmEditing_ = false;
+    std::wstring wmEditBuf_;
+    std::wstring wmImeComp_;
+    size_t wmEditCaret_ = 0;
+    size_t wmEditAnchor_ = 0;
+    ULONGLONG wmBlinkBase_ = 0;
     COLORREF customColors_[16]{};
     POINT cursorLocal_{};
 
@@ -263,10 +369,25 @@ private:
     bool textResizingBox_ = false;
     POINT textDragLast_{};
 
+    // 距离数值原位直改状态（双击画面原位直改 / 单击工具条数值格直改，与文字编辑同套选区与光标手感）
+    bool distEditing_ = false;
+    bool distEditInBar_ = false;
+    int distEditIdx_ = -1;
+    std::wstring distEditBuf_;
+    size_t distEditCaret_ = 0;
+    size_t distEditAnchor_ = 0;
+    bool distEditSelecting_ = false;
+    ULONGLONG distBlinkBase_ = 0;
+
     bool drawing_ = false;
     PresItem draftItem_;
+    bool shiftLineActive_ = false;
+    size_t shiftAnchorIdx_ = 0;
     int selectedItem_ = -1;
     int hoverItem_ = -1;
+    bool pendingSelect_ = false;
+    int pendingSelectIdx_ = -1;
+    POINT pendingPressPt_{};
     bool movingItem_ = false;
     bool resizingTextItem_ = false;
     bool itemDragUndoPushed_ = false;
@@ -276,7 +397,7 @@ private:
     std::vector<PresItem> items_;
     std::vector<std::vector<PresItem>> undoStack_;
     std::vector<std::vector<PresItem>> redoStack_;
-    std::vector<LaserPoint> laserTrail_;
+    std::vector<LaserStroke> laserStrokes_;
     std::vector<Ripple> ripples_;
 
     std::wstring keyOsdText_;

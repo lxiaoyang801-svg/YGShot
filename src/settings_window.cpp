@@ -16,6 +16,10 @@ constexpr wchar_t kPreviewClass[]  = L"YGShot_ShotPreviewWindow";
 constexpr wchar_t kPromptClass[]   = L"YGShot_GroupPromptDlg";
 constexpr UINT_PTR kTimerPreview    = 1;
 constexpr UINT_PTR kTimerCopyToast  = 2;
+constexpr UINT WM_APP_REC_COMMIT    = WM_APP + 31;
+constexpr UINT WM_APP_REC_CANCEL    = WM_APP + 32;
+constexpr UINT WM_APP_REC_CLEAR     = WM_APP + 33;
+constexpr UINT WM_APP_REC_REPAINT   = WM_APP + 34;
 constexpr int IDC_SEARCH_EDIT       = 6101;
 constexpr int IDC_TAG_MODAL_EDIT    = 6102;
 constexpr int IDC_PROMPT_EDIT       = 6201;
@@ -427,7 +431,11 @@ struct SettingsWinState {
     bool capHkOk = true;
     bool canHkOk = true;
 
-    int recordingSlot = -1; // -1=无, 0=截图, 1=画布
+    int recordingSlot = -1; // -1=无, 0=截图, 1=画布, 2=画布穿透
+    HotkeySpec recPeak{};
+    bool recCommitPending = false;
+    bool recSuppressNextRUp = false;
+    HHOOK recKeyHook = nullptr;
     bool hotkeysSuspended = false;
 
     // 收藏夹分组 & 筛选状态
@@ -482,8 +490,8 @@ struct SettingsWinState {
 
     // 悬停状态
     int hoverNav = -1;
-    int hoverGeneral = -1;     // 0=autoStart, 1=lang, 2=autoSaveCollection
-    int hoverHotkey = -1;      // 0=capBox, 1=capReset, 2=canBox, 3=canReset, 4=resetAll
+    int hoverGeneral = -1;     // 0=autoStart, 1=lang, 2=autoSaveCollection, 3=ocrModePanel, 4=ocrModeOverlay
+    int hoverHotkey = -1;      // 0=capBox, 1=capReset, 2=canBox, 3=canReset, 4=passBox, 5=passReset, 6=resetAll
     int hoverGroupPill = -1;   // groupPills 索引
     bool hoverFilterBtn = false;
     int hoverTimePill = -1;    // 0..3
@@ -504,6 +512,9 @@ struct SettingsWinState {
     D2D1_RECT_F rcAboutGithub{};
     D2D1_RECT_F rcAutoSwitch{};
     D2D1_RECT_F rcAutoSaveSwitch{};
+    D2D1_RECT_F rcOcrModeBar{};
+    D2D1_RECT_F rcOcrModePanel{};
+    D2D1_RECT_F rcOcrModeOverlay{};
     D2D1_RECT_F rcLangCombo{};
     bool langDropdownOpen = false;
     int hoverLangItem = -1; // -1=无, 0=自动, 1..LG_COUNT=具体语言
@@ -513,6 +524,8 @@ struct SettingsWinState {
     D2D1_RECT_F rcHkCapReset{};
     D2D1_RECT_F rcHkCanBox{};
     D2D1_RECT_F rcHkCanReset{};
+    D2D1_RECT_F rcHkPassBox{};
+    D2D1_RECT_F rcHkPassReset{};
     D2D1_RECT_F rcHkResetAll{};
     D2D1_RECT_F rcGroupBar{};
     std::vector<GroupPill> groupPills;
@@ -599,8 +612,116 @@ void setHotkeysSuspended(SettingsWinState* st, bool suspend) {
     if (st->cb.onSuspendHotkeys) st->cb.onSuspendHotkeys(suspend);
 }
 
-void cancelRecording(SettingsWinState* st) {
+void applyAndSaveSettings(SettingsWinState* st);
+void cancelRecording(SettingsWinState* st);
+
+bool hotkeyHasVk(const HotkeySpec& hk, UINT vk) {
+    if (UINT mb = modBitFromVk(vk)) return (hk.mods & mb) != 0;
+    return hk.vk == vk || hk.vk2 == vk || hk.vk3 == vk;
+}
+
+bool appendKeyToHotkey(HotkeySpec& hk, UINT vk) {
+    if (hk.totalCount() >= 3) return false;
+    if (UINT mb = modBitFromVk(vk)) {
+        if (hk.mods & mb) return false;
+        hk.mods |= mb;
+        return normalizeHotkey(hk);
+    }
+    if (!isMouseHotkeyVk(vk) && !isSupportedHotkeyVk(vk)) return false;
+    if (isMouseHotkeyVk(vk) && (hk.hasMouse() || hk.empty())) return false;
+    if (hk.vk == vk || hk.vk2 == vk || hk.vk3 == vk) return false;
+    if (hk.vk == 0) hk.vk = vk;
+    else if (hk.vk2 == 0) hk.vk2 = vk;
+    else if (hk.vk3 == 0) hk.vk3 = vk;
+    else return false;
+    return normalizeHotkey(hk);
+}
+
+LRESULT CALLBACK recKeyHookProc(int nCode, WPARAM wp, LPARAM lp) {
+    if (nCode == HC_ACTION && gSettingsWin && gSettingsWin->recordingSlot >= 0 &&
+        gSettingsWin->hwnd && GetForegroundWindow() == gSettingsWin->hwnd) {
+        auto* st = gSettingsWin;
+        const auto* ks = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+        const UINT vk = ks->vkCode;
+        if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
+            if (st->recCommitPending) return 1;
+            if (vk == VK_ESCAPE && st->recPeak.empty()) {
+                st->recCommitPending = true;
+                PostMessageW(st->hwnd, WM_APP_REC_CANCEL, 0, 0);
+                return 1;
+            }
+            if ((vk == VK_BACK || vk == VK_DELETE) && st->recPeak.empty()) {
+                st->recCommitPending = true;
+                PostMessageW(st->hwnd, WM_APP_REC_CLEAR, 0, 0);
+                return 1;
+            }
+            if (appendKeyToHotkey(st->recPeak, vk)) {
+                if (st->recPeak.totalCount() >= 3) {
+                    st->recCommitPending = true;
+                    PostMessageW(st->hwnd, WM_APP_REC_COMMIT, 0, 0);
+                } else {
+                    PostMessageW(st->hwnd, WM_APP_REC_REPAINT, 0, 0);
+                }
+            }
+            return 1; // 录制期间拦截 Win/Alt/Tab 等系统默认动作
+        }
+        if (wp == WM_KEYUP || wp == WM_SYSKEYUP) {
+            if (!st->recCommitPending && !st->recPeak.empty() && hotkeyHasVk(st->recPeak, vk)) {
+                st->recCommitPending = true;
+                PostMessageW(st->hwnd, WM_APP_REC_COMMIT, 0, 0);
+            }
+            // KEYUP 始终放行给系统，防止卡键
+        }
+    }
+    return CallNextHookEx(nullptr, nCode, wp, lp);
+}
+
+void beginRecording(SettingsWinState* st, int slot) {
+    if (!st) return;
+    if (st->recordingSlot >= 0) cancelRecording(st);
+    st->recordingSlot = slot;
+    st->recPeak = {};
+    st->recCommitPending = false;
+    st->recSuppressNextRUp = false;
+    setHotkeysSuspended(st, true);
+    if (!st->recKeyHook) {
+        st->recKeyHook = SetWindowsHookExW(WH_KEYBOARD_LL, recKeyHookProc, st->hInst, 0);
+    }
+}
+
+void commitRecording(SettingsWinState* st, const HotkeySpec& picked) {
     if (!st || st->recordingSlot < 0) return;
+    HotkeySpec hk = picked;
+    if (!normalizeHotkey(hk)) {
+        cancelRecording(st);
+        return;
+    }
+    if (st->recordingSlot == 0) {
+        if (st->settings.hkCanvas == hk) st->settings.hkCanvas = {};
+        if (st->settings.hkCanvasPass == hk) st->settings.hkCanvasPass = {};
+        st->settings.hkCapture = hk;
+    } else if (st->recordingSlot == 1) {
+        if (st->settings.hkCapture == hk) st->settings.hkCapture = {};
+        if (st->settings.hkCanvasPass == hk) st->settings.hkCanvasPass = {};
+        st->settings.hkCanvas = hk;
+    } else {
+        if (st->settings.hkCapture == hk) st->settings.hkCapture = {};
+        if (st->settings.hkCanvas == hk) st->settings.hkCanvas = {};
+        st->settings.hkCanvasPass = hk;
+    }
+    cancelRecording(st);
+    applyAndSaveSettings(st);
+}
+
+void cancelRecording(SettingsWinState* st) {
+    if (!st) return;
+    if (st->recKeyHook) {
+        UnhookWindowsHookEx(st->recKeyHook);
+        st->recKeyHook = nullptr;
+    }
+    st->recPeak = {};
+    st->recCommitPending = false;
+    if (st->recordingSlot < 0) return;
     st->recordingSlot = -1;
     setHotkeysSuspended(st, false);
 }
@@ -858,7 +979,7 @@ void computeLayout(SettingsWinState* st) {
         st->rcAboutGithub = D2D1::RectF(innerL, innerB - btnH - 6.0f * d, innerL + btnW, innerB - 6.0f * d);
     }
 
-    // Page 0: 常规（1. 开机自启动  2. 截图自动保存到收藏夹  3. 界面语言放最下面）
+    // Page 0: 常规（1. 开机自启动  2. 截图自动保存到收藏夹  3. OCR/翻译结果显示方式  4. 界面语言放最下面）
     {
         float y = innerT + 36.0f * d;
         float rowH = 60.0f * d;
@@ -868,6 +989,15 @@ void computeLayout(SettingsWinState* st) {
         y += rowH + 10.0f * d;
         st->rcAutoSaveSwitch = D2D1::RectF(innerR - 14.0f * d - swW, y + (rowH - swH) * 0.5f,
                                            innerR - 14.0f * d, y + (rowH + swH) * 0.5f);
+        y += rowH + 10.0f * d;
+        float segW = 168.0f * d, segH = 30.0f * d, segPad = 3.0f * d;
+        st->rcOcrModeBar = D2D1::RectF(innerR - 14.0f * d - segW, y + (rowH - segH) * 0.5f,
+                                       innerR - 14.0f * d, y + (rowH + segH) * 0.5f);
+        float halfSegW = (segW - segPad * 2.0f - 2.0f * d) * 0.5f;
+        st->rcOcrModePanel = D2D1::RectF(st->rcOcrModeBar.left + segPad, st->rcOcrModeBar.top + segPad,
+                                         st->rcOcrModeBar.left + segPad + halfSegW, st->rcOcrModeBar.bottom - segPad);
+        st->rcOcrModeOverlay = D2D1::RectF(st->rcOcrModePanel.right + 2.0f * d, st->rcOcrModeBar.top + segPad,
+                                           st->rcOcrModeBar.right - segPad, st->rcOcrModeBar.bottom - segPad);
         y += rowH + 10.0f * d;
         float cbW = 168.0f * d, cbH = 30.0f * d;
         st->rcLangCombo = D2D1::RectF(innerR - 14.0f * d - cbW, y + (rowH - cbH) * 0.5f,
@@ -896,7 +1026,7 @@ void computeLayout(SettingsWinState* st) {
     {
         float y = innerT + 36.0f * d;
         float rowH = 64.0f * d;
-        float rstW = 54.0f * d, boxW = 132.0f * d, ctlH = 30.0f * d;
+        float rstW = 54.0f * d, boxW = 168.0f * d, ctlH = 30.0f * d;
 
         st->rcHkCapReset = D2D1::RectF(innerR - 14.0f * d - rstW, y + (rowH - ctlH) * 0.5f,
                                        innerR - 14.0f * d, y + (rowH + ctlH) * 0.5f);
@@ -908,6 +1038,12 @@ void computeLayout(SettingsWinState* st) {
                                        innerR - 14.0f * d, y + (rowH + ctlH) * 0.5f);
         st->rcHkCanBox = D2D1::RectF(st->rcHkCanReset.left - 8.0f * d - boxW, y + (rowH - ctlH) * 0.5f,
                                      st->rcHkCanReset.left - 8.0f * d, y + (rowH + ctlH) * 0.5f);
+
+        y += rowH + 10.0f * d;
+        st->rcHkPassReset = D2D1::RectF(innerR - 14.0f * d - rstW, y + (rowH - ctlH) * 0.5f,
+                                        innerR - 14.0f * d, y + (rowH + ctlH) * 0.5f);
+        st->rcHkPassBox = D2D1::RectF(st->rcHkPassReset.left - 8.0f * d - boxW, y + (rowH - ctlH) * 0.5f,
+                                      st->rcHkPassReset.left - 8.0f * d, y + (rowH + ctlH) * 0.5f);
 
         y += rowH + 14.0f * d;
         st->rcHkResetAll = D2D1::RectF(innerL, y, innerL + 168.0f * d, y + 30.0f * d);
@@ -1259,7 +1395,7 @@ void renderSettingsWindow(SettingsWinState* st) {
                      sel ? kColTextPrimary : kColTextSecond);
     }
 
-    drawTextFast(st, st->fmtSmall.Get(), L"v1.0",
+    drawTextFast(st, st->fmtSmall.Get(), L"v1.1",
                  D2D1::RectF(16.0f * d, st->winH - 28.0f * d, 150.0f * d, st->winH - 10.0f * d), kColTextMuted);
 
     // 3. 右侧白底卡片容器
@@ -1302,6 +1438,30 @@ void renderSettingsWindow(SettingsWinState* st) {
         y += rowH + 10.0f * d;
         drawRow(y, rowH, tr(StrId::OptAutoSaveCollection), tr(StrId::OptAutoSaveCollectionDesc));
         drawToggle(st->rcAutoSaveSwitch, st->settings.autoSaveCollection);
+
+        y += rowH + 10.0f * d;
+        drawRow(y, rowH, tr(StrId::OptOcrDisplayMode), tr(StrId::OptOcrDisplayModeDesc));
+        {
+            rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcOcrModeBar, 7.0f * d, 7.0f * d), setBrush(st, kColPillBar));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(st->rcOcrModeBar, 7.0f * d, 7.0f * d), setBrush(st, kColBorder), 1.0f * d);
+            const bool isOv = st->settings.ocrOverlayMode;
+            // 左侧：侧边面板（默认）
+            if (!isOv) {
+                rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcOcrModePanel, 5.0f * d, 5.0f * d), setBrush(st, kColAccent));
+            } else if (st->hoverGeneral == 3) {
+                rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcOcrModePanel, 5.0f * d, 5.0f * d), setBrush(st, 0xE5E7EB));
+            }
+            drawTextFast(st, !isOv ? st->fmtSmallBold.Get() : st->fmtSmall.Get(), tr(StrId::OcrModePanel),
+                         st->rcOcrModePanel, !isOv ? 0xFFFFFF : kColTextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+            // 右侧：原图覆盖
+            if (isOv) {
+                rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcOcrModeOverlay, 5.0f * d, 5.0f * d), setBrush(st, kColAccent));
+            } else if (st->hoverGeneral == 4) {
+                rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcOcrModeOverlay, 5.0f * d, 5.0f * d), setBrush(st, 0xE5E7EB));
+            }
+            drawTextFast(st, isOv ? st->fmtSmallBold.Get() : st->fmtSmall.Get(), tr(StrId::OcrModeOverlay),
+                         st->rcOcrModeOverlay, isOv ? 0xFFFFFF : kColTextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
 
         y += rowH + 10.0f * d;
         drawRow(y, rowH, tr(StrId::OptLanguage), tr(StrId::OptLanguageDesc));
@@ -1408,19 +1568,25 @@ void renderSettingsWindow(SettingsWinState* st) {
             }
 
             bool rec = (st->recordingSlot == slot);
-            bool hovBox = (st->hoverHotkey == (slot == 0 ? 0 : 2));
+            bool hovBox = (st->hoverHotkey == slot * 2);
             rt->FillRoundedRectangle(D2D1::RoundedRect(rcBox, 6.0f * d, 6.0f * d),
                                      setBrush(st, rec ? kColAccentBg : (hovBox ? 0xF8FAFC : 0xF9FAFB)));
             rt->DrawRoundedRectangle(D2D1::RoundedRect(rcBox, 6.0f * d, 6.0f * d),
                                      setBrush(st, rec ? kColAccent : (hovBox ? kColBorderHover : 0xCBD5E1)),
                                      rec ? 1.6f * d : 1.0f * d);
 
-            std::wstring keyText = rec ? tr(StrId::HkPressKey) : (hk.empty() ? tr(StrId::HkNone) : formatHotkey(hk));
+            std::wstring keyText;
+            if (rec) {
+                keyText = st->recPeak.empty() ? std::wstring(tr(StrId::HkPressKey))
+                                              : (formatHotkey(st->recPeak) + L" + ...");
+            } else {
+                keyText = hk.empty() ? std::wstring(tr(StrId::HkNone)) : formatHotkey(hk);
+            }
             drawTextFast(st, (!hk.empty() || rec) ? st->fmtBodyBold.Get() : st->fmtBody.Get(), keyText, rcBox,
                          rec ? kColAccent : (hk.empty() ? kColTextSecond : kColTextPrimary),
                          DWRITE_TEXT_ALIGNMENT_CENTER);
 
-            bool hovRst = (st->hoverHotkey == (slot == 0 ? 1 : 3));
+            bool hovRst = (st->hoverHotkey == slot * 2 + 1);
             rt->FillRoundedRectangle(D2D1::RoundedRect(rcRst, 6.0f * d, 6.0f * d),
                                      setBrush(st, hovRst ? 0xF1F5F9 : 0xFFFFFF));
             rt->DrawRoundedRectangle(D2D1::RoundedRect(rcRst, 6.0f * d, 6.0f * d), setBrush(st, 0xCBD5E1), 1.0f * d);
@@ -1434,8 +1600,11 @@ void renderSettingsWindow(SettingsWinState* st) {
         y += rowH + 10.0f * d;
         drawHkRow(1, y, rowH, tr(StrId::OptHkCanvas), tr(StrId::OptHkCanvasDesc),
                   st->settings.hkCanvas, st->canHkOk, st->rcHkCanBox, st->rcHkCanReset);
+        y += rowH + 10.0f * d;
+        drawHkRow(2, y, rowH, tr(StrId::OptHkCanvasPass), tr(StrId::OptHkCanvasPassDesc),
+                  st->settings.hkCanvasPass, true, st->rcHkPassBox, st->rcHkPassReset);
 
-        bool hovAll = (st->hoverHotkey == 4);
+        bool hovAll = (st->hoverHotkey == 6);
         rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcHkResetAll, 6.0f * d, 6.0f * d),
                                  setBrush(st, hovAll ? 0xF1F5F9 : 0xFFFFFF));
         rt->DrawRoundedRectangle(D2D1::RoundedRect(st->rcHkResetAll, 6.0f * d, 6.0f * d), setBrush(st, 0xCBD5E1), 1.0f * d);
@@ -1811,7 +1980,7 @@ void renderSettingsWindow(SettingsWinState* st) {
         // 右侧产品信息与标语
         float tx = ix + isz + 22.0f * d;
         float trR = infoCard.right - 22.0f * d;
-        drawTextFast(st, st->fmtTitle.Get(), L"YGShot 1.0",
+        drawTextFast(st, st->fmtTitle.Get(), L"YGShot 1.1",
                      D2D1::RectF(tx, iy + 2.0f * d, trR, iy + 28.0f * d), kColTextPrimary);
         drawTextFast(st, st->fmtHead.Get(), L"最牛逼的截图画布工具",
                      D2D1::RectF(tx, iy + 34.0f * d, trR, iy + 58.0f * d), kColAccent);
@@ -2503,12 +2672,16 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (ptInF(pt, st->rcAutoSwitch)) st->hoverGeneral = 0;
                 else if (ptInF(pt, st->rcLangCombo)) st->hoverGeneral = 1;
                 else if (ptInF(pt, st->rcAutoSaveSwitch)) st->hoverGeneral = 2;
+                else if (ptInF(pt, st->rcOcrModePanel)) st->hoverGeneral = 3;
+                else if (ptInF(pt, st->rcOcrModeOverlay)) st->hoverGeneral = 4;
             } else if (st->page == SettingsPage::Hotkeys) {
                 if (ptInF(pt, st->rcHkCapBox)) st->hoverHotkey = 0;
                 else if (ptInF(pt, st->rcHkCapReset)) st->hoverHotkey = 1;
                 else if (ptInF(pt, st->rcHkCanBox)) st->hoverHotkey = 2;
                 else if (ptInF(pt, st->rcHkCanReset)) st->hoverHotkey = 3;
-                else if (ptInF(pt, st->rcHkResetAll)) st->hoverHotkey = 4;
+                else if (ptInF(pt, st->rcHkPassBox)) st->hoverHotkey = 4;
+                else if (ptInF(pt, st->rcHkPassReset)) st->hoverHotkey = 5;
+                else if (ptInF(pt, st->rcHkResetAll)) st->hoverHotkey = 6;
             } else if (st->page == SettingsPage::Collection) {
                 for (int i = 0; i < static_cast<int>(st->groupPills.size()); ++i) {
                     if (ptInF(pt, st->groupPills[i].rc)) { st->hoverGroupPill = i; break; }
@@ -2605,7 +2778,61 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
 
+    case WM_APP_REC_COMMIT:
+        if (st && st->recordingSlot >= 0) {
+            HotkeySpec picked = st->recPeak;
+            commitRecording(st, picked);
+            repaintNow(st);
+        }
+        return 0;
+
+    case WM_APP_REC_CANCEL:
+        if (st && st->recordingSlot >= 0) {
+            cancelRecording(st);
+            repaintNow(st);
+        }
+        return 0;
+
+    case WM_APP_REC_CLEAR:
+        if (st && st->recordingSlot >= 0) {
+            if (st->recordingSlot == 0) st->settings.hkCapture = {};
+            else if (st->recordingSlot == 1) st->settings.hkCanvas = {};
+            else st->settings.hkCanvasPass = {};
+            cancelRecording(st);
+            applyAndSaveSettings(st);
+            repaintNow(st);
+        }
+        return 0;
+
+    case WM_APP_REC_REPAINT:
+        if (st && st->recordingSlot >= 0) {
+            repaintNow(st);
+        }
+        return 0;
+
+    case WM_RBUTTONDOWN:
+        if (st && st->recordingSlot >= 0) {
+            if (!st->recPeak.empty() && !st->recPeak.hasMouse() && st->recPeak.totalCount() < 3) {
+                HotkeySpec picked = st->recPeak;
+                if (appendKeyToHotkey(picked, VK_RBUTTON)) {
+                    st->recSuppressNextRUp = true;
+                    commitRecording(st, picked);
+                    repaintNow(st);
+                    return 0;
+                }
+            }
+            st->recSuppressNextRUp = true;
+            cancelRecording(st);
+            repaintNow(st);
+            return 0;
+        }
+        break;
+
     case WM_RBUTTONUP:
+        if (st && st->recSuppressNextRUp) {
+            st->recSuppressNextRUp = false;
+            return 0;
+        }
         if (st && st->tagModalOpen) return 0;
         if (st && st->page == SettingsPage::Collection) {
             POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -2620,6 +2847,15 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_LBUTTONDOWN:
         if (st) {
+            // 正在录制且已按住至少 1 个键盘键时，点击鼠标左键直接录为“单键/组合键 + 左键”
+            if (st->recordingSlot >= 0 && !st->recPeak.empty() && !st->recPeak.hasMouse() && st->recPeak.totalCount() < 3) {
+                HotkeySpec picked = st->recPeak;
+                if (appendKeyToHotkey(picked, VK_LBUTTON)) {
+                    commitRecording(st, picked);
+                    repaintNow(st);
+                    return 0;
+                }
+            }
             POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             if (st->tagModalOpen) {
                 if (ptInF(pt, st->rcTagModalCancel)) { closeTagModal(st, false); return 0; }
@@ -2740,16 +2976,35 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     repaintNow(st);
                     return 0;
                 }
+                if (ptInF(pt, st->rcOcrModePanel)) {
+                    if (st->settings.ocrOverlayMode) {
+                        st->settings.ocrOverlayMode = false;
+                        applyAndSaveSettings(st);
+                        repaintNow(st);
+                    }
+                    return 0;
+                }
+                if (ptInF(pt, st->rcOcrModeOverlay)) {
+                    if (!st->settings.ocrOverlayMode) {
+                        st->settings.ocrOverlayMode = true;
+                        applyAndSaveSettings(st);
+                        repaintNow(st);
+                    }
+                    return 0;
+                }
             } else if (st->page == SettingsPage::Hotkeys) {
                 if (ptInF(pt, st->rcHkCapBox)) {
-                    st->recordingSlot = 0;
-                    setHotkeysSuspended(st, true);
+                    beginRecording(st, 0);
                     repaintNow(st);
                     return 0;
                 }
                 if (ptInF(pt, st->rcHkCanBox)) {
-                    st->recordingSlot = 1;
-                    setHotkeysSuspended(st, true);
+                    beginRecording(st, 1);
+                    repaintNow(st);
+                    return 0;
+                }
+                if (ptInF(pt, st->rcHkPassBox)) {
+                    beginRecording(st, 2);
                     repaintNow(st);
                     return 0;
                 }
@@ -2757,6 +3012,7 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     cancelRecording(st);
                     st->settings.hkCapture = defaultCaptureHotkey();
                     if (st->settings.hkCanvas == st->settings.hkCapture) st->settings.hkCanvas = {};
+                    if (st->settings.hkCanvasPass == st->settings.hkCapture) st->settings.hkCanvasPass = {};
                     applyAndSaveSettings(st);
                     repaintNow(st);
                     return 0;
@@ -2765,6 +3021,16 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     cancelRecording(st);
                     st->settings.hkCanvas = defaultCanvasHotkey();
                     if (st->settings.hkCapture == st->settings.hkCanvas) st->settings.hkCapture = {};
+                    if (st->settings.hkCanvasPass == st->settings.hkCanvas) st->settings.hkCanvasPass = {};
+                    applyAndSaveSettings(st);
+                    repaintNow(st);
+                    return 0;
+                }
+                if (ptInF(pt, st->rcHkPassReset)) {
+                    cancelRecording(st);
+                    st->settings.hkCanvasPass = defaultCanvasPassHotkey();
+                    if (st->settings.hkCapture == st->settings.hkCanvasPass) st->settings.hkCapture = {};
+                    if (st->settings.hkCanvas == st->settings.hkCanvasPass) st->settings.hkCanvas = {};
                     applyAndSaveSettings(st);
                     repaintNow(st);
                     return 0;
@@ -2773,6 +3039,7 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     cancelRecording(st);
                     st->settings.hkCapture = defaultCaptureHotkey();
                     st->settings.hkCanvas = defaultCanvasHotkey();
+                    st->settings.hkCanvasPass = defaultCanvasPassHotkey();
                     applyAndSaveSettings(st);
                     repaintNow(st);
                     return 0;
@@ -2954,37 +3221,28 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SYSKEYDOWN:
         if (st) {
             if (st->recordingSlot >= 0) {
+                // 录制态由临时低级键盘钩子 recKeyHookProc 统一处理（此处仅作钩子安装失败时的兜底）
+                if (st->recKeyHook) return 0;
                 UINT vk = static_cast<UINT>(wp);
-                if (vk == VK_ESCAPE) {
+                if (vk == VK_ESCAPE && st->recPeak.empty()) {
                     cancelRecording(st);
                     repaintNow(st);
                     return 0;
                 }
-                if (vk == VK_DELETE || vk == VK_BACK) {
+                if ((vk == VK_DELETE || vk == VK_BACK) && st->recPeak.empty()) {
                     if (st->recordingSlot == 0) st->settings.hkCapture = {};
-                    else st->settings.hkCanvas = {};
+                    else if (st->recordingSlot == 1) st->settings.hkCanvas = {};
+                    else st->settings.hkCanvasPass = {};
                     cancelRecording(st);
                     applyAndSaveSettings(st);
                     repaintNow(st);
                     return 0;
                 }
-                UINT mods = 0;
-                if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
-                if (GetKeyState(VK_MENU) & 0x8000)    mods |= MOD_ALT;
-                if (GetKeyState(VK_SHIFT) & 0x8000)   mods |= MOD_SHIFT;
-                if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
-
-                if (isAcceptableHotkey(mods, vk)) {
-                    HotkeySpec picked{ mods, vk };
-                    if (st->recordingSlot == 0) {
-                        if (st->settings.hkCanvas == picked) st->settings.hkCanvas = {};
-                        st->settings.hkCapture = picked;
-                    } else {
-                        if (st->settings.hkCapture == picked) st->settings.hkCapture = {};
-                        st->settings.hkCanvas = picked;
+                if (appendKeyToHotkey(st->recPeak, vk)) {
+                    if (st->recPeak.totalCount() >= 3) {
+                        HotkeySpec picked = st->recPeak;
+                        commitRecording(st, picked);
                     }
-                    cancelRecording(st);
-                    applyAndSaveSettings(st);
                     repaintNow(st);
                 }
                 return 0;

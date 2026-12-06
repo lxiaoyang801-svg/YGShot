@@ -13,7 +13,7 @@ void showOcrResultPanel(HINSTANCE hInst, HWND owner, const OcrResult& res, RECT 
 void showOcrResultPanel(HINSTANCE hInst, HWND owner, const OcrResult& res, POINT anchorScreen,
                         bool autoCloseOnBlur = false, std::function<void()> onCopied = nullptr);
 
-// 复用同一无标题栏自动关闭卡片样式展示离线翻译结果（支持「仅译文 / 双语对照」一键切换）
+// 复用同一无标题栏自动关闭卡片样式展示离线翻译结果（支持「仅译文 / 双语对照 / 表格 / Markdown」一键切换）
 void showTranslateResultPanel(HINSTANCE hInst, HWND owner,
                               const std::wstring& direction,
                               const std::wstring& translatedText,
@@ -21,7 +21,8 @@ void showTranslateResultPanel(HINSTANCE hInst, HWND owner,
                               size_t lineCount, double totalMs,
                               RECT anchorRectScreen,
                               bool autoCloseOnBlur = false,
-                              std::function<void()> onCopied = nullptr);
+                              std::function<void()> onCopied = nullptr,
+                              const std::wstring& translatedTableText = L"");
 
 void showTranslateResultPanel(HINSTANCE hInst, HWND owner,
                               const std::wstring& direction,
@@ -30,7 +31,13 @@ void showTranslateResultPanel(HINSTANCE hInst, HWND owner,
                               size_t lineCount, double totalMs,
                               POINT anchorScreen,
                               bool autoCloseOnBlur = false,
-                              std::function<void()> onCopied = nullptr);
+                              std::function<void()> onCopied = nullptr,
+                              const std::wstring& translatedTableText = L"");
+
+// 从 OCR TSV 表格提取非空单元格文本列表，并将译文按原行列结构精确回填为译文 TSV 表格
+std::vector<std::wstring> extractTsvNonEmptyCells(const std::wstring& tsv);
+std::wstring rebuildTsvWithTranslatedCells(const std::wstring& srcTsv,
+                                           const std::vector<std::wstring>& translatedCells);
 
 // 在选区旁立即展开/原地跟随面板并显示加载状态（参考 sniplite panel_place）
 void placeOcrPanelForRect(HINSTANCE hInst, HWND owner, RECT anchorRectScreen,

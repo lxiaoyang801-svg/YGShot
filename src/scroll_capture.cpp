@@ -198,6 +198,7 @@ bool ScrollStitcher::init(int width, int height) {
     w_ = width;
     h_ = height;
     cols_ = std::min(width, std::clamp(width / 5, 48, 128));
+    maskCols_ = (width + 7) / 8;
     rowBytes_ = static_cast<size_t>(w_) * 4;
     maxRows_ = std::max(2 * h_, std::min(kMaxRows, static_cast<int>(kMaxBytes / rowBytes_)));
 
@@ -205,6 +206,9 @@ bool ScrollStitcher::init(int width, int height) {
         canvas_.reserve(std::min<size_t>(kMaxBytes, static_cast<size_t>(h_) * 6 * rowBytes_));
         canvasLum_.reserve(static_cast<size_t>(h_) * 6 * static_cast<size_t>(cols_));
         canvasFeat_.reserve(static_cast<size_t>(h_) * 6 * static_cast<size_t>(cols_));
+        canvasStatic_.reserve(static_cast<size_t>(h_) * 6 * static_cast<size_t>(maskCols_));
+        frameStatic_.assign(static_cast<size_t>(h_) * static_cast<size_t>(maskCols_), 0);
+        staticRaw_.assign(static_cast<size_t>(h_) * static_cast<size_t>(maskCols_), 0);
         prevPixels_.resize(static_cast<size_t>(h_) * rowBytes_);
         badScratch_.reserve(static_cast<size_t>(h_));
     } catch (...) {
@@ -215,15 +219,19 @@ bool ScrollStitcher::init(int width, int height) {
 }
 
 void ScrollStitcher::reset() {
-    w_ = h_ = cols_ = maxRows_ = 0;
+    w_ = h_ = cols_ = maskCols_ = maxRows_ = 0;
     rowBytes_ = 0;
     first_ = true;
     lost_ = false;
     full_ = false;
     tailRefreshed_ = false;
-    canvas_.clear();     canvas_.shrink_to_fit();
-    canvasLum_.clear();  canvasLum_.shrink_to_fit();
-    canvasFeat_.clear(); canvasFeat_.shrink_to_fit();
+    bottomBarTrimmed_ = false;
+    canvas_.clear();       canvas_.shrink_to_fit();
+    canvasLum_.clear();    canvasLum_.shrink_to_fit();
+    canvasFeat_.clear();   canvasFeat_.shrink_to_fit();
+    canvasStatic_.clear(); canvasStatic_.shrink_to_fit();
+    frameStatic_.clear();  frameStatic_.shrink_to_fit();
+    staticRaw_.clear();    staticRaw_.shrink_to_fit();
     canvasH_ = 0;
     pos_ = 0;
     predicted_ = 0;
@@ -248,6 +256,153 @@ void ScrollStitcher::syncCanvasCache(int dstStart, int srcStart, int rows, const
     std::memcpy(canvasFeat_.data() + static_cast<size_t>(dstStart) * cStride,
                 cur.feat.data() + static_cast<size_t>(srcStart) * cStride,
                 static_cast<size_t>(rows) * cStride);
+}
+
+void ScrollStitcher::detectStaticOverlay(const uint8_t* frame, int shift, int prevPos) {
+    if (!frame || prevPixels_.empty() || maskCols_ <= 0 || std::abs(shift) < 6) return;
+    const int cTop = contentTop();
+    const int cBot = contentBottom();
+    const size_t mStride = static_cast<size_t>(maskCols_);
+    std::fill(staticRaw_.begin(), staticRaw_.end(), static_cast<uint8_t>(0));
+    std::vector<uint8_t> rowSame(mStride, 0);
+
+    for (int y = cTop; y < cBot; ++y) {
+        const uint8_t* curRow = frame + static_cast<size_t>(y) * rowBytes_;
+        const uint8_t* prevRow = prevPixels_.data() + static_cast<size_t>(y) * rowBytes_;
+        uint8_t* rawOut = staticRaw_.data() + static_cast<size_t>(y) * mStride;
+        std::fill(rowSame.begin(), rowSame.end(), static_cast<uint8_t>(0));
+
+        // 估计当前行两侧背景基准色（跳过滚动条，取左右内缩像素均值）
+        const int bgL = std::min(w_ - 1, std::max(0, w_ / 16));
+        const int bgR = std::max(0, std::min(w_ - 1, w_ - std::max(16, w_ / 16)));
+        const uint8_t* pBgL = curRow + static_cast<size_t>(bgL) * 4;
+        const uint8_t* pBgR = curRow + static_cast<size_t>(bgR) * 4;
+
+        for (int bx = 0; bx < maskCols_; ++bx) {
+            const int x0 = bx * 8;
+            const int x1 = std::min(w_, x0 + 8);
+            int sumSame = 0, maxSame = 0;
+            int minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0;
+            int sumB = 0, sumG = 0, sumR = 0, cnt = 0;
+            for (int x = x0; x < x1; ++x) {
+                const uint8_t* cp = curRow + static_cast<size_t>(x) * 4;
+                const uint8_t* pp = prevRow + static_cast<size_t>(x) * 4;
+                int d = std::max({ std::abs(int(cp[0]) - int(pp[0])),
+                                   std::abs(int(cp[1]) - int(pp[1])),
+                                   std::abs(int(cp[2]) - int(pp[2])) });
+                sumSame += d;
+                if (d > maxSame) maxSame = d;
+                sumB += cp[0]; sumG += cp[1]; sumR += cp[2];
+                minB = std::min(minB, int(cp[0])); maxB = std::max(maxB, int(cp[0]));
+                minG = std::min(minG, int(cp[1])); maxG = std::max(maxG, int(cp[1]));
+                minR = std::min(minR, int(cp[2])); maxR = std::max(maxR, int(cp[2]));
+                ++cnt;
+            }
+            if (cnt <= 0) continue;
+            if (maxSame <= 10 && sumSame <= cnt * 4) {
+                rowSame[bx] = 1;
+                int range = std::max({ maxR - minR, maxG - minG, maxB - minB });
+                int avgB = sumB / cnt, avgG = sumG / cnt, avgR = sumR / cnt;
+                int diffL = std::max({ std::abs(avgB - int(pBgL[0])), std::abs(avgG - int(pBgL[1])), std::abs(avgR - int(pBgL[2])) });
+                int diffR = std::max({ std::abs(avgB - int(pBgR[0])), std::abs(avgG - int(pBgR[1])), std::abs(avgR - int(pBgR[2])) });
+                // 含明显纹理 或 明显异于页面底色的实心色块（如红 ↓ 按钮/蓝色输入法栏），绝不误伤纯白行间距
+                if (range >= 16 || std::min(diffL, diffR) >= 24) {
+                    rawOut[bx] = 1;
+                }
+            }
+        }
+
+        // 水平闭合：若同一行两个静态边框格间距 <= 32 格(256px) 且中间全部静止，一并标为悬浮窗内部（如白底蓝框气泡）
+        int lastHit = -1;
+        for (int bx = 0; bx < maskCols_; ++bx) {
+            if (rawOut[bx]) {
+                if (lastHit >= 0 && bx - lastHit > 1 && bx - lastHit <= 32) {
+                    bool allStatic = true;
+                    for (int k = lastHit + 1; k < bx; ++k) {
+                        if (!rowSame[k]) { allStatic = false; break; }
+                    }
+                    if (allStatic) {
+                        for (int k = lastHit + 1; k < bx; ++k) rawOut[k] = 1;
+                    }
+                }
+                lastHit = bx;
+            }
+        }
+    }
+
+    // 去噪并向四周轻度膨胀（左右 1 格=8px、上下 3 行），覆盖输入法条/气泡圆角与阴影边
+    std::fill(frameStatic_.begin(), frameStatic_.end(), static_cast<uint8_t>(0));
+    for (int y = cTop; y < cBot; ++y) {
+        const uint8_t* rCur = staticRaw_.data() + static_cast<size_t>(y) * mStride;
+        for (int bx = 0; bx < maskCols_; ++bx) {
+            if (!rCur[bx]) continue;
+            bool hasNeighbor = (bx > 0 && rCur[bx - 1]) || (bx + 1 < maskCols_ && rCur[bx + 1]) ||
+                               (y > cTop && staticRaw_[static_cast<size_t>(y - 1) * mStride + bx]) ||
+                               (y + 1 < cBot && staticRaw_[static_cast<size_t>(y + 1) * mStride + bx]);
+            if (!hasNeighbor) continue;
+            int yLo = std::max(cTop, y - 3);
+            int yHi = std::min(cBot - 1, y + 3);
+            int xLo = std::max(0, bx - 1);
+            int xHi = std::min(maskCols_ - 1, bx + 1);
+            for (int yy = yLo; yy <= yHi; ++yy) {
+                uint8_t* outRow = frameStatic_.data() + static_cast<size_t>(yy) * mStride;
+                for (int xx = xLo; xx <= xHi; ++xx) outRow[xx] = 1;
+            }
+        }
+    }
+
+    // 回标上一帧落点对应的画布格，确保第 1 帧印进去的悬浮物在滑出悬浮区后自动洗净
+    for (int y = cTop; y < cBot; ++y) {
+        int cy = prevPos + y;
+        if (cy < cTop || cy >= canvasH_) continue;
+        const uint8_t* fRow = frameStatic_.data() + static_cast<size_t>(y) * mStride;
+        uint8_t* cRow = canvasStatic_.data() + static_cast<size_t>(cy) * mStride;
+        for (int bx = 0; bx < maskCols_; ++bx) {
+            if (fRow[bx]) cRow[bx] = 1;
+        }
+    }
+}
+
+void ScrollStitcher::cleanStaticCellsInCanvas(const uint8_t* frame, const FrameProfile& cur) {
+    if (!frame || maskCols_ <= 0 || cols_ <= 0 || cur.cols != cols_) return;
+    const int cTop = contentTop();
+    const int cBot = contentBottom();
+    const size_t mStride = static_cast<size_t>(maskCols_);
+    const size_t cStride = static_cast<size_t>(cols_);
+
+    for (int y = cTop; y < cBot; ++y) {
+        const int cy = pos_ + y;
+        if (cy < cTop || cy >= canvasH_) continue;
+        const uint8_t* fMask = frameStatic_.data() + static_cast<size_t>(y) * mStride;
+        uint8_t* cMask = canvasStatic_.data() + static_cast<size_t>(cy) * mStride;
+        bool rowCleaned = false;
+        for (int bx = 0; bx < maskCols_; ++bx) {
+            if (cMask[bx] && !fMask[bx]) {
+                const int x0 = bx * 8;
+                const int x1 = std::min(w_, x0 + 8);
+                std::memcpy(canvas_.data() + static_cast<size_t>(cy) * rowBytes_ + static_cast<size_t>(x0) * 4,
+                            frame + static_cast<size_t>(y) * rowBytes_ + static_cast<size_t>(x0) * 4,
+                            static_cast<size_t>(x1 - x0) * 4);
+                cMask[bx] = 0;
+                rowCleaned = true;
+            }
+        }
+        if (rowCleaned) {
+            // 同步更新受影响行的亮度/特征抽样缓存
+            uint8_t* dstLum = canvasLum_.data() + static_cast<size_t>(cy) * cStride;
+            uint8_t* dstFeat = canvasFeat_.data() + static_cast<size_t>(cy) * cStride;
+            const uint8_t* srcLum = cur.lum.data() + static_cast<size_t>(y) * cStride;
+            const uint8_t* srcFeat = cur.feat.data() + static_cast<size_t>(y) * cStride;
+            for (int c = 0; c < cols_; ++c) {
+                int bx = cur.sampleX(c) / 8;
+                if (bx < maskCols_ && !cMask[bx]) {
+                    dstLum[c] = srcLum[c];
+                    dstFeat[c] = srcFeat[c];
+                }
+            }
+            dirtyFromRow_ = std::min(dirtyFromRow_, cy);
+        }
+    }
 }
 
 ScrollStitcher::Step ScrollStitcher::matchStep(const FrameProfile& prev, const FrameProfile& cur,
@@ -404,7 +559,8 @@ ScrollStitcher::Step ScrollStitcher::matchStep(const FrameProfile& prev, const F
 int ScrollStitcher::canvasBadAt(const FrameProfile& cur, int frameTop, int rowStep, int colStep) const {
     const int topY = contentTop();
     const int botY = contentBottom();
-    const int yStart = std::max(topY, -frameTop);
+    // 向上超出画布顶部（frameTop < 0）时，跳过画布固定顶栏 [0, topY)，仅在滚动内容区比对
+    const int yStart = std::max(topY, topY - frameTop);
     const int yEnd   = std::min(botY, canvasH_ - frameTop);
     if (yEnd - yStart < std::max(12, (botY - topY) / 10)) return kBadScale;
 
@@ -439,8 +595,11 @@ int ScrollStitcher::canvasBadAt(const FrameProfile& cur, int frameTop, int rowSt
 
 ScrollStitcher::Placed ScrollStitcher::scanAround(const FrameProfile& cur, int predicted, int win) const {
     Placed out{};
-    const int minTop = -contentTop();
-    const int maxTop = std::max(minTop, canvasH_ - contentTop() - 16);
+    const int contentH = std::max(1, contentBottom() - contentTop());
+    const int minOverlap = std::max(12, contentH / 10);
+    // 允许 frameTop 负到 -(contentH - minOverlap)，从而支持向上滚动时往画布顶部生长
+    const int minTop = -(contentH - minOverlap);
+    const int maxTop = std::max(0, canvasH_ - contentTop() - minOverlap);
     int lo = std::clamp(predicted - win, minTop, maxTop);
     int hi = std::clamp(predicted + win, minTop, maxTop);
     if (lo > hi) return out;
@@ -528,17 +687,21 @@ void ScrollStitcher::growDown(const uint8_t* frame, const FrameProfile& cur) {
     const int targetBottom = pos_ + cBot;
     if (targetBottom <= cTop) return;
 
+    const int oldH = canvasH_;
     int grow = std::max(0, targetBottom - canvasH_);
     const int newH = std::min(maxRows_, std::max(canvasH_, targetBottom));
     if (newH > canvasH_) {
         canvas_.resize(static_cast<size_t>(newH) * rowBytes_);
         canvasLum_.resize(static_cast<size_t>(newH) * static_cast<size_t>(cols_));
         canvasFeat_.resize(static_cast<size_t>(newH) * static_cast<size_t>(cols_));
+        canvasStatic_.resize(static_cast<size_t>(newH) * static_cast<size_t>(maskCols_), 0);
         canvasH_ = newH;
+        if (fixedBottom_ > 0) bottomBarTrimmed_ = true;
     }
     if (canvasH_ >= maxRows_) full_ = true;
 
-    // 深度覆盖式追加（覆盖高达 2/3 内容高度），用当前帧中上部纯净像素彻底洗净底部悬浮按钮与渐变遮罩
+    // 深度覆盖式追加（覆盖高达 2/3 内容高度），用当前帧中上部纯净像素彻底洗净底部悬浮按钮与渐变遮罩；
+    // 同时对画布已有行跳过当前帧检测到的静态悬浮物（如桌面输入法条），杜绝覆写制造叠影
     int crop = std::clamp(std::max((contentH * 2) / 3, contentH / 3 + grow), 1, contentH);
     int srcStart = cBot - crop;
     int dstStart = pos_ + srcStart;
@@ -550,16 +713,114 @@ void ScrollStitcher::growDown(const uint8_t* frame, const FrameProfile& cur) {
     int copyRows = std::min(cBot - srcStart, canvasH_ - dstStart);
     if (copyRows <= 0) return;
 
-    std::memcpy(canvas_.data() + static_cast<size_t>(dstStart) * rowBytes_,
-                frame + static_cast<size_t>(srcStart) * rowBytes_,
-                static_cast<size_t>(copyRows) * rowBytes_);
-    syncCanvasCache(dstStart, srcStart, copyRows, cur);
+    const size_t mStride = static_cast<size_t>(maskCols_);
+    const size_t cStride = static_cast<size_t>(cols_);
+    for (int r = 0; r < copyRows; ++r) {
+        const int sy = srcStart + r;
+        const int dy = dstStart + r;
+        const bool isNewRow = (dy >= oldH);
+        const uint8_t* fMask = frameStatic_.data() + static_cast<size_t>(sy) * mStride;
+        uint8_t* cMask = canvasStatic_.data() + static_cast<size_t>(dy) * mStride;
+        if (isNewRow) {
+            std::memcpy(canvas_.data() + static_cast<size_t>(dy) * rowBytes_,
+                        frame + static_cast<size_t>(sy) * rowBytes_,
+                        rowBytes_);
+            std::memcpy(cMask, fMask, mStride);
+            syncCanvasCache(dy, sy, 1, cur);
+        } else {
+            bool anyStatic = false;
+            for (int bx = 0; bx < maskCols_; ++bx) {
+                if (fMask[bx]) { anyStatic = true; break; }
+            }
+            if (!anyStatic) {
+                std::memcpy(canvas_.data() + static_cast<size_t>(dy) * rowBytes_,
+                            frame + static_cast<size_t>(sy) * rowBytes_,
+                            rowBytes_);
+                std::fill(cMask, cMask + mStride, static_cast<uint8_t>(0));
+                syncCanvasCache(dy, sy, 1, cur);
+            } else {
+                for (int bx = 0; bx < maskCols_; ++bx) {
+                    if (!fMask[bx]) {
+                        const int x0 = bx * 8;
+                        const int x1 = std::min(w_, x0 + 8);
+                        std::memcpy(canvas_.data() + static_cast<size_t>(dy) * rowBytes_ + static_cast<size_t>(x0) * 4,
+                                    frame + static_cast<size_t>(sy) * rowBytes_ + static_cast<size_t>(x0) * 4,
+                                    static_cast<size_t>(x1 - x0) * 4);
+                        cMask[bx] = 0;
+                    }
+                }
+                uint8_t* dstLum = canvasLum_.data() + static_cast<size_t>(dy) * cStride;
+                uint8_t* dstFeat = canvasFeat_.data() + static_cast<size_t>(dy) * cStride;
+                const uint8_t* srcLum = cur.lum.data() + static_cast<size_t>(sy) * cStride;
+                const uint8_t* srcFeat = cur.feat.data() + static_cast<size_t>(sy) * cStride;
+                for (int c = 0; c < cols_; ++c) {
+                    int bx = cur.sampleX(c) / 8;
+                    if (bx < maskCols_ && !fMask[bx]) {
+                        dstLum[c] = srcLum[c];
+                        dstFeat[c] = srcFeat[c];
+                    }
+                }
+            }
+        }
+    }
     dirtyFromRow_ = std::min(dirtyFromRow_, dstStart);
+    cleanStaticCellsInCanvas(frame, cur);
 }
 
 void ScrollStitcher::growUp(const uint8_t* frame, const FrameProfile& cur) {
     const int cTop = contentTop();
     const int cBot = contentBottom();
+    const int contentH = std::max(1, cBot - cTop);
+
+    // 向上滚动超出当前画布顶部（pos_ < 0）时，保留固定顶栏 [0, cTop) 不动，
+    // 将原有滚动内容 [cTop, canvasH_) 整体下移 grow 行，腾出顶部空间拼接新内容
+    int grow = 0;
+    if (pos_ < 0) {
+        const int want = -pos_;
+        grow = std::min(want, std::max(0, maxRows_ - canvasH_));
+        if (grow > 0) {
+            const int oldH = canvasH_;
+            const int newH = oldH + grow;
+            canvas_.resize(static_cast<size_t>(newH) * rowBytes_);
+            canvasLum_.resize(static_cast<size_t>(newH) * static_cast<size_t>(cols_));
+            canvasFeat_.resize(static_cast<size_t>(newH) * static_cast<size_t>(cols_));
+            canvasStatic_.resize(static_cast<size_t>(newH) * static_cast<size_t>(maskCols_), 0);
+
+            const int moveRows = std::max(0, oldH - cTop);
+            if (moveRows > 0) {
+                std::memmove(canvas_.data() + static_cast<size_t>(cTop + grow) * rowBytes_,
+                             canvas_.data() + static_cast<size_t>(cTop) * rowBytes_,
+                             static_cast<size_t>(moveRows) * rowBytes_);
+                const size_t cStride = static_cast<size_t>(cols_);
+                std::memmove(canvasLum_.data() + static_cast<size_t>(cTop + grow) * cStride,
+                             canvasLum_.data() + static_cast<size_t>(cTop) * cStride,
+                             static_cast<size_t>(moveRows) * cStride);
+                std::memmove(canvasFeat_.data() + static_cast<size_t>(cTop + grow) * cStride,
+                             canvasFeat_.data() + static_cast<size_t>(cTop) * cStride,
+                             static_cast<size_t>(moveRows) * cStride);
+                const size_t mStride = static_cast<size_t>(maskCols_);
+                std::memmove(canvasStatic_.data() + static_cast<size_t>(cTop + grow) * mStride,
+                             canvasStatic_.data() + static_cast<size_t>(cTop) * mStride,
+                             static_cast<size_t>(moveRows) * mStride);
+            }
+            canvasH_ = newH;
+            pos_ += grow;
+            predicted_ += grow;
+        }
+        if (canvasH_ >= maxRows_) full_ = true;
+    }
+
+    // 同步刷新最新固定顶栏（若存在），保持顶栏清晰
+    if (cTop > 0 && cTop <= canvasH_) {
+        std::memcpy(canvas_.data(), frame, static_cast<size_t>(cTop) * rowBytes_);
+        syncCanvasCache(0, 0, cTop, cur);
+    }
+
+    // 向上滚动时新内容在顶部 [cTop, cTop + grow)，下方已是前面写入的纯净画布：
+    // 仅写入新露出的顶部行 + 顶部极小平滑缓冲带（<=24px），严禁拿视口中下部覆盖画布，
+    // 并跳过静态悬浮物（如桌面搜狗输入法状态栏）彻底杜绝向上滚动反复叠影！
+    const int margin = std::min(contentH / 8, 24);
+    const int writeRows = std::clamp(grow + margin, 1, contentH);
     int srcStart = cTop;
     int dstStart = pos_ + srcStart;
     if (dstStart < cTop) {
@@ -567,14 +828,51 @@ void ScrollStitcher::growUp(const uint8_t* frame, const FrameProfile& cur) {
         srcStart += delta;
         dstStart = cTop;
     }
-    int copyRows = std::min(cBot - srcStart, canvasH_ - dstStart);
-    if (copyRows <= 0) return;
+    int maxSrcEnd = std::min(cBot, cTop + writeRows);
+    int copyRows = std::min(maxSrcEnd - srcStart, canvasH_ - dstStart);
 
-    std::memcpy(canvas_.data() + static_cast<size_t>(dstStart) * rowBytes_,
-                frame + static_cast<size_t>(srcStart) * rowBytes_,
-                static_cast<size_t>(copyRows) * rowBytes_);
-    syncCanvasCache(dstStart, srcStart, copyRows, cur);
-    dirtyFromRow_ = std::min(dirtyFromRow_, dstStart);
+    const size_t mStride = static_cast<size_t>(maskCols_);
+    const size_t cStride = static_cast<size_t>(cols_);
+    for (int r = 0; r < copyRows; ++r) {
+        const int sy = srcStart + r;
+        const int dy = dstStart + r;
+        const bool isNewRow = (dy < cTop + grow);
+        const uint8_t* fMask = frameStatic_.data() + static_cast<size_t>(sy) * mStride;
+        uint8_t* cMask = canvasStatic_.data() + static_cast<size_t>(dy) * mStride;
+        if (isNewRow) {
+            std::memcpy(canvas_.data() + static_cast<size_t>(dy) * rowBytes_,
+                        frame + static_cast<size_t>(sy) * rowBytes_,
+                        rowBytes_);
+            std::memcpy(cMask, fMask, mStride);
+            syncCanvasCache(dy, sy, 1, cur);
+        } else {
+            for (int bx = 0; bx < maskCols_; ++bx) {
+                if (!fMask[bx]) {
+                    const int x0 = bx * 8;
+                    const int x1 = std::min(w_, x0 + 8);
+                    std::memcpy(canvas_.data() + static_cast<size_t>(dy) * rowBytes_ + static_cast<size_t>(x0) * 4,
+                                frame + static_cast<size_t>(sy) * rowBytes_ + static_cast<size_t>(x0) * 4,
+                                static_cast<size_t>(x1 - x0) * 4);
+                    cMask[bx] = 0;
+                }
+            }
+            uint8_t* dstLum = canvasLum_.data() + static_cast<size_t>(dy) * cStride;
+            uint8_t* dstFeat = canvasFeat_.data() + static_cast<size_t>(dy) * cStride;
+            const uint8_t* srcLum = cur.lum.data() + static_cast<size_t>(sy) * cStride;
+            const uint8_t* srcFeat = cur.feat.data() + static_cast<size_t>(sy) * cStride;
+            for (int c = 0; c < cols_; ++c) {
+                int bx = cur.sampleX(c) / 8;
+                if (bx < maskCols_ && !fMask[bx]) {
+                    dstLum[c] = srcLum[c];
+                    dstFeat[c] = srcFeat[c];
+                }
+            }
+        }
+    }
+    dirtyFromRow_ = (grow > 0) ? 0 : std::min(dirtyFromRow_, dstStart);
+
+    // 当原本被静态悬浮物（如输入法条）挡住的内容往下滚出悬浮区后，立即用纯净像素将其彻底洗净
+    cleanStaticCellsInCanvas(frame, cur);
 }
 
 void ScrollStitcher::updateBands(const Step& s) {
@@ -595,8 +893,10 @@ void ScrollStitcher::updateBands(const Step& s) {
         bottomMiss_ = 0;
         int prevFixed = fixedBottom_;
         fixedBottom_ = candBottom_;
-        if (prevFixed == 0 && canvasH_ > pos_ + contentBottom() && canvasH_ <= pos_ + h_) {
+        // 仅在向下滚动时暂扣固定底栏（向上滚动时画布最末尾本就是首帧的真实底栏，不可误删）
+        if (prevFixed == 0 && s.shift < 0 && canvasH_ > pos_ + contentBottom() && canvasH_ <= pos_ + h_) {
             truncateRows(pos_ + contentBottom());
+            bottomBarTrimmed_ = true;
         }
     } else if (fixedBottom_ > 0 && ++bottomMiss_ >= 3) {
         fixedBottom_ = candBottom_ = bottomHits_ = bottomMiss_ = 0;
@@ -621,6 +921,8 @@ bool ScrollStitcher::feedFrame(const uint32_t* bgraTopDown) {
         canvas_.resize(static_cast<size_t>(canvasH_) * rowBytes_);
         canvasLum_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(cols_));
         canvasFeat_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(cols_));
+        canvasStatic_.assign(static_cast<size_t>(canvasH_) * static_cast<size_t>(maskCols_), 0);
+        std::fill(frameStatic_.begin(), frameStatic_.end(), static_cast<uint8_t>(0));
         std::memcpy(canvas_.data(), frame, static_cast<size_t>(h_) * rowBytes_);
         syncCanvasCache(0, 0, h_, cur);
         pos_ = predicted_ = dirtyFromRow_ = 0;
@@ -645,13 +947,18 @@ bool ScrollStitcher::feedFrame(const uint32_t* bgraTopDown) {
         const int candPos = predicted_ + deltaPos;
 
         // 极速快校验：高置信度帧间位移直接核验 candPos ± 2px（仅 5 点，<0.1ms），命中即免除大范围搜索
+        const int contentH = std::max(1, contentBottom() - contentTop());
+        const int minOverlap = std::max(12, contentH / 10);
+        const int minTop = -(contentH - minOverlap);
+        const int maxTop = std::max(0, canvasH_ - contentTop() - minOverlap);
+
         Placed pl{};
         int bestTop = candPos;
         int bestBad = kBadScale;
-        const int quickRowStep = std::max(1, (contentBottom() - contentTop()) / 80);
+        const int quickRowStep = std::max(1, contentH / 80);
         for (int d = -2; d <= 2; ++d) {
             int t = candPos + d;
-            if (t < -contentTop() || t > canvasH_ - contentTop() - 12) continue;
+            if (t < minTop || t > maxTop) continue;
             int b = canvasBadAt(cur, t, quickRowStep, 1);
             if (b < bestBad) { bestBad = b; bestTop = t; }
         }
@@ -664,19 +971,23 @@ bool ScrollStitcher::feedFrame(const uint32_t* bgraTopDown) {
         }
 
         if (pl.ok) {
+            const int prevPos = pos_;
+            detectStaticOverlay(frame, st.shift, prevPos);
             pos_ = predicted_ = pl.top;
             lastShift_ = st.shift;
             haveShift_ = true;
             lostMotion_ = 0;
             lost_ = false;
             tailRefreshed_ = false;
-            if (pos_ + contentBottom() > canvasH_ || deltaPos > 0) growDown(frame, cur);
-            else growUp(frame, cur);
+            if (pos_ < 0 || deltaPos < 0) growUp(frame, cur);
+            else growDown(frame, cur);
             setBaseline(std::move(cur), frame);
             return true;
         }
 
-        if (deltaPos > 0 && candPos > pos_ && candPos <= canvasH_ - 16) {
+        if (deltaPos > 0 && candPos > pos_ && candPos <= maxTop) {
+            const int prevPos = pos_;
+            detectStaticOverlay(frame, st.shift, prevPos);
             pos_ = predicted_ = std::max(0, candPos);
             lastShift_ = st.shift;
             haveShift_ = true;
@@ -684,6 +995,19 @@ bool ScrollStitcher::feedFrame(const uint32_t* bgraTopDown) {
             lost_ = false;
             tailRefreshed_ = false;
             growDown(frame, cur);
+            setBaseline(std::move(cur), frame);
+            return true;
+        }
+        if (deltaPos < 0 && candPos < pos_ && candPos >= minTop) {
+            const int prevPos = pos_;
+            detectStaticOverlay(frame, st.shift, prevPos);
+            pos_ = predicted_ = candPos;
+            lastShift_ = st.shift;
+            haveShift_ = true;
+            lostMotion_ = 0;
+            lost_ = false;
+            tailRefreshed_ = false;
+            growUp(frame, cur);
             setBaseline(std::move(cur), frame);
             return true;
         }
@@ -736,10 +1060,36 @@ bool ScrollStitcher::refreshTail(const uint32_t* bgraTopDown) {
     int dstStart = pos_ + cTop;
     int copyRows = std::min(cBot - cTop, canvasH_ - dstStart);
     if (copyRows > 0 && dstStart >= 0) {
-        std::memcpy(canvas_.data() + static_cast<size_t>(dstStart) * rowBytes_,
-                    frame + static_cast<size_t>(cTop) * rowBytes_,
-                    static_cast<size_t>(copyRows) * rowBytes_);
-        syncCanvasCache(dstStart, cTop, copyRows, cur);
+        const size_t mStride = static_cast<size_t>(maskCols_);
+        const size_t cStride = static_cast<size_t>(cols_);
+        for (int r = 0; r < copyRows; ++r) {
+            const int sy = cTop + r;
+            const int dy = dstStart + r;
+            const uint8_t* fMask = frameStatic_.data() + static_cast<size_t>(sy) * mStride;
+            uint8_t* cMask = canvasStatic_.data() + static_cast<size_t>(dy) * mStride;
+            for (int bx = 0; bx < maskCols_; ++bx) {
+                // 静止刷新跳过屏幕固定悬浮物格，避免停稳瞬间把桌面输入法条又印进画布
+                if (!fMask[bx]) {
+                    const int x0 = bx * 8;
+                    const int x1 = std::min(w_, x0 + 8);
+                    std::memcpy(canvas_.data() + static_cast<size_t>(dy) * rowBytes_ + static_cast<size_t>(x0) * 4,
+                                frame + static_cast<size_t>(sy) * rowBytes_ + static_cast<size_t>(x0) * 4,
+                                static_cast<size_t>(x1 - x0) * 4);
+                    cMask[bx] = 0;
+                }
+            }
+            uint8_t* dstLum = canvasLum_.data() + static_cast<size_t>(dy) * cStride;
+            uint8_t* dstFeat = canvasFeat_.data() + static_cast<size_t>(dy) * cStride;
+            const uint8_t* srcLum = cur.lum.data() + static_cast<size_t>(sy) * cStride;
+            const uint8_t* srcFeat = cur.feat.data() + static_cast<size_t>(sy) * cStride;
+            for (int c = 0; c < cols_; ++c) {
+                int bx = cur.sampleX(c) / 8;
+                if (bx < maskCols_ && !fMask[bx]) {
+                    dstLum[c] = srcLum[c];
+                    dstFeat[c] = srcFeat[c];
+                }
+            }
+        }
         dirtyFromRow_ = std::min(dirtyFromRow_, dstStart);
     }
     tailRefreshed_ = true;
@@ -758,12 +1108,33 @@ void ScrollStitcher::finish() {
             canvas_.resize(static_cast<size_t>(canvasH_) * rowBytes_);
             canvasLum_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(cols_));
             canvasFeat_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(cols_));
+            canvasStatic_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(maskCols_), 0);
             std::memcpy(canvas_.data() + static_cast<size_t>(oldH) * rowBytes_,
                         prevPixels_.data() + static_cast<size_t>(rest) * rowBytes_,
                         static_cast<size_t>(add) * rowBytes_);
             syncCanvasCache(oldH, rest, add, prev_);
             dirtyFromRow_ = std::min(dirtyFromRow_, oldH);
             full_ = (canvasH_ >= maxRows_);
+            bottomBarTrimmed_ = false;
+        }
+    } else if (bottomBarTrimmed_ && fixedBottom_ > 0) {
+        // 先下滚（暂扣底栏）后上滚结束时，把固定底栏优雅补回到画布最末尾
+        int add = std::min(fixedBottom_, maxRows_ - canvasH_);
+        if (add > 0) {
+            int srcStart = h_ - add;
+            int oldH = canvasH_;
+            canvasH_ += add;
+            canvas_.resize(static_cast<size_t>(canvasH_) * rowBytes_);
+            canvasLum_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(cols_));
+            canvasFeat_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(cols_));
+            canvasStatic_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(maskCols_), 0);
+            std::memcpy(canvas_.data() + static_cast<size_t>(oldH) * rowBytes_,
+                        prevPixels_.data() + static_cast<size_t>(srcStart) * rowBytes_,
+                        static_cast<size_t>(add) * rowBytes_);
+            syncCanvasCache(oldH, srcStart, add, prev_);
+            dirtyFromRow_ = std::min(dirtyFromRow_, oldH);
+            full_ = (canvasH_ >= maxRows_);
+            bottomBarTrimmed_ = false;
         }
     }
 }
@@ -1060,6 +1431,17 @@ void ScrollCaptureSession::onTick() {
         return;
     }
 
+    // 16ms 级即时检测鼠标移出选区：一旦移出立刻停止自动滚动，彻底无抢鼠标感
+    if (autoScroll_) {
+        POINT cur{};
+        GetCursorPos(&cur);
+        if (!PtInRect(&screenRc_, cur)) {
+            autoScroll_ = false;
+            KillTimer(barHwnd_, kTimerAutoScroll);
+            InvalidateRect(barHwnd_, nullptr, FALSE);
+        }
+    }
+
     bool wasFirst = stitcher_.isFirst();
     bool wasLost = stitcher_.isLost();
     int prevRows = stitcher_.rows();
@@ -1112,11 +1494,13 @@ void ScrollCaptureSession::onAutoScrollTick() {
         InvalidateRect(barHwnd_, nullptr, FALSE);
         return;
     }
-    // 用户主动把鼠标移回控制条时暂停发滚轮（方便点击停止/保存/完成），不计入空转超时
+    // 绝不再次拉扯光标：用户一旦把鼠标移出选区（包括移向底部控制条），立即自动停止滚动，彻底杜绝抢鼠标
     POINT cur{};
     GetCursorPos(&cur);
-    RECT barRc{};
-    if (barHwnd_ && GetWindowRect(barHwnd_, &barRc) && PtInRect(&barRc, cur)) {
+    if (!PtInRect(&screenRc_, cur)) {
+        autoScroll_ = false;
+        KillTimer(barHwnd_, kTimerAutoScroll);
+        InvalidateRect(barHwnd_, nullptr, FALSE);
         return;
     }
     if (++autoIdleTicks_ > 8) {
@@ -1125,10 +1509,6 @@ void ScrollCaptureSession::onAutoScrollTick() {
         KillTimer(barHwnd_, kTimerAutoScroll);
         InvalidateRect(barHwnd_, nullptr, FALSE);
         return;
-    }
-    POINT target{ (screenRc_.left + screenRc_.right) / 2, (screenRc_.top + screenRc_.bottom) / 2 };
-    if (!PtInRect(&screenRc_, cur)) {
-        SetCursorPos(target.x, target.y);
     }
     INPUT in{};
     in.type = INPUT_MOUSE;
@@ -1232,7 +1612,19 @@ void ScrollCaptureSession::drawView(HDC dc) {
     GetClientRect(viewHwnd_, &rc);
     int vh = rectH(rc);
     int shown = std::min(trows_, vh);
-    int from = trows_ - shown;
+    int from = std::max(0, trows_ - shown);
+    if (trows_ > shown && stitcher_.width() > 0 && tw_ > 0) {
+        int curTop = (stitcher_.pos() * tw_) / stitcher_.width();
+        int curBot = ((stitcher_.pos() + stitcher_.frameHeight()) * tw_) / stitcher_.width();
+        int curMid = (curTop + curBot) / 2;
+        if (curTop <= shown / 3) {
+            from = 0; // 正在顶部向上拼接时，紧贴顶部展示最新画面
+        } else if (curBot >= trows_ - shown / 3) {
+            from = trows_ - shown; // 正在底部向下拼接时，紧贴底部展示最新画面
+        } else {
+            from = std::clamp(curMid - shown / 2, 0, trows_ - shown);
+        }
+    }
 
     if (shown > 0 && tw_ > 0 && !thumb_.empty()) {
         BITMAPINFO bi{};
@@ -1772,6 +2164,171 @@ int runScrollSelfTestCli() {
                 return 84;
             }
         }
+    }
+
+    // 用例 4：纯向上滚动拼接测试（从最底部一路往上滚到最顶部，含固定顶栏 + 固定底栏，要求 0 像素误差）
+    {
+        ScrollStitcher st4;
+        if (!st4.init(W, H)) return 90;
+
+        auto makeFrame4 = [&](int curOff) {
+            for (int y = 0; y < HEADER; ++y)
+                for (int x = 0; x < W; ++x)
+                    frame[static_cast<size_t>(y) * W + x] = 0xFF1E293Bu;
+            std::memcpy(frame.data() + static_cast<size_t>(HEADER) * W,
+                        content.data() + static_cast<size_t>(curOff) * W,
+                        static_cast<size_t>(bodyH) * W * 4);
+            for (int y = H - FOOTER; y < H; ++y)
+                for (int x = 0; x < W; ++x)
+                    frame[static_cast<size_t>(y) * W + x] = 0xFF0F172Au;
+        };
+
+        for (int off = maxOff; ; off -= 108) {
+            int curOff = std::max(0, off);
+            makeFrame4(curOff);
+            st4.feedFrame(frame.data());
+            if (curOff == 0) break;
+        }
+        st4.finish();
+        if (st4.rows() != expectedRows) return 91;
+
+        ImageBuffer out4 = st4.snapshotImage();
+        const auto* px4 = reinterpret_cast<const uint32_t*>(out4.pixels.data());
+        for (int y = 0; y < CONTENT_H; ++y) {
+            if (std::memcmp(px4 + static_cast<size_t>(HEADER + y) * W,
+                            content.data() + static_cast<size_t>(y) * W,
+                            static_cast<size_t>(W) * 4) != 0) {
+                return 92;
+            }
+        }
+    }
+
+    // 用例 5：从页面中间起步 -> 先向下滚到底 -> 再一路向上滚到顶（双向混合拼接，要求 0 像素误差且底栏完整）
+    {
+        ScrollStitcher st5;
+        if (!st5.init(W, H)) return 95;
+
+        auto makeFrame5 = [&](int curOff) {
+            for (int y = 0; y < HEADER; ++y)
+                for (int x = 0; x < W; ++x)
+                    frame[static_cast<size_t>(y) * W + x] = 0xFF1E293Bu;
+            std::memcpy(frame.data() + static_cast<size_t>(HEADER) * W,
+                        content.data() + static_cast<size_t>(curOff) * W,
+                        static_cast<size_t>(bodyH) * W * 4);
+            for (int y = H - FOOTER; y < H; ++y)
+                for (int x = 0; x < W; ++x)
+                    frame[static_cast<size_t>(y) * W + x] = 0xFF0F172Au;
+        };
+
+        const int midOff = maxOff / 2;
+        for (int off = midOff; ; off += 105) {
+            int curOff = std::min(maxOff, off);
+            makeFrame5(curOff);
+            st5.feedFrame(frame.data());
+            if (curOff == maxOff) break;
+        }
+        for (int off = maxOff - 105; ; off -= 105) {
+            int curOff = std::max(0, off);
+            makeFrame5(curOff);
+            st5.feedFrame(frame.data());
+            if (curOff == 0) break;
+        }
+        st5.finish();
+        if (st5.rows() != expectedRows) return 96;
+
+        ImageBuffer out5 = st5.snapshotImage();
+        const auto* px5 = reinterpret_cast<const uint32_t*>(out5.pixels.data());
+        for (int y = 0; y < CONTENT_H; ++y) {
+            if (std::memcmp(px5 + static_cast<size_t>(HEADER + y) * W,
+                            content.data() + static_cast<size_t>(y) * W,
+                            static_cast<size_t>(W) * 4) != 0) {
+                return 97;
+            }
+        }
+    }
+
+    // 用例 6：复现桌面输入法悬浮栏压在视口中下部时“一路向上滚动 + 停稳刷新”，验证 0 叠影残留
+    {
+        constexpr int W6 = 480;
+        constexpr int H6 = 420;
+        constexpr int HDR6 = 32;
+        constexpr int BODY6_H = 1400;
+        const int viewBody6 = H6 - HDR6;
+
+        std::vector<uint32_t> doc6(static_cast<size_t>(W6) * BODY6_H, 0xFFFFFFFFu);
+        for (int y = 0; y < BODY6_H; ++y) {
+            int lineIdx = y / 22;
+            int inLine = y % 22;
+            if (inLine >= 5 && inLine < 17) {
+                uint32_t seed = static_cast<uint32_t>(lineIdx * 2654435761u + inLine * 131u + 29u);
+                int leftMargin = 24 + static_cast<int>((lineIdx * 19) % 40);
+                int rightLimit = W6 - 24 - static_cast<int>((lineIdx * 47) % 110);
+                for (int x = leftMargin; x < rightLimit; ++x) {
+                    seed = seed * 1664525u + 1013904223u;
+                    bool ink = ((seed >> 24) & 3u) != 0 && ((x + lineIdx * 7) % 10 != 0);
+                    if (ink) {
+                        uint8_t shade = static_cast<uint8_t>(28 + ((seed >> 16) & 0x3F));
+                        doc6[static_cast<size_t>(y) * W6 + x] =
+                            0xFF000000u | (uint32_t(shade) << 16) | (uint32_t(shade) << 8) | shade;
+                    }
+                }
+            }
+        }
+
+        ScrollStitcher st6;
+        if (!st6.init(W6, H6)) return 100;
+
+        std::vector<uint32_t> f6(static_cast<size_t>(W6) * H6);
+        const int maxOff6 = BODY6_H - viewBody6;
+        auto makeFrame6 = [&](int curOff) {
+            for (int y = 0; y < HDR6; ++y)
+                for (int x = 0; x < W6; ++x)
+                    f6[static_cast<size_t>(y) * W6 + x] = 0xFF1E293Bu;
+            std::memcpy(f6.data() + static_cast<size_t>(HDR6) * W6,
+                        doc6.data() + static_cast<size_t>(curOff) * W6,
+                        static_cast<size_t>(viewBody6) * W6 * 4);
+            // 叠加模拟桌面搜狗输入法蓝色悬浮条（固定在视口中下部 y ∈ [220, 260], x ∈ [210, 456]）
+            for (int y = 220; y < 260; ++y) {
+                for (int x = 210; x < 456; ++x) {
+                    bool border = (y < 223 || y >= 257 || x < 213 || x >= 453 || (x % 24 < 6 && y >= 230 && y < 250));
+                    f6[static_cast<size_t>(y) * W6 + x] = border ? 0xFF1D8CF8u : 0xFFF0F9FFu;
+                }
+            }
+        };
+
+        for (int off = maxOff6; ; off -= 64) {
+            int curOff = std::max(0, off);
+            makeFrame6(curOff);
+            st6.feedFrame(f6.data());
+            if (curOff == 0) break;
+        }
+        // 模拟滚到顶停稳触发 refreshTail
+        makeFrame6(0);
+        st6.refreshTail(f6.data());
+        st6.finish();
+
+        const int expected6 = HDR6 + BODY6_H;
+        if (std::abs(st6.rows() - expected6) > 2) return 101;
+
+        ImageBuffer out6 = st6.snapshotImage();
+        const auto* px6 = reinterpret_cast<const uint32_t*>(out6.pixels.data());
+        // 检查滚过悬浮条区域的大段正文 [260, 1180)：亮蓝输入法条重影像素必须 == 0
+        int blueGhostCount = 0;
+        int mismatch6 = 0;
+        int checked6 = 0;
+        for (int y = 260; y < 1180; ++y) {
+            const uint32_t* outRow = px6 + static_cast<size_t>(HDR6 + y) * W6;
+            const uint32_t* refRow = doc6.data() + static_cast<size_t>(y) * W6;
+            for (int x = 0; x < W6; ++x) {
+                uint32_t v = outRow[x];
+                int r = (v >> 16) & 0xFF, b = v & 0xFF;
+                if (b > 200 && r < 80) ++blueGhostCount;
+                if (v != refRow[x]) ++mismatch6;
+                ++checked6;
+            }
+        }
+        if (blueGhostCount > 0) return 102;
+        if (checked6 > 0 && mismatch6 * 100 > checked6) return 103;
     }
 
     return 0;

@@ -20,6 +20,7 @@ public:
     ~TrayManager();
 
     bool init(HWND msgHwnd);
+    bool readd();
     void shutdown();
     void updateTip(const std::wstring& capHk, const std::wstring& canHk);
     void showBalloon(const wchar_t* title, const wchar_t* body);
@@ -32,6 +33,7 @@ private:
 
     HWND hwnd_ = nullptr;
     HICON icon_ = nullptr;
+    std::wstring lastTip_;
     bool added_ = false;
 };
 

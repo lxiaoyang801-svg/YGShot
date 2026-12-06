@@ -91,7 +91,14 @@ HICON TrayManager::createAppIcon() {
 
 bool TrayManager::init(HWND msgHwnd) {
     hwnd_ = msgHwnd;
-    icon_ = createAppIcon();
+    if (!icon_) icon_ = createAppIcon();
+    if (lastTip_.empty()) lastTip_ = tr(StrId::AppName);
+    return readd();
+}
+
+bool TrayManager::readd() {
+    if (!hwnd_) return false;
+    if (!icon_) icon_ = createAppIcon();
 
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
@@ -100,24 +107,32 @@ bool TrayManager::init(HWND msgHwnd) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY_ICON;
     nid.hIcon = icon_;
-    lstrcpynW(nid.szTip, tr(StrId::AppName), ARRAYSIZE(nid.szTip));
+    const wchar_t* tip = lastTip_.empty() ? tr(StrId::AppName) : lastTip_.c_str();
+    lstrcpynW(nid.szTip, tip, ARRAYSIZE(nid.szTip));
 
-    added_ = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    // 若系统连续广播两次 TaskbarCreated，图标已存在时 NIM_ADD 会返回 FALSE，此时以 NIM_MODIFY 兜底确认
+    bool ok = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    if (!ok) {
+        ok = Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
+    }
+    added_ = ok;
     return added_;
 }
 
 void TrayManager::updateTip(const std::wstring& capHk, const std::wstring& canHk) {
+    wchar_t buf[128]{};
+    const wchar_t* s1 = capHk.empty() ? L"-" : capHk.c_str();
+    const wchar_t* s2 = canHk.empty() ? L"-" : canHk.c_str();
+    swprintf_s(buf, tr(StrId::TrayTipFmt), s1, s2);
+    lastTip_ = buf;
+
     if (!added_ || !hwnd_) return;
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd_;
     nid.uID = 1;
     nid.uFlags = NIF_TIP;
-    wchar_t buf[128]{};
-    const wchar_t* s1 = capHk.empty() ? L"-" : capHk.c_str();
-    const wchar_t* s2 = canHk.empty() ? L"-" : canHk.c_str();
-    swprintf_s(buf, tr(StrId::TrayTipFmt), s1, s2);
-    lstrcpynW(nid.szTip, buf, ARRAYSIZE(nid.szTip));
+    lstrcpynW(nid.szTip, lastTip_.c_str(), ARRAYSIZE(nid.szTip));
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 

@@ -84,8 +84,14 @@ bool writeOcrResult(HANDLE h, const OcrResult& r, HANDLE ovEv = nullptr) {
         return false;
     }
     for (const auto& ln : r.lines) {
+        uint8_t rot = ln.rotated ? 1u : 0u;
         if (!writeExact(h, &ln.rc, sizeof(RECT), ovEv) || !writeExact(h, &ln.score, sizeof(float), ovEv) ||
-            !writeExact(h, &ln.row, sizeof(int), ovEv) || !writeWStr(h, ln.text, ovEv)) {
+            !writeExact(h, &ln.row, sizeof(int), ovEv) || !writeExact(h, &ln.paragraphId, sizeof(int), ovEv) ||
+            !writeExact(h, &rot, sizeof(uint8_t), ovEv) ||
+            !writeExact(h, &ln.cx, sizeof(float), ovEv) || !writeExact(h, &ln.cy, sizeof(float), ovEv) ||
+            !writeExact(h, &ln.rw, sizeof(float), ovEv) || !writeExact(h, &ln.rh, sizeof(float), ovEv) ||
+            !writeExact(h, &ln.angleRad, sizeof(float), ovEv) ||
+            !writeWStr(h, ln.text, ovEv)) {
             return false;
         }
     }
@@ -105,10 +111,17 @@ bool readOcrResult(HANDLE h, OcrResult& r) {
     r.lines.resize(nLines);
     for (uint32_t i = 0; i < nLines; ++i) {
         auto& ln = r.lines[i];
+        uint8_t rot = 0;
         if (!readExact(h, &ln.rc, sizeof(RECT)) || !readExact(h, &ln.score, sizeof(float)) ||
-            !readExact(h, &ln.row, sizeof(int)) || !readWStr(h, ln.text)) {
+            !readExact(h, &ln.row, sizeof(int)) || !readExact(h, &ln.paragraphId, sizeof(int)) ||
+            !readExact(h, &rot, sizeof(uint8_t)) ||
+            !readExact(h, &ln.cx, sizeof(float)) || !readExact(h, &ln.cy, sizeof(float)) ||
+            !readExact(h, &ln.rw, sizeof(float)) || !readExact(h, &ln.rh, sizeof(float)) ||
+            !readExact(h, &ln.angleRad, sizeof(float)) ||
+            !readWStr(h, ln.text)) {
             return false;
         }
+        ln.rotated = (rot != 0);
     }
     return true;
 }

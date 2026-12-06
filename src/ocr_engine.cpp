@@ -177,6 +177,15 @@ void resizeMap(int n, int sn, int* at, int* weight) {
 struct DetBox {
     int l, t, r, b;
     float score;
+    bool rotated = false; // 倾斜角 > 2° 时启用旋转最小外接矩形拉正裁图
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float rw = 0.0f;      // 沿文本阅读方向 u 的长度（原图坐标，已 unclip）
+    float rh = 0.0f;      // 沿行高法向 v 的高度（原图坐标，已 unclip）
+    float ux = 1.0f;
+    float uy = 0.0f;
+    float vx = 0.0f;
+    float vy = 1.0f;
 };
 
 struct DetInput {
@@ -431,40 +440,271 @@ std::vector<DetBox> extractDetBoxes(const float* p, const DetInput& d, int w, in
         std::swap(cur, prev);
     }
 
+    // 按并查集根节点聚合每个连通域的水平段端点（凸包顶点必为每行最左/最右端点）
+    struct Pt2f {
+        float x, y;
+    };
+    struct CompData {
+        std::vector<Pt2f> pts;
+    };
+    std::vector<int> rootToComp(runs.size(), -1);
+    std::vector<int> compRoots;
+    std::vector<CompData> comps;
+    for (int i = 0; i < static_cast<int>(runs.size()); ++i) {
+        if (runs[i].up == i) {
+            int bw = runs[i].r - runs[i].l;
+            int bh = runs[i].b - runs[i].y;
+            if (std::min(bw, bh) < 3) continue;
+            rootToComp[i] = static_cast<int>(comps.size());
+            compRoots.push_back(i);
+            comps.emplace_back();
+        }
+    }
+    for (int i = 0; i < static_cast<int>(runs.size()); ++i) {
+        int r = runRoot(runs, i);
+        int ci = rootToComp[r];
+        if (ci < 0) continue;
+        auto& pts = comps[ci].pts;
+        const Run& seg = runs[i];
+        pts.push_back(Pt2f{ static_cast<float>(seg.x0), static_cast<float>(seg.y) });
+        if (seg.x1 > seg.x0) {
+            pts.push_back(Pt2f{ static_cast<float>(seg.x1), static_cast<float>(seg.y) });
+        }
+    }
+
+    auto cross2 = [](const Pt2f& o, const Pt2f& a, const Pt2f& b) -> float {
+        return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    };
+
+    auto buildConvexHull = [&](std::vector<Pt2f>& pts) -> std::vector<Pt2f> {
+        if (pts.size() <= 3) return pts;
+        std::sort(pts.begin(), pts.end(), [](const Pt2f& a, const Pt2f& b) {
+            return (a.x != b.x) ? (a.x < b.x) : (a.y < b.y);
+        });
+        std::vector<Pt2f> hull;
+        hull.reserve(pts.size() * 2);
+        for (const auto& pt : pts) {
+            while (hull.size() >= 2 && cross2(hull[hull.size() - 2], hull.back(), pt) <= 0.0f) {
+                hull.pop_back();
+            }
+            hull.push_back(pt);
+        }
+        size_t lowerSz = hull.size();
+        for (int k = static_cast<int>(pts.size()) - 2; k >= 0; --k) {
+            const auto& pt = pts[k];
+            while (hull.size() > lowerSz && cross2(hull[hull.size() - 2], hull.back(), pt) <= 0.0f) {
+                hull.pop_back();
+            }
+            hull.push_back(pt);
+        }
+        if (hull.size() > 1) hull.pop_back();
+        return hull;
+    };
+
     std::vector<DetBox> out;
     const float inv = 1.0f / d.scale;
-    for (int i = 0; i < static_cast<int>(runs.size()) && static_cast<int>(out.size()) < kMaxBoxes; ++i) {
-        const Run& q = runs[i];
-        if (q.up != i) continue;
+    for (size_t ci = 0; ci < comps.size() && static_cast<int>(out.size()) < kMaxBoxes; ++ci) {
+        const Run& q = runs[compRoots[ci]];
         int x0 = q.l, x1 = q.r, y0 = q.y, y1 = q.b;
         int bw = x1 - x0, bh = y1 - y0;
-        if (std::min(bw, bh) < 3) continue;
 
-        __m128 sum4 = _mm_setzero_ps();
-        float sum = 0.0f;
-        for (int y = y0; y <= y1; ++y) {
-            const float* row = p + static_cast<size_t>(y) * W;
-            int x = x0;
-            for (; x + 4 <= x1 + 1; x += 4) sum4 = _mm_add_ps(sum4, _mm_loadu_ps(row + x));
-            for (; x <= x1; ++x) sum += row[x];
+        // 1. 凸包 + 最小面积旋转外接矩形（minAreaRect），解决倾斜文字轴对齐面积暴涨误杀问题
+        std::vector<Pt2f> hull = buildConvexHull(comps[ci].pts);
+        float bestArea = static_cast<float>(bw + 1) * static_cast<float>(bh + 1) * 2.0f;
+        float bestUx = 1.0f, bestUy = 0.0f, bestVx = 0.0f, bestVy = 1.0f;
+        float bestMinU = static_cast<float>(x0), bestMaxU = static_cast<float>(x1);
+        float bestMinV = static_cast<float>(y0), bestMaxV = static_cast<float>(y1);
+
+        const size_t m = hull.size();
+        if (m >= 3) {
+            for (size_t e = 0; e < m; ++e) {
+                const Pt2f& a = hull[e];
+                const Pt2f& b = hull[(e + 1) % m];
+                float dx = b.x - a.x, dy = b.y - a.y;
+                float len = std::hypot(dx, dy);
+                if (len < 1e-4f) continue;
+                float ux = dx / len, uy = dy / len;
+                float vx = -uy, vy = ux;
+                float mnU = 1e30f, mxU = -1e30f, mnV = 1e30f, mxV = -1e30f;
+                for (size_t k = 0; k < m; ++k) {
+                    float pu = hull[k].x * ux + hull[k].y * uy;
+                    float pv = hull[k].x * vx + hull[k].y * vy;
+                    if (pu < mnU) mnU = pu;
+                    if (pu > mxU) mxU = pu;
+                    if (pv < mnV) mnV = pv;
+                    if (pv > mxV) mxV = pv;
+                }
+                float area = (mxU - mnU + 1.0f) * (mxV - mnV + 1.0f);
+                if (area < bestArea) {
+                    bestArea = area;
+                    bestUx = ux; bestUy = uy;
+                    bestVx = vx; bestVy = vy;
+                    bestMinU = mnU; bestMaxU = mxU;
+                    bestMinV = mnV; bestMaxV = mxV;
+                }
+            }
         }
-        float part[4]{};
-        _mm_storeu_ps(part, sum4);
-        float score = (sum + part[0] + part[1] + part[2] + part[3]) / static_cast<float>((bw + 1) * (bh + 1));
+
+        // 规范化：u 为长边方向（文本行阅读方向），v 为短边法向（右手系向下）
+        float spanU = bestMaxU - bestMinU;
+        float spanV = bestMaxV - bestMinV;
+        if (spanV > spanU) {
+            std::swap(spanU, spanV);
+            std::swap(bestMinU, bestMinV);
+            std::swap(bestMaxU, bestMaxV);
+            std::swap(bestUx, bestVx);
+            std::swap(bestUy, bestVy);
+        }
+        // 统一阅读朝向：近似横排保证 ux > 0（从左到右），近似竖排保证 uy > 0（从上到下）
+        const bool verticalMajor = (std::abs(bestUy) > std::abs(bestUx));
+        if ((!verticalMajor && bestUx < 0.0f) || (verticalMajor && bestUy < 0.0f)) {
+            bestUx = -bestUx;
+            bestUy = -bestUy;
+            float nMinU = -bestMaxU, nMaxU = -bestMinU;
+            bestMinU = nMinU;
+            bestMaxU = nMaxU;
+        }
+        // 右手系法向 v = (-uy, ux)：横排时 vy = ux > 0（向下），竖排时 vx = -uy < 0（与 turn=true 约定一致）
+        float targetVx = -bestUy, targetVy = bestUx;
+        if (bestVx * targetVx + bestVy * targetVy < 0.0f) {
+            float nMinV = -bestMaxV, nMaxV = -bestMinV;
+            bestMinV = nMinV;
+            bestMaxV = nMaxV;
+        }
+        bestVx = targetVx;
+        bestVy = targetVy;
+
+        const float skew = std::min(std::abs(bestUx), std::abs(bestUy));
+        const bool isTilted = (skew > 0.035f && spanU >= 8.0f && spanV >= 3.0f);
+
+        // 2. 真实区域打分：近似水平框走原 SSE2 极速均值，倾斜框按旋转矩形内部像素求真实均值
+        float score = 0.0f;
+        if (!isTilted) {
+            __m128 sum4 = _mm_setzero_ps();
+            float sum = 0.0f;
+            for (int y = y0; y <= y1; ++y) {
+                const float* row = p + static_cast<size_t>(y) * W;
+                int x = x0;
+                for (; x + 4 <= x1 + 1; x += 4) sum4 = _mm_add_ps(sum4, _mm_loadu_ps(row + x));
+                for (; x <= x1; ++x) sum += row[x];
+            }
+            float part[4]{};
+            _mm_storeu_ps(part, sum4);
+            score = (sum + part[0] + part[1] + part[2] + part[3]) / static_cast<float>((bw + 1) * (bh + 1));
+        } else {
+            float sum = 0.0f;
+            int cnt = 0;
+            const float uLo = bestMinU - 0.5f, uHi = bestMaxU + 0.5f;
+            const float vLo = bestMinV - 0.5f, vHi = bestMaxV + 0.5f;
+            for (int y = y0; y <= y1; ++y) {
+                const float* row = p + static_cast<size_t>(y) * W;
+                const float fy = static_cast<float>(y);
+                float uVal = static_cast<float>(x0) * bestUx + fy * bestUy;
+                float vVal = static_cast<float>(x0) * bestVx + fy * bestVy;
+                for (int x = x0; x <= x1; ++x) {
+                    if (uVal >= uLo && uVal <= uHi && vVal >= vLo && vVal <= vHi) {
+                        sum += row[x];
+                        ++cnt;
+                    }
+                    uVal += bestUx;
+                    vVal += bestVx;
+                }
+            }
+            score = (cnt > 0) ? (sum / static_cast<float>(cnt)) : 0.0f;
+        }
         if (score < kBoxThresh) continue;
 
-        float grow = static_cast<float>(bw) * static_cast<float>(bh) * kBoxGrow / (2.0f * static_cast<float>(bw + bh));
-        if (static_cast<float>(std::min(bw, bh)) + 2.0f * grow < 5.0f) continue;
-
+        // 3. 标准 DB unclip 扩边与坐标映射
         DetBox b{};
-        b.l = std::clamp(static_cast<int>((x0 - grow - kDetPad) * inv + 0.5f), 0, w - 1);
-        b.t = std::clamp(static_cast<int>((y0 - grow - kDetPad) * inv + 0.5f), 0, h - 1);
-        b.r = std::clamp(static_cast<int>((x1 + grow - kDetPad) * inv + 0.5f), 0, w - 1);
-        b.b = std::clamp(static_cast<int>((y1 + grow - kDetPad) * inv + 0.5f), 0, h - 1);
         b.score = score;
+        if (!isTilted) {
+            float growY = static_cast<float>(bw) * static_cast<float>(bh) * kBoxGrow / (2.0f * static_cast<float>(bw + bh));
+            if (static_cast<float>(std::min(bw, bh)) + 2.0f * growY < 5.0f) continue;
+            // 水平长条左右端收缩量有限，将水平外扩收敛至 <= 0.55*bh，从源头减少跨列/跨图标侵入
+            float growX = (bw > bh * 2) ? std::min(growY, static_cast<float>(bh) * 0.55f) : growY;
+
+            b.l = std::clamp(static_cast<int>((x0 - growX - kDetPad) * inv + 0.5f), 0, w - 1);
+            b.t = std::clamp(static_cast<int>((y0 - growY - kDetPad) * inv + 0.5f), 0, h - 1);
+            b.r = std::clamp(static_cast<int>((x1 + growX - kDetPad) * inv + 0.5f), 0, w - 1);
+            b.b = std::clamp(static_cast<int>((y1 + growY - kDetPad) * inv + 0.5f), 0, h - 1);
+            b.rotated = false;
+        } else {
+            float effU = std::max(1.0f, spanU);
+            float effV = std::max(1.0f, spanV);
+            float grow = effU * effV * kBoxGrow / (2.0f * (effU + effV));
+            if (std::min(effU, effV) + 2.0f * grow < 5.0f) continue;
+
+            float midU = (bestMinU + bestMaxU) * 0.5f;
+            float midV = (bestMinV + bestMaxV) * 0.5f;
+            float detCx = midU * bestUx + midV * bestVx;
+            float detCy = midU * bestUy + midV * bestVy;
+            float halfU = effU * 0.5f + grow;
+            float halfV = effV * 0.5f + grow;
+
+            b.rotated = true;
+            b.cx = (detCx - kDetPad) * inv;
+            b.cy = (detCy - kDetPad) * inv;
+            b.rw = (halfU * 2.0f) * inv;
+            b.rh = (halfV * 2.0f) * inv;
+            b.ux = bestUx;
+            b.uy = bestUy;
+            b.vx = bestVx;
+            b.vy = bestVy;
+
+            float extX = std::abs(bestUx) * (b.rw * 0.5f) + std::abs(bestVx) * (b.rh * 0.5f);
+            float extY = std::abs(bestUy) * (b.rw * 0.5f) + std::abs(bestVy) * (b.rh * 0.5f);
+            b.l = std::clamp(static_cast<int>(std::floor(b.cx - extX)), 0, w - 1);
+            b.t = std::clamp(static_cast<int>(std::floor(b.cy - extY)), 0, h - 1);
+            b.r = std::clamp(static_cast<int>(std::ceil(b.cx + extX)), 0, w - 1);
+            b.b = std::clamp(static_cast<int>(std::ceil(b.cy + extY)), 0, h - 1);
+        }
         if (b.r - b.l > 3 && b.b - b.t > 3) out.push_back(b);
     }
     return out;
+}
+
+// 倾斜文本框旋转仿射拉正裁图（双线性采样到高度 kRecH 的水平条，直接送 CTC 识别）
+void fillRecInputRotated(const uint32_t* px, int stride, int imgW, int imgH,
+                         const DetBox& bx, float cw, float ch,
+                         float* t, int W, int rw) {
+    const size_t plane = static_cast<size_t>(W) * kRecH;
+    const float du = cw / static_cast<float>(rw);
+    const float dv = ch / static_cast<float>(kRecH);
+    const float uStart = -0.5f * cw + 0.5f * du;
+    const float vStart = -0.5f * ch + 0.5f * dv;
+    const float stepUx = du * bx.ux;
+    const float stepUy = du * bx.uy;
+    const int maxX = imgW - 1;
+    const int maxY = imgH - 1;
+
+    for (int y = 0; y < kRecH; ++y) {
+        const float lv = vStart + static_cast<float>(y) * dv;
+        float sx = bx.cx + uStart * bx.ux + lv * bx.vx;
+        float sy = bx.cy + uStart * bx.uy + lv * bx.vy;
+        float* b = t + static_cast<size_t>(y) * W;
+        float* g = b + plane;
+        float* r = g + plane;
+        for (int x = 0; x < rw; ++x) {
+            float cx = std::clamp(sx, 0.0f, static_cast<float>(maxX));
+            float cy = std::clamp(sy, 0.0f, static_cast<float>(maxY));
+            int x0 = static_cast<int>(cx);
+            int y0 = static_cast<int>(cy);
+            int x1 = std::min(x0 + 1, maxX);
+            int y1 = std::min(y0 + 1, maxY);
+            int wx = (x1 > x0) ? static_cast<int>((cx - static_cast<float>(x0)) * 256.0f) : 0;
+            int wy = (y1 > y0) ? static_cast<int>((cy - static_cast<float>(y0)) * 256.0f) : 0;
+            const uint32_t* row0 = px + static_cast<size_t>(y0) * stride;
+            const uint32_t* row1 = px + static_cast<size_t>(y1) * stride;
+            put3(sampleBilinear(row0[x0], row0[x1], row1[x0], row1[x1], wx, wy), b + x, g + x, r + x);
+            sx += stepUx;
+            sy += stepUy;
+        }
+        if (rw < W) {
+            std::memset(b + rw, 0, static_cast<size_t>(W - rw) * sizeof(float));
+            std::memset(g + rw, 0, static_cast<size_t>(W - rw) * sizeof(float));
+            std::memset(r + rw, 0, static_cast<size_t>(W - rw) * sizeof(float));
+        }
+    }
 }
 
 void fillRecInput(const uint32_t* px, int stride, const DetBox& bx, bool turn,
@@ -533,30 +773,93 @@ int argmaxFast(const float* v, int n, bool isProb, float& best) {
     return at;
 }
 
-void arrangeReadingOrder(std::vector<OcrLine>& lines) {
+struct LineGeom {
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float rw = 0.0f;
+    float rh = 0.0f;
+    float ux = 1.0f;
+    float uy = 0.0f;
+    bool rotated = false;
+};
+
+void arrangeReadingOrder(std::vector<OcrLine>& lines, const std::vector<LineGeom>& geoms) {
     const int n = static_cast<int>(lines.size());
     if (n == 0) return;
     if (n == 1) { lines[0].row = 0; return; }
 
+    // 估计整页主倾角（仅当存在明显倾斜的横向文字行时启用去倾角逻辑排序，水平图 0 开销）
+    float cosA = 1.0f, sinA = 0.0f;
+    bool useDeskew = false;
+    if (static_cast<int>(geoms.size()) == n) {
+        std::vector<float> angles;
+        angles.reserve(n);
+        for (int i = 0; i < n; ++i) {
+            const auto& g = geoms[i];
+            if (g.rotated && std::abs(g.ux) >= std::abs(g.uy) && g.rw > g.rh * 1.4f) {
+                angles.push_back(std::atan2(g.uy, g.ux));
+            }
+        }
+        if (angles.size() >= 2) {
+            std::nth_element(angles.begin(), angles.begin() + angles.size() / 2, angles.end());
+            float medA = angles[angles.size() / 2];
+            if (std::abs(medA) > 0.044f) { // > ~2.5°
+                cosA = std::cos(medA);
+                sinA = std::sin(medA);
+                useDeskew = true;
+            }
+        }
+    }
+
+    struct SortBox {
+        float l, t, r, b, cy;
+    };
+    std::vector<SortBox> sbox(n);
+    for (int i = 0; i < n; ++i) {
+        if (useDeskew) {
+            const auto& g = geoms[i];
+            float rx = g.cx * cosA + g.cy * sinA;
+            float ry = -g.cx * sinA + g.cy * cosA;
+            float hw = (g.rotated ? g.rw : static_cast<float>(lines[i].rc.right - lines[i].rc.left)) * 0.5f;
+            float hh = (g.rotated ? g.rh : static_cast<float>(lines[i].rc.bottom - lines[i].rc.top)) * 0.5f;
+            sbox[i] = SortBox{ rx - hw, ry - hh, rx + hw, ry + hh, ry };
+        } else {
+            const RECT& rc = lines[i].rc;
+            sbox[i] = SortBox{ static_cast<float>(rc.left), static_cast<float>(rc.top),
+                               static_cast<float>(rc.right), static_cast<float>(rc.bottom),
+                               0.5f * static_cast<float>(rc.top + rc.bottom) };
+        }
+    }
+
     std::vector<int> idx(n);
     for (int i = 0; i < n; ++i) idx[i] = i;
     std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) {
-        return (lines[a].rc.top + lines[a].rc.bottom) < (lines[b].rc.top + lines[b].rc.bottom);
+        return sbox[a].cy < sbox[b].cy;
     });
 
     std::vector<OcrLine> sorted;
     sorted.reserve(n);
     int row = 0;
     for (int i = 0; i < n;) {
-        const RECT& a = lines[idx[i]].rc;
-        int top = a.top, bottom = a.bottom, j = i + 1;
+        const SortBox& a = sbox[idx[i]];
+        float top = a.t, bottom = a.b;
+        int j = i + 1;
         for (; j < n; ++j) {
-            const RECT& b = lines[idx[j]].rc;
-            int over = std::min<int>(bottom, b.bottom) - std::max<int>(top, b.top);
-            if (over * 2 < std::min<int>(bottom - top, b.bottom - b.top)) break;
+            const SortBox& b = sbox[idx[j]];
+            float over = std::min(bottom, b.b) - std::max(top, b.t);
+            if (over * 2.0f < std::min(bottom - top, b.b - b.t)) break;
+            // 若在逻辑水平方向上与当前行已有块显著重叠，说明是上下相邻行而非左右两列
+            bool xConflict = false;
+            for (int k = i; k < j; ++k) {
+                const SortBox& p = sbox[idx[k]];
+                float xov = std::min(p.r, b.r) - std::max(p.l, b.l);
+                float minW = std::max(1.0f, std::min(p.r - p.l, b.r - b.l));
+                if (xov > minW * 0.35f) { xConflict = true; break; }
+            }
+            if (xConflict) break;
         }
         std::stable_sort(idx.begin() + i, idx.begin() + j, [&](int lhs, int rhs) {
-            return lines[lhs].rc.left < lines[rhs].rc.left;
+            return sbox[lhs].l < sbox[rhs].l;
         });
         for (int k = i; k < j; ++k) {
             OcrLine ln = std::move(lines[idx[k]]);
@@ -578,8 +881,8 @@ inline int bgraGray(uint32_t p) {
     return (r * 299 + g * 587 + b * 114) / 1000;
 }
 
-// 横排识别框同行墨迹吸附：从检测框左右边沿向外温和扫描紧邻字间距内的文字墨迹，
-// 防止行首“一”、细字母或行尾标点被裁边，同时遇大空白/竖线即停，不吸左侧图标或相邻列
+// 横排识别框同行墨迹吸附：仅挽救紧贴检测框边沿 1~2px 被半切的细笔画（如行首“一”），
+// 遇 >=3px 空白或竖分隔线立即停止，绝不跨越间隙吸入左侧 UI 图标或相邻标签
 void snapHorizontalInk(const uint32_t* px, int stride, int imgW, int imgH,
                        const DetBox& bx, DetBox& recBx) {
     const int bh = bx.b - bx.t;
@@ -602,19 +905,19 @@ void snapHorizontalInk(const uint32_t* px, int stride, int imgW, int imgH,
     std::nth_element(border.begin(), border.begin() + border.size() / 2, border.end());
     const int bg = border[border.size() / 2];
 
-    // 返回：0=空白，1=文字墨迹，-1=满高竖线边界
+    // 返回：0=空白，1=文字墨迹，-1=竖分隔线边界
     auto classifyCol = [&](int x) -> int {
         int ink = 0;
         for (int y = yTop; y <= yBot; ++y) {
-            if (std::abs(bgraGray(px[static_cast<size_t>(y) * stride + x]) - bg) > 38) ++ink;
+            if (std::abs(bgraGray(px[static_cast<size_t>(y) * stride + x]) - bg) > 32) ++ink;
         }
         if (ink == 0) return 0;
-        if (spanH >= 8 && ink >= spanH) return -1;
+        if (spanH >= 8 && ink * 10 >= spanH * 8) return -1;
         return 1;
     };
 
-    const int maxGap = std::clamp(bh / 5, 3, 5);
-    const int maxLeft = std::clamp(bh, 12, 32);
+    const int maxGap = std::clamp(bh / 10, 1, 2);
+    const int maxLeft = std::clamp(bh / 2, 4, 10);
     int bestL = bx.l, gap = 0;
     for (int step = 1; step <= maxLeft && bx.l - step >= 0; ++step) {
         int c = classifyCol(bx.l - step);
@@ -627,7 +930,7 @@ void snapHorizontalInk(const uint32_t* px, int stride, int imgW, int imgH,
         }
     }
 
-    const int maxRight = std::clamp(bh * 2 / 3, 8, 24);
+    const int maxRight = std::clamp(bh / 3, 3, 8);
     int bestR = bx.r;
     gap = 0;
     for (int step = 0; step < maxRight && bx.r + step < imgW; ++step) {
@@ -641,72 +944,209 @@ void snapHorizontalInk(const uint32_t* px, int stride, int imgW, int imgH,
         }
     }
 
-    recBx.l = std::max(0, bestL - 2);
-    recBx.r = std::min(imgW, bestR + 2);
+    recBx.l = std::max(0, bestL - 1);
+    recBx.r = std::min(imgW, bestR + 1);
 }
 
-// 像素列检测行首独立图标与正文之间的空白（参考 SnowAir findLeadingIconGap）
-bool findLeadingIconGap(const uint32_t* px, int stride, int imgW, int imgH,
-                        int x0, int y0, int x1, int y1,
-                        int& textStartX, int& gapW, int& clusterW) {
+// 在同排两相邻框的重叠区间 [ovL, ovR] 内定位真实空白谷底或竖分隔线列，避免盲目对半切伤短词首尾字
+int findMinInkSplitX(const uint32_t* px, int stride, int imgW, int imgH,
+                     int ovL, int ovR, int yTop, int yBot) {
+    ovL = std::clamp(ovL, 0, imgW - 1);
+    ovR = std::clamp(ovR, ovL, imgW - 1);
+    yTop = std::clamp(yTop, 0, imgH - 1);
+    yBot = std::clamp(yBot, yTop, imgH - 1);
+    const int spanX = ovR - ovL + 1;
+    const int spanY = yBot - yTop + 1;
+    if (spanX <= 2 || spanY <= 2) return (ovL + ovR) / 2;
+
+    std::vector<int> border;
+    border.reserve(static_cast<size_t>(spanX) * 2);
+    for (int x = ovL; x <= ovR; ++x) {
+        border.push_back(bgraGray(px[static_cast<size_t>(yTop) * stride + x]));
+        border.push_back(bgraGray(px[static_cast<size_t>(yBot) * stride + x]));
+    }
+    std::nth_element(border.begin(), border.begin() + border.size() / 2, border.end());
+    const int bg = border[border.size() / 2];
+
+    const int innerT = std::min(yBot, yTop + std::max(1, spanY / 7));
+    const int innerB = std::max(innerT, yBot - std::max(1, spanY / 7));
+    const int innerH = innerB - innerT + 1;
+
+    std::vector<int> colInk(static_cast<size_t>(spanX), 0);
+    int sepX = -1;
+    for (int i = 0; i < spanX; ++i) {
+        int x = ovL + i;
+        int ink = 0;
+        for (int y = innerT; y <= innerB; ++y) {
+            if (std::abs(bgraGray(px[static_cast<size_t>(y) * stride + x]) - bg) > 28) ++ink;
+        }
+        colInk[static_cast<size_t>(i)] = ink;
+        if (innerH >= 8 && ink * 10 >= innerH * 8) {
+            sepX = x; // 优先识别清晰竖分隔线（如标签页/表格竖线）
+        }
+    }
+    if (sepX >= 0) return sepX;
+
+    // 其次找最宽的全空（墨迹=0）空白谷底中点
+    int bestZeroStart = -1, bestZeroLen = 0;
+    for (int i = 0; i < spanX;) {
+        if (colInk[static_cast<size_t>(i)] != 0) { ++i; continue; }
+        int s = i;
+        while (i < spanX && colInk[static_cast<size_t>(i)] == 0) ++i;
+        if (i - s > bestZeroLen) {
+            bestZeroLen = i - s;
+            bestZeroStart = s;
+        }
+    }
+    if (bestZeroLen > 0) return ovL + bestZeroStart + bestZeroLen / 2;
+
+    // 最后回退到墨迹最少的列（尽量靠近中心）
+    int bestIdx = spanX / 2;
+    int bestVal = colInk[static_cast<size_t>(bestIdx)];
+    for (int i = 0; i < spanX; ++i) {
+        int v = colInk[static_cast<size_t>(i)];
+        if (v < bestVal || (v == bestVal && std::abs(i - spanX / 2) < std::abs(bestIdx - spanX / 2))) {
+            bestVal = v;
+            bestIdx = i;
+        }
+    }
+    return ovL + bestIdx;
+}
+
+// 通用多色 UI 图标行首裁切（严格零误伤纯文字/单色高亮代码/粗体汉字）：
+// 仅当左侧存在独立团块且团块内部同时包含 >= 2 种明显不同色相（典型多色软件图标，如 QQ/Chrome/火绒/资源管理器等），
+// 而右侧正文为低彩度文本时才裁切，任何单色文字（红字/蓝字/代码关键字/粗体字）天然只有 1 种色相，100% 免疫误伤
+bool trimLeadingMultiColorIconBeforeRec(const uint32_t* px, int stride, int imgW, int imgH,
+                                        int x0, int y0, int x1, int y1, int& outTextStartX) {
     x0 = std::clamp(x0, 0, imgW - 1);
     y0 = std::clamp(y0, 0, imgH - 1);
     x1 = std::clamp(x1, x0 + 1, imgW);
     y1 = std::clamp(y1, y0 + 1, imgH);
     const int bw = x1 - x0, bh = y1 - y0;
-    if (bw < 8 || bh < 6) return false;
+    if (bw < bh * 2 || bh < 10) return false;
 
-    auto grayAt = [&](int x, int y) -> int {
+    std::vector<int> brR, brG, brB;
+    brR.reserve(static_cast<size_t>(bw) * 2);
+    brG.reserve(static_cast<size_t>(bw) * 2);
+    brB.reserve(static_cast<size_t>(bw) * 2);
+    auto pushBg = [&](int x, int y) {
         uint32_t p = px[static_cast<size_t>(y) * stride + x];
+        brB.push_back(static_cast<int>(p & 255u));
+        brG.push_back(static_cast<int>((p >> 8) & 255u));
+        brR.push_back(static_cast<int>((p >> 16) & 255u));
+    };
+    for (int x = x0; x < x1; ++x) {
+        pushBg(x, y0);
+        pushBg(x, y1 - 1);
+    }
+    auto medOf = [](std::vector<int>& v) {
+        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+        return v[v.size() / 2];
+    };
+    const int bgR = medOf(brR), bgG = medOf(brG), bgB = medOf(brB);
+    const int bgGray = (bgR * 299 + bgG * 587 + bgB * 114) / 1000;
+    const int bgSat = std::max({ bgR, bgG, bgB }) - std::min({ bgR, bgG, bgB });
+
+    // 返回色相 6 扇区（0..5），非显著彩色返回 -1
+    auto hueBin = [&](int r, int g, int b) -> int {
+        int mx = std::max({ r, g, b });
+        int mn = std::min({ r, g, b });
+        int sat = mx - mn;
+        int dr = r - bgR, dg = g - bgG, db = b - bgB;
+        int relChroma = std::max({ std::abs(dr - dg), std::abs(dg - db), std::abs(dr - db) });
+        if (sat < std::max(45, bgSat + 35) || relChroma < 40) return -1;
+        float h = 0.0f;
+        if (mx == r)      h = static_cast<float>(g - b) / static_cast<float>(sat);
+        else if (mx == g) h = 2.0f + static_cast<float>(b - r) / static_cast<float>(sat);
+        else              h = 4.0f + static_cast<float>(r - g) / static_cast<float>(sat);
+        if (h < 0.0f) h += 6.0f;
+        return std::clamp(static_cast<int>(h), 0, 5);
+    };
+
+    auto isInk = [&](uint32_t p, int& outHue) -> bool {
         int b = static_cast<int>(p & 255u);
         int g = static_cast<int>((p >> 8) & 255u);
         int r = static_cast<int>((p >> 16) & 255u);
-        return (r * 299 + g * 587 + b * 114) / 1000;
+        int gray = (r * 299 + g * 587 + b * 114) / 1000;
+        int dGray = std::abs(gray - bgGray);
+        int dMax = std::max({ std::abs(r - bgR), std::abs(g - bgG), std::abs(b - bgB) });
+        outHue = hueBin(r, g, b);
+        return (dGray > 22 || dMax > 26);
     };
 
-    std::vector<int> border;
-    border.reserve(static_cast<size_t>(bw + bh) * 2);
-    for (int x = x0; x < x1; ++x) {
-        border.push_back(grayAt(x, y0));
-        border.push_back(grayAt(x, y1 - 1));
-    }
-    for (int y = y0; y < y1; ++y) {
-        border.push_back(grayAt(x0, y));
-        border.push_back(grayAt(x1 - 1, y));
-    }
-    std::nth_element(border.begin(), border.begin() + border.size() / 2, border.end());
-    const int bg = border[border.size() / 2];
-
-    std::vector<int> cols(static_cast<size_t>(bw), 0);
-    for (int y = y0; y < y1; ++y) {
-        for (int x = x0; x < x1; ++x) {
-            if (std::abs(grayAt(x, y) - bg) > 40) ++cols[static_cast<size_t>(x - x0)];
+    const int yTop = std::min(y1 - 1, y0 + 1);
+    const int yBot = std::max(yTop, y1 - 2);
+    std::vector<int> colInk(static_cast<size_t>(bw), 0);
+    std::vector<int> colColor(static_cast<size_t>(bw), 0);
+    for (int y = yTop; y <= yBot; ++y) {
+        const uint32_t* row = px + static_cast<size_t>(y) * stride;
+        for (int c = 0; c < bw; ++c) {
+            int hb = -1;
+            if (isInk(row[x0 + c], hb)) {
+                ++colInk[static_cast<size_t>(c)];
+                if (hb >= 0) ++colColor[static_cast<size_t>(c)];
+            }
         }
     }
 
     int first = -1;
     for (int c = 0; c < bw; ++c) {
-        if (cols[static_cast<size_t>(c)] > 0) { first = c; break; }
+        if (colInk[static_cast<size_t>(c)] > 0) { first = c; break; }
     }
-    if (first < 0) return false;
+    if (first < 0 || first > bh) return false;
 
-    const int smallGap = std::max(2, static_cast<int>(std::lround(bh * 0.2f)));
     int c = first;
-    int clusterEnd = -1;
+    int clusterEnd = -1, textStart = -1;
+    const int minGap = std::max(5, static_cast<int>(std::lround(bh * 0.25f)));
     while (c < bw) {
-        if (cols[static_cast<size_t>(c)] > 0) { ++c; continue; }
-        int s = c;
-        while (c < bw && cols[static_cast<size_t>(c)] == 0) ++c;
-        if (c - s >= smallGap) { clusterEnd = s; break; }
+        if (colInk[static_cast<size_t>(c)] > 0) { ++c; continue; }
+        int gapStart = c;
+        while (c < bw && colInk[static_cast<size_t>(c)] == 0) ++c;
+        if (c - gapStart >= minGap) {
+            clusterEnd = gapStart;
+            textStart = c;
+            break;
+        }
     }
-    if (clusterEnd <= first) return false;
-    int n = clusterEnd;
-    while (n < bw && cols[static_cast<size_t>(n)] == 0) ++n;
-    if (n >= bw) return false;
+    if (clusterEnd <= first || textStart <= clusterEnd || textStart >= bw - 4) return false;
 
-    textStartX = x0 + n;
-    gapW = n - clusterEnd;
-    clusterW = clusterEnd - first;
+    const int clusterW = clusterEnd - first;
+    if (clusterW < static_cast<int>(bh * 0.45f) || clusterW > static_cast<int>(bh * 1.45f)) return false;
+
+    int clInk = 0;
+    int hueCounts[6]{};
+    for (int y = yTop; y <= yBot; ++y) {
+        const uint32_t* row = px + static_cast<size_t>(y) * stride;
+        for (int k = first; k < clusterEnd; ++k) {
+            int hb = -1;
+            if (isInk(row[x0 + k], hb)) {
+                ++clInk;
+                if (hb >= 0) ++hueCounts[hb];
+            }
+        }
+    }
+    if (clInk < 20) return false;
+
+    int bodyInk = 0, bodyColor = 0;
+    for (int k = textStart; k < bw; ++k) {
+        bodyInk += colInk[static_cast<size_t>(k)];
+        bodyColor += colColor[static_cast<size_t>(k)];
+    }
+    if (bodyInk < 12) return false;
+    // 若右侧正文也是彩色文本（如彩色标题/代码），直接放行绝不误切
+    if (static_cast<float>(bodyColor) / static_cast<float>(bodyInk) >= 0.08f) return false;
+
+    // 必须同时具备 >= 2 个非相邻显著色相，或至少 2 个有效色相且总彩色占比 >= 15%
+    int activeHues = 0, totalColor = 0;
+    for (int h = 0; h < 6; ++h) {
+        totalColor += hueCounts[h];
+        if (hueCounts[h] >= 5) ++activeHues;
+    }
+    if (activeHues < 2 || static_cast<float>(totalColor) / static_cast<float>(clInk) < 0.14f) {
+        return false;
+    }
+
+    outTextStartX = x0 + textStart;
     return true;
 }
 
@@ -726,6 +1166,8 @@ struct OcrEngine::Impl {
     OrtAllocator* alloc = nullptr;
     Net det, rec;
     char* dictRaw = nullptr;
+    std::string dictOwned;
+    bool dictFromOrt = false;
     std::vector<int> dictAt;
     int workers = 4;
 
@@ -804,7 +1246,8 @@ struct OcrEngine::Impl {
     }
 
     bool runBand(const uint32_t* px, int stride, int w, int h, float dpiScale,
-                 std::vector<OcrLine>& outLines, double& msFind, double& msRead, std::wstring& errOut) {
+                 std::vector<OcrLine>& outLines, std::vector<LineGeom>& outGeoms,
+                 double& msFind, double& msRead, std::wstring& errOut) {
         if (w < 4 || h < 4) return true;
         double t0 = nowMs();
 
@@ -825,6 +1268,26 @@ struct OcrEngine::Impl {
         o.ReleaseValue(detOut);
         din.tensor.clear();
         din.tensor.shrink_to_fit();
+
+        // 消除同排相邻横排框因 unclip 扩边导致的左右轻微互相侵入：在重叠区精准寻址空白谷底/竖分隔线切分
+        for (size_t i = 0; i < boxes.size(); ++i) {
+            if (boxes[i].rotated) continue;
+            for (size_t j = i + 1; j < boxes.size(); ++j) {
+                if (boxes[j].rotated) continue;
+                DetBox* L = (boxes[i].l <= boxes[j].l) ? &boxes[i] : &boxes[j];
+                DetBox* R = (boxes[i].l <= boxes[j].l) ? &boxes[j] : &boxes[i];
+                int hL = L->b - L->t, hR = R->b - R->t;
+                int vOv = std::min(L->b, R->b) - std::max(L->t, R->t);
+                if (vOv * 10 < std::min(hL, hR) * 6) continue;
+                int hOv = L->r - R->l;
+                if (hOv > 0 && L->r < R->r && R->l > L->l && hOv <= std::max(hL, hR) * 3 / 2) {
+                    int splitX = findMinInkSplitX(px, stride, w, h, R->l, L->r,
+                                                  std::max(L->t, R->t), std::min(L->b, R->b));
+                    L->r = std::max(L->l + 4, splitX);
+                    R->l = std::min(R->r - 4, splitX);
+                }
+            }
+        }
         msFind += nowMs() - t0;
 
         double t1 = nowMs();
@@ -841,32 +1304,54 @@ struct OcrEngine::Impl {
                 for (;;) {
                     int idx = nextIdx.fetch_add(1);
                     if (idx >= nbox || failed.load()) break;
-                    const DetBox& bx = boxes[idx];
-                    int bw0 = bx.r - bx.l, bh0 = bx.b - bx.t;
-                    bool turn = (bh0 * 2 >= bw0 * 3);
-                    // 横排识别框先做同行墨迹吸附再留安全边，防止行首“一”或细字母被裁，同时保持 ln.rc 原始坐标
-                    DetBox recBx = bx;
-                    if (!turn) {
-                        int padX = std::clamp(bh0 / 5, 2, 6);
-                        recBx.l = std::max(0, bx.l - padX);
-                        recBx.r = std::min(w, bx.r + padX + 1);
-                        recBx.b = std::min(h, bx.b + 1);
-                        DetBox snapped = bx;
-                        snapped.b = std::min(h, bx.b + 1);
-                        snapHorizontalInk(px, stride, w, h, bx, snapped);
-                        recBx.l = std::min(recBx.l, snapped.l);
-                        recBx.r = std::max(recBx.r, snapped.r);
+                    DetBox& bx = boxes[idx];
+                    int rw = 1;
+                    int W = kRecMinW;
+                    if (bx.rotated) {
+                        float padU = std::clamp(bx.rh * 0.22f, 2.0f, 8.0f);
+                        float padV = std::clamp(bx.rh * 0.08f, 0.5f, 2.5f);
+                        float cw = std::max(2.0f, bx.rw + 2.0f * padU);
+                        float ch = std::max(2.0f, bx.rh + 2.0f * padV);
+                        float want = static_cast<float>(kRecH) * (cw / ch);
+                        rw = std::max(1, static_cast<int>(std::ceil(want)));
+                        W = std::max(kRecMinW, rw);
+                        recTensor.resize(static_cast<size_t>(W) * kRecH * 3);
+                        fillRecInputRotated(px, stride, w, h, bx, cw, ch, recTensor.data(), W, rw);
                     } else {
-                        recBx.r = std::min(w, bx.r + 1);
-                        recBx.b = std::min(h, bx.b + 1);
+                        int bw0 = bx.r - bx.l, bh0 = bx.b - bx.t;
+                        bool turn = (bh0 * 2 >= bw0 * 3);
+                        // 仅当左侧团块同时包含 >= 2 种明显不同色相（多色 UI 图标）时裁切，单色高亮代码/粗体汉字 100% 免疫误伤
+                        int iconTrimX = 0;
+                        bool trimmedIcon = (!turn && trimLeadingMultiColorIconBeforeRec(px, stride, w, h, bx.l, bx.t, bx.r, bx.b, iconTrimX));
+                        if (trimmedIcon && iconTrimX > bx.l && iconTrimX < bx.r - 4) {
+                            bx.l = std::max(bx.l, iconTrimX - 2);
+                            bw0 = bx.r - bx.l;
+                        }
+                        DetBox recBx = bx;
+                        if (!turn) {
+                            int padX = std::clamp(bh0 / 8, 1, 3);
+                            recBx.l = trimmedIcon ? bx.l : std::max(0, bx.l - padX);
+                            recBx.r = std::min(w, bx.r + padX + 1);
+                            recBx.b = std::min(h, bx.b + 1);
+                            if (!trimmedIcon) {
+                                DetBox snapped = bx;
+                                snapped.b = std::min(h, bx.b + 1);
+                                snapHorizontalInk(px, stride, w, h, bx, snapped);
+                                recBx.l = std::min(recBx.l, snapped.l);
+                                recBx.r = std::max(recBx.r, snapped.r);
+                            }
+                        } else {
+                            recBx.r = std::min(w, bx.r + 1);
+                            recBx.b = std::min(h, bx.b + 1);
+                        }
+                        int cw = recBx.r - recBx.l, ch = recBx.b - recBx.t;
+                        float want = static_cast<float>(kRecH) * (turn ? (static_cast<float>(ch) / cw) : (static_cast<float>(cw) / ch));
+                        rw = std::max(1, static_cast<int>(std::ceil(want)));
+                        W = std::max(kRecMinW, rw);
+                        recTensor.resize(static_cast<size_t>(W) * kRecH * 3);
+                        recMap.resize(static_cast<size_t>(rw) * 2);
+                        fillRecInput(px, stride, recBx, turn, recTensor.data(), W, rw, recMap.data());
                     }
-                    int cw = recBx.r - recBx.l, ch = recBx.b - recBx.t;
-                    float want = static_cast<float>(kRecH) * (turn ? (static_cast<float>(ch) / cw) : (static_cast<float>(cw) / ch));
-                    int rw = std::max(1, static_cast<int>(std::ceil(want)));
-                    int W = std::max(kRecMinW, rw);
-                    recTensor.resize(static_cast<size_t>(W) * kRecH * 3);
-                    recMap.resize(static_cast<size_t>(rw) * 2);
-                    fillRecInput(px, stride, recBx, turn, recTensor.data(), W, rw, recMap.data());
 
                     OrtValue* recOut = nullptr;
                     float* logits = nullptr;
@@ -897,36 +1382,45 @@ struct OcrEngine::Impl {
                 errOut = threadErr.empty() ? L"识别阶段失败" : threadErr;
                 return false;
             }
-            for (auto& ln : slots) {
+            for (int si = 0; si < nbox; ++si) {
+                auto& ln = slots[si];
+                const bool isRot = boxes[si].rotated;
                 if (ln.score < kTextScore || ln.text.empty()) continue;
                 int bw = ln.rc.right - ln.rc.left;
                 int bh = ln.rc.bottom - ln.rc.top;
                 // 过滤单字近似正方形的低置信度图标误检（参考 SnowAir）
-                if (ln.text.size() == 1 && ln.score < 0.95f &&
+                if (!isRot && ln.text.size() == 1 && ln.score < 0.95f &&
                     std::abs(bw - bh) <= static_cast<int>(std::max(bw, bh) * 0.35f)) {
                     continue;
                 }
-                // 剥离行首被并入文本框的小图标误认字符（如文件列表左侧图标被认成单字）
-                const wchar_t c0 = ln.text[0];
-                const bool leadIsBullet = (c0 == L'\u2022' || c0 == L'\u00B7' || c0 == L'\u25CF' || c0 == L'\u25CB');
-                const bool leadIsAsciiWord = (c0 >= L'0' && c0 <= L'9') || (c0 >= L'A' && c0 <= L'Z') || (c0 >= L'a' && c0 <= L'z');
-                const bool asciiFollowedBySpace = leadIsAsciiWord && ln.text.size() >= 2 && ln.text[1] == L' ';
-                if (bw > bh * 3 / 2 && ln.text.size() >= 3 && ln.score < 0.99f && !leadIsBullet && !asciiFollowedBySpace) {
-                    int textStartX = 0, gapW = 0, clusterW = 0;
-                    if (findLeadingIconGap(px, stride, w, h, ln.rc.left, ln.rc.top, ln.rc.right, ln.rc.bottom,
-                                           textStartX, gapW, clusterW) &&
-                        gapW >= std::max(4, static_cast<int>(bh * 0.40f)) &&
-                        clusterW >= static_cast<int>(bh * 0.55f) &&
-                        clusterW <= static_cast<int>(bh * 1.25f)) {
-                        ln.text.erase(0, 1);
-                        while (!ln.text.empty() && (ln.text[0] == L' ' || ln.text[0] == L'\t')) {
-                            ln.text.erase(0, 1);
-                        }
-                        ln.rc.left = std::min<LONG>(ln.rc.right - 2, std::max<LONG>(ln.rc.left, textStartX));
-                    }
-                }
                 if (!ln.text.empty()) {
+                    const DetBox& bx = boxes[si];
+                    LineGeom g{};
+                    g.rotated = bx.rotated;
+                    if (bx.rotated) {
+                        g.cx = bx.cx; g.cy = bx.cy;
+                        g.rw = bx.rw; g.rh = bx.rh;
+                        g.ux = bx.ux; g.uy = bx.uy;
+                        ln.rotated = true;
+                        ln.cx = bx.cx;
+                        ln.cy = bx.cy;
+                        ln.rw = bx.rw;
+                        ln.rh = bx.rh;
+                        ln.angleRad = std::atan2(bx.uy, bx.ux);
+                    } else {
+                        g.cx = 0.5f * static_cast<float>(ln.rc.left + ln.rc.right);
+                        g.cy = 0.5f * static_cast<float>(ln.rc.top + ln.rc.bottom);
+                        g.rw = static_cast<float>(ln.rc.right - ln.rc.left);
+                        g.rh = static_cast<float>(ln.rc.bottom - ln.rc.top);
+                        ln.rotated = false;
+                        ln.cx = g.cx;
+                        ln.cy = g.cy;
+                        ln.rw = g.rw;
+                        ln.rh = g.rh;
+                        ln.angleRad = 0.0f;
+                    }
                     outLines.push_back(std::move(ln));
+                    outGeoms.push_back(g);
                 }
             }
         }
@@ -943,7 +1437,10 @@ struct OcrEngine::Impl {
         };
         freeNet(det);
         freeNet(rec);
-        if (dictRaw && alloc) { o.AllocatorFree(alloc, dictRaw); dictRaw = nullptr; }
+        if (dictRaw && dictFromOrt && alloc) { o.AllocatorFree(alloc, dictRaw); }
+        dictRaw = nullptr;
+        dictFromOrt = false;
+        dictOwned.clear();
         dictAt.clear();
         if (mem) { o.ReleaseMemoryInfo(mem); mem = nullptr; }
         if (env) { o.ReleaseEnv(env); env = nullptr; }
@@ -1031,22 +1528,57 @@ bool OcrEngine::load(const std::wstring& dir, int threads) {
     if (recOpts) impl_->o.ReleaseSessionOptions(recOpts);
     if (!openOk) { unload(); return false; }
 
-    // 读取内嵌在 rec 模型中的 UTF-8 字符表
-    OrtModelMetadata* meta = nullptr;
-    if (!impl_->checkStatus(impl_->o.SessionGetModelMetadata(impl_->rec.session, &meta), lastErr_)) {
-        unload();
-        return false;
+    // 优先读取目录中的外置 UTF-8 字典文件（兼容 Snow Shot PP-OCRv6 Small 的 ppocrv6_dict.txt）；
+    // 若无外置字典则回退读取内嵌在 rec 模型中的 ONNX metadata ("character")
+    std::wstring dictPath;
+    if (findMatchingFile(dir, L"*dict*.txt", dictPath)) {
+        HANDLE hf = CreateFileW(dictPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER fsz{};
+            if (GetFileSizeEx(hf, &fsz) && fsz.QuadPart > 0 && fsz.QuadPart < 16 * 1024 * 1024) {
+                impl_->dictOwned.resize(static_cast<size_t>(fsz.QuadPart));
+                DWORD got = 0;
+                if (ReadFile(hf, impl_->dictOwned.data(), static_cast<DWORD>(impl_->dictOwned.size()), &got, nullptr)) {
+                    impl_->dictOwned.resize(got);
+                    // 跳过可选 UTF-8 BOM
+                    if (impl_->dictOwned.size() >= 3 &&
+                        static_cast<uint8_t>(impl_->dictOwned[0]) == 0xEF &&
+                        static_cast<uint8_t>(impl_->dictOwned[1]) == 0xBB &&
+                        static_cast<uint8_t>(impl_->dictOwned[2]) == 0xBF) {
+                        impl_->dictOwned.erase(0, 3);
+                    }
+                    impl_->dictRaw = impl_->dictOwned.data();
+                    impl_->dictFromOrt = false;
+                } else {
+                    impl_->dictOwned.clear();
+                }
+            }
+            CloseHandle(hf);
+        }
     }
-    bool gotDict = impl_->checkStatus(
-        impl_->o.ModelMetadataLookupCustomMetadataMap(meta, impl_->alloc, "character", &impl_->dictRaw), lastErr_);
-    impl_->o.ReleaseModelMetadata(meta);
-    if (!gotDict || !impl_->dictRaw) {
-        if (lastErr_.empty()) lastErr_ = L"识别模型缺少内置字典元数据";
-        unload();
-        return false;
+    if (!impl_->dictRaw) {
+        OrtModelMetadata* meta = nullptr;
+        if (!impl_->checkStatus(impl_->o.SessionGetModelMetadata(impl_->rec.session, &meta), lastErr_)) {
+            unload();
+            return false;
+        }
+        bool gotDict = impl_->checkStatus(
+            impl_->o.ModelMetadataLookupCustomMetadataMap(meta, impl_->alloc, "character", &impl_->dictRaw), lastErr_);
+        impl_->o.ReleaseModelMetadata(meta);
+        if (!gotDict || !impl_->dictRaw) {
+            if (lastErr_.empty()) lastErr_ = L"识别模型缺少字典文件或内置字典元数据";
+            unload();
+            return false;
+        }
+        impl_->dictFromOrt = true;
     }
 
-    int len = static_cast<int>(std::strlen(impl_->dictRaw));
+    int len = static_cast<int>(impl_->dictFromOrt ? std::strlen(impl_->dictRaw) : impl_->dictOwned.size());
+    // 去掉尾部多余换行，避免末尾产生空字典项导致空格类别下标偏移
+    while (len > 0 && (impl_->dictRaw[len - 1] == '\n' || impl_->dictRaw[len - 1] == '\r')) {
+        --len;
+    }
     impl_->dictAt.push_back(0);
     for (int i = 0; i < len; ++i) {
         if (impl_->dictRaw[i] == '\n') impl_->dictAt.push_back(i + 1);
@@ -1066,10 +1598,11 @@ OcrResult OcrEngine::run(const uint32_t* bgraPixels, int stridePixels, int width
         return res;
     }
 
+    std::vector<LineGeom> geoms;
     int band = std::clamp(kBandArea / std::max(width, 1), 512, 2400);
     if (height <= band + kBandLap) {
         if (!impl_->runBand(bgraPixels, stridePixels, width, height, dpiScale,
-                            res.lines, res.msFind, res.msRead, res.error)) {
+                            res.lines, geoms, res.msFind, res.msRead, res.error)) {
             return res;
         }
     } else {
@@ -1078,25 +1611,85 @@ OcrResult OcrEngine::run(const uint32_t* bgraPixels, int stridePixels, int width
             int y1 = std::min(y0 + band, height);
             bool last = (y1 == height);
             std::vector<OcrLine> part;
+            std::vector<LineGeom> partGeoms;
             if (!impl_->runBand(bgraPixels + static_cast<size_t>(y0) * stridePixels,
                                 stridePixels, width, y1 - y0, dpiScale,
-                                part, res.msFind, res.msRead, res.error)) {
+                                part, partGeoms, res.msFind, res.msRead, res.error)) {
                 return res;
             }
             int from = y0 ? (y0 + kBandLap / 2) : 0;
             int to   = last ? height : (y1 - kBandLap / 2);
-            for (auto& ln : part) {
+            for (size_t pi = 0; pi < part.size(); ++pi) {
+                auto& ln = part[pi];
                 int mid = y0 + (ln.rc.top + ln.rc.bottom) / 2;
                 if (mid < from || mid >= to) continue;
                 ln.rc.top += y0;
                 ln.rc.bottom += y0;
+                ln.cy += static_cast<float>(y0);
+                LineGeom g = partGeoms[pi];
+                g.cy += static_cast<float>(y0);
                 res.lines.push_back(std::move(ln));
+                geoms.push_back(g);
             }
             if (last) break;
         }
     }
 
-    arrangeReadingOrder(res.lines);
+    arrangeReadingOrder(res.lines, geoms);
+    // 几何自然段聚类：同行相邻或上下紧邻、字高相近且左边缘对齐/首行缩进的连续行归为同一段落
+    {
+        int nextPara = 0;
+        const size_t n = res.lines.size();
+        std::vector<int> rowCount(n, 0);
+        for (size_t i = 0; i < n; ++i) {
+            int r = res.lines[i].row;
+            if (r >= 0 && r < static_cast<int>(rowCount.size())) rowCount[static_cast<size_t>(r)]++;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            auto& cur = res.lines[i];
+            int curH = std::max<int>(1, cur.rc.bottom - cur.rc.top);
+            int curRowCnt = (cur.row >= 0 && cur.row < static_cast<int>(rowCount.size())) ? rowCount[static_cast<size_t>(cur.row)] : 1;
+            int mergedPara = -1;
+            if (i > 0) {
+                // 优先看同行左侧紧邻片段（间距 <= 1.2 * 字高视为同一行同一段）
+                const auto& prev = res.lines[i - 1];
+                int prevH = std::max<int>(1, prev.rc.bottom - prev.rc.top);
+                int maxH = std::max(curH, prevH);
+                if (cur.row == prev.row && cur.rc.left - prev.rc.right <= static_cast<int>(maxH * 1.15f)) {
+                    mergedPara = prev.paragraphId;
+                } else if (curRowCnt == 1) {
+                    // 跨行段落合并：向前找最近单元素行，校验行高比、垂直行距与水平对齐
+                    for (int k = static_cast<int>(i) - 1; k >= 0; --k) {
+                        const auto& p = res.lines[static_cast<size_t>(k)];
+                        if (p.row == cur.row) continue;
+                        int pRowCnt = (p.row >= 0 && p.row < static_cast<int>(rowCount.size())) ? rowCount[static_cast<size_t>(p.row)] : 1;
+                        if (pRowCnt != 1) break;
+                        int pH = std::max<int>(1, p.rc.bottom - p.rc.top);
+                        int refH = std::max(curH, pH);
+                        int vGap = cur.rc.top - p.rc.bottom;
+                        if (vGap < -refH / 2 || vGap > static_cast<int>(refH * 0.95f)) break;
+                        float hRatio = static_cast<float>(std::min(curH, pH)) / static_cast<float>(refH);
+                        if (hRatio < 0.68f) break;
+                        int ovL = std::max<int>(cur.rc.left, p.rc.left);
+                        int ovR = std::min<int>(cur.rc.right, p.rc.right);
+                        int minW = std::max<int>(1, std::min<int>(cur.rc.right - cur.rc.left, p.rc.right - p.rc.left));
+                        bool xOverlap = (ovR - ovL) >= static_cast<int>(minW * 0.35f);
+                        bool leftAligned = std::abs(cur.rc.left - p.rc.left) <= static_cast<int>(refH * 1.4f);
+                        bool firstLineIndent = (p.rc.left - cur.rc.left >= 0 && p.rc.left - cur.rc.left <= static_cast<int>(refH * 3.0f));
+                        // 若上一行明显过短（像标题/段落末句），谨慎不强合
+                        int pW = p.rc.right - p.rc.left;
+                        int curW = cur.rc.right - cur.rc.left;
+                        bool prevTooShort = (pW < curW * 0.55f && !firstLineIndent);
+                        if (xOverlap && (leftAligned || firstLineIndent) && !prevTooShort) {
+                            mergedPara = p.paragraphId;
+                        }
+                        break;
+                    }
+                }
+            }
+            cur.paragraphId = (mergedPara >= 0) ? mergedPara : nextPara++;
+        }
+    }
     res.plainText = formatPlainText(res.lines, L' ');
     res.isTable = formatAsTable(res.lines, bgraPixels, stridePixels, width, height, res.tableText);
     res.ok = true;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(YGShot VERSION 1.0.0 LANGUAGES C CXX)
+project(YGShot VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,6 +27,8 @@ add_executable(YGShot WIN32
     src/tray.cpp
     src/capture.cpp
     src/dxgi_capture.cpp
+    src/smart_selector.cpp
+    src/smart_erase.cpp
     src/annotation.cpp
     src/overlay.cpp
     src/pin.cpp
@@ -34,6 +36,7 @@ add_executable(YGShot WIN32
     src/ocr_engine.cpp
     src/ocr_worker.cpp
     src/ocr_panel.cpp
+    src/ocr_overlay_layer.cpp
     src/translate_engine.cpp
     src/translate_worker.cpp
     src/scroll_capture.cpp
@@ -85,6 +88,8 @@ target_link_libraries(YGShot PRIVATE
     shell32
     comdlg32
     ole32
+    oleaut32
+    uuid
     shlwapi
     imm32
     uxtheme
