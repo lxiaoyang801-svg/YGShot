@@ -20,12 +20,17 @@ struct SettingsWindowCallbacks {
     std::function<void(const ImageBuffer& img, POINT screenPos)> onPin;
     // 托盘轻提示通知
     std::function<void(const wchar_t* title, const wchar_t* body)> onNotify;
+    // 设置中心窗口销毁关闭后回调（供主程序安排空闲内存回收）
+    std::function<void()> onClosed;
 };
 
 // 打开或前置设置中心窗口并切换到指定页面
 void showSettingsWindow(HINSTANCE hInst, HWND owner, SettingsPage initialPage,
                         const AppSettings& currentSettings, bool capHkOk, bool canHkOk,
                         SettingsWindowCallbacks cb);
+
+// 查询设置中心窗口当前是否处于打开状态
+bool isSettingsWindowOpen();
 
 // 若设置中心已打开且正在显示收藏夹，刷新列表
 void refreshSettingsCollectionIfOpen();

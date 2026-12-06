@@ -23,12 +23,17 @@ public:
     bool start(HINSTANCE hInst, HWND ownerMsgHwnd, OverlayCallbacks cb);
     void close();
     void destroy();
+    // 空闲待机时释放全屏 RenderTarget 与后台智能选区线程（保留隐藏窗口壳，下次呼出自动按需重建）
+    void releaseIdleResources();
+    // 截屏界面已打开且已存在选区时，再次按下全局截图快捷键直接进入“添加截图区域”模式
+    void triggerAddRegionByHotkey();
     bool isOpen() const { return open_; }
 
 private:
     enum class DragMode {
         None,
         NewSelection,
+        AddRegion,
         MoveSelection,
         ResizeSelection,
         DrawAnnotation,
@@ -42,7 +47,7 @@ private:
         GroupShape, GroupBrush, GroupMask,
         ToolRect, ToolEllipse, ToolTriangle, ToolLine, ToolArrow, ToolDistance, ToolAngle, ToolPen, ToolHighlighter,
         ToolMosaic, ToolBlur, ToolSmartErase, MaskBrush, MaskRect, ToolMagnifier, MagCircle, MagRect, ToolStep, ToolText, ToolWatermark,
-        Undo, Redo, Ocr, Translate, QrScan, ScrollCapture, Pin, Save, Cancel, CopyOk,
+        Undo, Redo, Ocr, Translate, QrScan, AddRegion, ScrollCapture, Pin, Save, Cancel, CopyOk,
         TextFont, TextBold, TextItalic, TextOutline,
         Color0, Color1, Color2, Color3, Color4, Color5, Color6, CustomColor,
         OutlineColor0, OutlineColor1, OutlineColor2, OutlineColor3,
@@ -86,6 +91,16 @@ private:
     void stepHoverAnim();
     void cycleHoverLevel(int step);
     void clampSelection();
+    void syncSelectionBounds();
+    bool pointInSelection(POINT pt) const;
+    void beginAddRegion();
+    void cancelAddRegion();
+    bool deleteSelectedSubRegion();
+    bool commitMultiRegionsToMerged();
+    void clearMergedState();
+    bool ensureMergedBitmap();
+    ImageBuffer composeActiveOutput() const;
+    void bakeSmartEraseForActiveCanvas(Annotation& item) const;
 
     void handleButtonClick(ActionId id);
     bool pickCustomColor(uint32_t initialRgb, uint32_t& outRgb);
@@ -145,10 +160,25 @@ private:
 
     bool hasSelection_ = false;
     RECT selRect_{};
+    SelectionRegion selRegion_;
+    bool mergedMode_ = false;
+    bool mergedHasAlpha_ = false;
+    ImageBuffer mergedImg_;
+    ComPtr<ID2D1Bitmap> mergedBmp_;
+    SelectionRegion mergedLocalRegion_;
+    RECT preMergeBounds_{};
+    bool addingRegion_ = false;
+    bool hasAddPreview_ = false;
+    RECT addPreviewRect_{};
+    int selectedRegionIdx_ = -1;
+    int hoverRegionIdx_ = -1;
+    std::vector<RECT> dragStartRegions_;
+    bool movingAllRegions_ = false;
     RECT hoverWinRect_{};
     bool hasHoverWin_ = false;
 
     // 三层融合智能选区（顶层/子 HWND + UIA 异步树 + 视觉补盲）与平滑缓动动画
+    bool smartSelectEnabled_ = false;
     SmartSelector smartSelector_;
     std::vector<RECT> hoverChain_;
     int hoverChainIdx_ = 0;

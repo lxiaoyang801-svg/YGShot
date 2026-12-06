@@ -286,6 +286,11 @@ enum class StrId : int {
     OcrOvOrigTitle,
     ToastTransFallbackPanel,
     ToolSmartErase,
+    OptSmartSelection,
+    OptSmartSelectionDesc,
+    ToolAddRegion,
+    ToastAddRegionHint,
+    ToastScrollMultiUnsupported,
 
     Count
 };

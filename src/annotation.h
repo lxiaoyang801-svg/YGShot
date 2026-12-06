@@ -1,5 +1,6 @@
 #pragma once
 #include "common.h"
+#include "selection_region.h"
 
 namespace yg {
 
@@ -149,6 +150,11 @@ public:
 
     // 将选区底图与全部矢量图元合成为最终 32bpp BGRA 图像
     ImageBuffer compose(const ImageBuffer& fullImg, const RECT& selRect) const;
+    // 多选区合并合成：外接包围盒为画布，并集选区内保留原图与标注（含满铺水印），空白处全透明 (Alpha=0)
+    ImageBuffer compose(const ImageBuffer& fullImg, const SelectionRegion& region) const;
+    // 在已合并好的透明/异形底图上叠加新绘制的标注与满铺水印（严格保留原底图 Alpha 掩码，空白处绝对透明）
+    ImageBuffer composeOnMerged(const ImageBuffer& mergedBase, const RECT& mergedScreenRect,
+                                const SelectionRegion& localCompactRegion) const;
 
 private:
     std::vector<Annotation> items_;

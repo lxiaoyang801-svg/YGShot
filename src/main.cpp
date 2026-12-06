@@ -13,13 +13,15 @@
 #include "qr_scanner.h"
 #include "presenter.h"
 #include "dxgi_capture.h"
+#include "selection_region.h"
 #include <cstdio>
 
 namespace {
 
 constexpr wchar_t kHostClass[] = L"YGShot_MessageHost";
-constexpr UINT_PTR kTimerWarmup = 1001;
 constexpr UINT_PTR kTimerTrayRetry = 1002;
+constexpr UINT_PTR kTimerIdleReclaim = 1003;
+constexpr UINT kIdleReclaimMs = 30000; // 全部交互窗口关闭后 30 秒自动深度释放 GPU/抓屏/UIA 资源
 
 int runCaptureBenchCli() {
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -78,6 +80,7 @@ struct AppState {
     HINSTANCE hInst = nullptr;
     HWND hostHwnd = nullptr;
     bool autoQuit = false;
+    bool exiting = false;
     yg::AppSettings settings;
     bool capHkOk = true;
     bool canHkOk = true;
@@ -196,8 +199,45 @@ void registerGlobalHotkeys(bool notifyConflict) {
     }
 }
 
+bool isAppCompletelyIdle() {
+    if (!gApp) return false;
+    return !gApp->overlay.isOpen()
+        && !gApp->scroll.isActive()
+        && !gApp->presenter.isActive()
+        && !gApp->pins.hasAny()
+        && !yg::isOcrResultPanelOpen()
+        && !yg::isSettingsWindowOpen();
+}
+
+void cancelIdleReclaim() {
+    if (!gApp || !gApp->hostHwnd) return;
+    KillTimer(gApp->hostHwnd, kTimerIdleReclaim);
+}
+
+void scheduleIdleReclaim() {
+    if (!gApp || gApp->exiting || gApp->autoQuit || !gApp->hostHwnd) return;
+    if (!isAppCompletelyIdle()) return;
+    SetTimer(gApp->hostHwnd, kTimerIdleReclaim, kIdleReclaimMs, nullptr);
+}
+
+void performIdleReclaim() {
+    if (!gApp || gApp->exiting || !gApp->hostHwnd) return;
+    if (!isAppCompletelyIdle()) {
+        // 若仅剩独立 OCR/翻译结果面板打开，保留定时器等待其关闭；其他窗口关闭时均会主动重新调度
+        if (yg::isOcrResultPanelOpen()) return;
+        KillTimer(gApp->hostHwnd, kTimerIdleReclaim);
+        return;
+    }
+    KillTimer(gApp->hostHwnd, kTimerIdleReclaim);
+    // 深度释放全屏 RenderTarget、UIA 后台线程、DXGI 整屏缓冲与 D3D11 设备，再收缩工作集
+    gApp->overlay.releaseIdleResources();
+    yg::DxgiCapturer::instance().release();
+    yg::trimWorkingSet();
+}
+
 void openSettingsCenter(yg::SettingsPage page) {
     if (!gApp) return;
+    cancelIdleReclaim();
     yg::SettingsWindowCallbacks scb;
     scb.onApplySettings = [](const yg::AppSettings& s, bool& outCapOk, bool& outCanOk) {
         if (!gApp) return;
@@ -218,12 +258,16 @@ void openSettingsCenter(yg::SettingsPage page) {
     };
     scb.onPin = [](const yg::ImageBuffer& img, POINT screenPos) {
         if (!gApp) return;
+        cancelIdleReclaim();
         gApp->pins.createPin(gApp->hInst, img, screenPos, [](const wchar_t* t, const wchar_t* b) {
             if (gApp) gApp->tray.showBalloon(t, b);
         });
     };
     scb.onNotify = [](const wchar_t* t, const wchar_t* b) {
         if (gApp) gApp->tray.showBalloon(t, b);
+    };
+    scb.onClosed = []() {
+        scheduleIdleReclaim();
     };
     yg::showSettingsWindow(gApp->hInst, gApp->hostHwnd, page,
                            gApp->settings, gApp->capHkOk, gApp->canHkOk, std::move(scb));
@@ -237,8 +281,10 @@ void togglePresenterSession() {
     }
     if (gApp->overlay.isOpen()) gApp->overlay.close();
     if (gApp->scroll.isActive()) gApp->scroll.cancel();
+    cancelIdleReclaim();
     gApp->presenter.start(gApp->hInst, gApp->settings.hkCanvasPass, []() {
         yg::trimWorkingSet();
+        scheduleIdleReclaim();
     });
 }
 
@@ -248,9 +294,11 @@ void openHistoryPanel() {
 
 void startScrollSession(RECT screenRc) {
     if (!gApp) return;
+    cancelIdleReclaim();
     yg::ScrollCallbacks scb;
     scb.onPin = [](const yg::ImageBuffer& img, POINT screenPos) {
         if (!gApp) return;
+        cancelIdleReclaim();
         gApp->pins.createPin(gApp->hInst, img, screenPos, [](const wchar_t* t, const wchar_t* b) {
             if (gApp) gApp->tray.showBalloon(t, b);
         });
@@ -272,6 +320,7 @@ void startScrollSession(RECT screenRc) {
             return;
         }
         yg::trimWorkingSet();
+        scheduleIdleReclaim();
     };
     gApp->scroll.start(gApp->hInst, gApp->hostHwnd, screenRc, std::move(scb));
 }
@@ -280,9 +329,11 @@ void startCaptureSession() {
     if (!gApp || gApp->overlay.isOpen()) return;
     if (gApp->scroll.isActive()) gApp->scroll.cancel();
     if (gApp->presenter.isActive()) gApp->presenter.stop();
+    cancelIdleReclaim();
     yg::OverlayCallbacks cb;
     cb.onPin = [](const yg::ImageBuffer& img, POINT screenPos) {
         if (!gApp) return;
+        cancelIdleReclaim();
         gApp->pins.createPin(gApp->hInst, img, screenPos, [](const wchar_t* t, const wchar_t* b) {
             if (gApp) gApp->tray.showBalloon(t, b);
         });
@@ -308,6 +359,7 @@ void startCaptureSession() {
             return;
         }
         yg::trimWorkingSet();
+        scheduleIdleReclaim();
     };
     gApp->overlay.start(gApp->hInst, gApp->hostHwnd, std::move(cb));
 }
@@ -319,6 +371,7 @@ void pinFromClipboard() {
         gApp->tray.showBalloon(yg::kAppName, yg::tr(yg::StrId::ClipboardEmptyHint));
         return;
     }
+    cancelIdleReclaim();
     POINT cur{};
     GetCursorPos(&cur);
     gApp->pins.createPin(gApp->hInst, img, cur, [](const wchar_t* t, const wchar_t* b) {
@@ -342,7 +395,11 @@ LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_HOTKEY:
         if (wp == yg::HOTKEY_CAPTURE) {
-            startCaptureSession();
+            if (gApp && gApp->overlay.isOpen()) {
+                gApp->overlay.triggerAddRegionByHotkey();
+            } else {
+                startCaptureSession();
+            }
         } else if (wp == yg::HOTKEY_PIN_CLIPBOARD) {
             pinFromClipboard();
         } else if (wp == yg::HOTKEY_TOGGLE_PINS) {
@@ -403,10 +460,8 @@ LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
-        if (wp == kTimerWarmup) {
-            KillTimer(hwnd, kTimerWarmup);
-            yg::gfx().init();
-            yg::DxgiCapturer::instance().warmup();
+        if (wp == kTimerIdleReclaim) {
+            performIdleReclaim();
         } else if (wp == kTimerTrayRetry && gApp && !gApp->autoQuit) {
             if (gApp->tray.readd() || --gApp->trayRetryLeft <= 0) {
                 gApp->trayRetryLeft = 0;
@@ -420,7 +475,7 @@ LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY:
-        KillTimer(hwnd, kTimerWarmup);
+        KillTimer(hwnd, kTimerIdleReclaim);
         KillTimer(hwnd, kTimerTrayRetry);
         PostQuitMessage(0);
         return 0;
@@ -454,6 +509,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
     }
     if (args.find(L"--qr-test=") != std::wstring::npos) {
         return yg::runQrSelfTestCli(args);
+    }
+    if (args.find(L"--region-test") != std::wstring::npos) {
+        return yg::runRegionSelfTestCli();
     }
     if (args.find(L"--bench-capture") != std::wstring::npos) {
         return runCaptureBenchCli();
@@ -504,14 +562,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
         ChangeWindowMessageFilterEx(app.hostHwnd, app.wmTaskbarCreated, MSGFLT_ALLOW, nullptr);
     }
 
+    app.pins.setOnAllClosed([]() {
+        scheduleIdleReclaim();
+    });
+
     if (!app.autoQuit) {
         if (!app.tray.init(app.hostHwnd)) {
             app.trayRetryLeft = 12;
             SetTimer(app.hostHwnd, kTimerTrayRetry, 500, nullptr);
         }
         registerGlobalHotkeys(true);
-        // 延迟 300ms 静默预热 Direct2D 工厂与 DXGI 抓屏管线，消除首次按热键冷启动延迟
-        SetTimer(app.hostHwnd, kTimerWarmup, 300, nullptr);
     }
 
     if (args.find(L"--enter=pin") != std::wstring::npos) {
@@ -529,6 +589,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
         DispatchMessageW(&msg);
     }
 
+    app.exiting = true;
+    app.pins.setOnAllClosed(nullptr);
+    KillTimer(app.hostHwnd, kTimerIdleReclaim);
     yg::closeOcrResultPanel();
     yg::closeSettingsWindow();
     yg::OcrClient::instance().shutdownWorker();

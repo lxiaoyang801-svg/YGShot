@@ -490,7 +490,7 @@ struct SettingsWinState {
 
     // 悬停状态
     int hoverNav = -1;
-    int hoverGeneral = -1;     // 0=autoStart, 1=lang, 2=autoSaveCollection, 3=ocrModePanel, 4=ocrModeOverlay
+    int hoverGeneral = -1;     // 0=autoStart, 1=lang, 2=autoSaveCollection, 3=ocrModePanel, 4=ocrModeOverlay, 5=smartSelection
     int hoverHotkey = -1;      // 0=capBox, 1=capReset, 2=canBox, 3=canReset, 4=passBox, 5=passReset, 6=resetAll
     int hoverGroupPill = -1;   // groupPills 索引
     bool hoverFilterBtn = false;
@@ -512,6 +512,7 @@ struct SettingsWinState {
     D2D1_RECT_F rcAboutGithub{};
     D2D1_RECT_F rcAutoSwitch{};
     D2D1_RECT_F rcAutoSaveSwitch{};
+    D2D1_RECT_F rcSmartSelSwitch{};
     D2D1_RECT_F rcOcrModeBar{};
     D2D1_RECT_F rcOcrModePanel{};
     D2D1_RECT_F rcOcrModeOverlay{};
@@ -979,17 +980,21 @@ void computeLayout(SettingsWinState* st) {
         st->rcAboutGithub = D2D1::RectF(innerL, innerB - btnH - 6.0f * d, innerL + btnW, innerB - 6.0f * d);
     }
 
-    // Page 0: 常规（1. 开机自启动  2. 截图自动保存到收藏夹  3. OCR/翻译结果显示方式  4. 界面语言放最下面）
+    // Page 0: 常规（1. 开机自启动  2. 截图自动保存到收藏夹  3. 智能选区  4. OCR/翻译结果显示方式  5. 界面语言放最下面）
     {
-        float y = innerT + 36.0f * d;
-        float rowH = 60.0f * d;
+        float y = innerT + 34.0f * d;
+        float rowH = 56.0f * d;
+        float rowGap = 8.0f * d;
         float swW = 40.0f * d, swH = 22.0f * d;
         st->rcAutoSwitch = D2D1::RectF(innerR - 14.0f * d - swW, y + (rowH - swH) * 0.5f,
                                        innerR - 14.0f * d, y + (rowH + swH) * 0.5f);
-        y += rowH + 10.0f * d;
+        y += rowH + rowGap;
         st->rcAutoSaveSwitch = D2D1::RectF(innerR - 14.0f * d - swW, y + (rowH - swH) * 0.5f,
                                            innerR - 14.0f * d, y + (rowH + swH) * 0.5f);
-        y += rowH + 10.0f * d;
+        y += rowH + rowGap;
+        st->rcSmartSelSwitch = D2D1::RectF(innerR - 14.0f * d - swW, y + (rowH - swH) * 0.5f,
+                                           innerR - 14.0f * d, y + (rowH + swH) * 0.5f);
+        y += rowH + rowGap;
         float segW = 168.0f * d, segH = 30.0f * d, segPad = 3.0f * d;
         st->rcOcrModeBar = D2D1::RectF(innerR - 14.0f * d - segW, y + (rowH - segH) * 0.5f,
                                        innerR - 14.0f * d, y + (rowH + segH) * 0.5f);
@@ -998,7 +1003,7 @@ void computeLayout(SettingsWinState* st) {
                                          st->rcOcrModeBar.left + segPad + halfSegW, st->rcOcrModeBar.bottom - segPad);
         st->rcOcrModeOverlay = D2D1::RectF(st->rcOcrModePanel.right + 2.0f * d, st->rcOcrModeBar.top + segPad,
                                            st->rcOcrModeBar.right - segPad, st->rcOcrModeBar.bottom - segPad);
-        y += rowH + 10.0f * d;
+        y += rowH + rowGap;
         float cbW = 168.0f * d, cbH = 30.0f * d;
         st->rcLangCombo = D2D1::RectF(innerR - 14.0f * d - cbW, y + (rowH - cbH) * 0.5f,
                                       innerR - 14.0f * d, y + (rowH + cbH) * 0.5f);
@@ -1395,7 +1400,7 @@ void renderSettingsWindow(SettingsWinState* st) {
                      sel ? kColTextPrimary : kColTextSecond);
     }
 
-    drawTextFast(st, st->fmtSmall.Get(), L"v1.1",
+    drawTextFast(st, st->fmtSmall.Get(), L"v1.2",
                  D2D1::RectF(16.0f * d, st->winH - 28.0f * d, 150.0f * d, st->winH - 10.0f * d), kColTextMuted);
 
     // 3. 右侧白底卡片容器
@@ -1415,9 +1420,9 @@ void renderSettingsWindow(SettingsWinState* st) {
             rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(innerL, y, innerR, y + h), 9.0f * d, 9.0f * d),
                                      setBrush(st, kColBorder), 1.0f * d);
             drawTextFast(st, st->fmtHead.Get(), title,
-                         D2D1::RectF(innerL + 14.0f * d, y + 10.0f * d, innerR - 196.0f * d, y + 30.0f * d), kColTextPrimary);
+                         D2D1::RectF(innerL + 14.0f * d, y + 8.0f * d, innerR - 196.0f * d, y + 28.0f * d), kColTextPrimary);
             drawTextFast(st, st->fmtSmall.Get(), desc,
-                         D2D1::RectF(innerL + 14.0f * d, y + 32.0f * d, innerR - 196.0f * d, y + 50.0f * d), kColTextSecond);
+                         D2D1::RectF(innerL + 14.0f * d, y + 29.0f * d, innerR - 196.0f * d, y + 48.0f * d), kColTextSecond);
         };
 
         auto drawToggle = [&](const D2D1_RECT_F& r, bool on) {
@@ -1430,22 +1435,27 @@ void renderSettingsWindow(SettingsWinState* st) {
             rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, ky), kr, kr), setBrush(st, 0xFFFFFF));
         };
 
-        float y = innerT + 36.0f * d;
-        float rowH = 60.0f * d;
+        float y = innerT + 34.0f * d;
+        float rowH = 56.0f * d;
+        float rowGap = 8.0f * d;
         drawRow(y, rowH, tr(StrId::OptAutoStart), tr(StrId::OptAutoStartDesc));
         drawToggle(st->rcAutoSwitch, st->autoStart);
 
-        y += rowH + 10.0f * d;
+        y += rowH + rowGap;
         drawRow(y, rowH, tr(StrId::OptAutoSaveCollection), tr(StrId::OptAutoSaveCollectionDesc));
         drawToggle(st->rcAutoSaveSwitch, st->settings.autoSaveCollection);
 
-        y += rowH + 10.0f * d;
+        y += rowH + rowGap;
+        drawRow(y, rowH, tr(StrId::OptSmartSelection), tr(StrId::OptSmartSelectionDesc));
+        drawToggle(st->rcSmartSelSwitch, st->settings.smartSelection);
+
+        y += rowH + rowGap;
         drawRow(y, rowH, tr(StrId::OptOcrDisplayMode), tr(StrId::OptOcrDisplayModeDesc));
         {
             rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcOcrModeBar, 7.0f * d, 7.0f * d), setBrush(st, kColPillBar));
             rt->DrawRoundedRectangle(D2D1::RoundedRect(st->rcOcrModeBar, 7.0f * d, 7.0f * d), setBrush(st, kColBorder), 1.0f * d);
             const bool isOv = st->settings.ocrOverlayMode;
-            // 左侧：侧边面板（默认）
+            // 左侧：侧边面板
             if (!isOv) {
                 rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcOcrModePanel, 5.0f * d, 5.0f * d), setBrush(st, kColAccent));
             } else if (st->hoverGeneral == 3) {
@@ -1453,7 +1463,7 @@ void renderSettingsWindow(SettingsWinState* st) {
             }
             drawTextFast(st, !isOv ? st->fmtSmallBold.Get() : st->fmtSmall.Get(), tr(StrId::OcrModePanel),
                          st->rcOcrModePanel, !isOv ? 0xFFFFFF : kColTextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
-            // 右侧：原图覆盖
+            // 右侧：原图覆盖（默认）
             if (isOv) {
                 rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcOcrModeOverlay, 5.0f * d, 5.0f * d), setBrush(st, kColAccent));
             } else if (st->hoverGeneral == 4) {
@@ -1463,7 +1473,7 @@ void renderSettingsWindow(SettingsWinState* st) {
                          st->rcOcrModeOverlay, isOv ? 0xFFFFFF : kColTextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
 
-        y += rowH + 10.0f * d;
+        y += rowH + rowGap;
         drawRow(y, rowH, tr(StrId::OptLanguage), tr(StrId::OptLanguageDesc));
 
         // 语言下拉按钮
@@ -1980,7 +1990,7 @@ void renderSettingsWindow(SettingsWinState* st) {
         // 右侧产品信息与标语
         float tx = ix + isz + 22.0f * d;
         float trR = infoCard.right - 22.0f * d;
-        drawTextFast(st, st->fmtTitle.Get(), L"YGShot 1.1",
+        drawTextFast(st, st->fmtTitle.Get(), L"YGShot 1.2",
                      D2D1::RectF(tx, iy + 2.0f * d, trR, iy + 28.0f * d), kColTextPrimary);
         drawTextFast(st, st->fmtHead.Get(), L"最牛逼的截图画布工具",
                      D2D1::RectF(tx, iy + 34.0f * d, trR, iy + 58.0f * d), kColAccent);
@@ -2674,6 +2684,7 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (ptInF(pt, st->rcAutoSaveSwitch)) st->hoverGeneral = 2;
                 else if (ptInF(pt, st->rcOcrModePanel)) st->hoverGeneral = 3;
                 else if (ptInF(pt, st->rcOcrModeOverlay)) st->hoverGeneral = 4;
+                else if (ptInF(pt, st->rcSmartSelSwitch)) st->hoverGeneral = 5;
             } else if (st->page == SettingsPage::Hotkeys) {
                 if (ptInF(pt, st->rcHkCapBox)) st->hoverHotkey = 0;
                 else if (ptInF(pt, st->rcHkCapReset)) st->hoverHotkey = 1;
@@ -2972,6 +2983,12 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 if (ptInF(pt, st->rcAutoSaveSwitch)) {
                     st->settings.autoSaveCollection = !st->settings.autoSaveCollection;
+                    applyAndSaveSettings(st);
+                    repaintNow(st);
+                    return 0;
+                }
+                if (ptInF(pt, st->rcSmartSelSwitch)) {
+                    st->settings.smartSelection = !st->settings.smartSelection;
                     applyAndSaveSettings(st);
                     repaintNow(st);
                     return 0;
@@ -3299,9 +3316,11 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (st->searchFont) { DeleteObject(st->searchFont); st->searchFont = nullptr; }
             if (st->searchBgBrush) { DeleteObject(st->searchBgBrush); st->searchBgBrush = nullptr; }
+            auto onClosed = std::move(st->cb.onClosed);
             delete st;
             gSettingsWin = nullptr;
             trimWorkingSet();
+            if (onClosed) onClosed();
         }
         return 0;
     }
@@ -3406,6 +3425,10 @@ void showSettingsWindow(HINSTANCE hInst, HWND owner, SettingsPage initialPage,
     ShowWindow(st->hwnd, SW_SHOW);
     UpdateWindow(st->hwnd);
     SetForegroundWindow(st->hwnd);
+}
+
+bool isSettingsWindowOpen() {
+    return gSettingsWin && gSettingsWin->hwnd && IsWindow(gSettingsWin->hwnd);
 }
 
 void refreshSettingsCollectionIfOpen() {

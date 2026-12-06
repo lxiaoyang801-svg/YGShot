@@ -344,6 +344,12 @@ struct SmartSelector::Impl {
 
     void startThreadIfNeeded() {
         if (worker_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            stopThread_ = false;
+            clearCachePending_ = false;
+            hasPendingQuery_ = false;
+        }
         worker_ = std::thread([this]() { workerMain(); });
     }
 
@@ -698,6 +704,28 @@ void SmartSelector::endSession() {
         impl_->fastRectsByWin_.clear();
     }
     impl_->cv_.notify_one();
+}
+
+void SmartSelector::releaseIdle() {
+    if (!impl_) return;
+    {
+        std::lock_guard<std::mutex> imgLk(impl_->imgReadMu_);
+        std::lock_guard<std::mutex> lk(impl_->mutex_);
+        if (impl_->sessionActive_) return;
+        impl_->stopThread_ = true;
+        impl_->hasPendingQuery_ = false;
+        impl_->clearCachePending_ = false;
+        impl_->screenImg_ = nullptr;
+        impl_->topWindows_.clear();
+        impl_->topWindows_.shrink_to_fit();
+        impl_->resultChain_.clear();
+        impl_->resultChain_.shrink_to_fit();
+        impl_->fastRectsByWin_.clear();
+    }
+    impl_->cv_.notify_all();
+    if (impl_->worker_.joinable()) {
+        impl_->worker_.join();
+    }
 }
 
 std::vector<RECT> SmartSelector::queryAsync(POINT localPt, uint32_t& outSeq) {

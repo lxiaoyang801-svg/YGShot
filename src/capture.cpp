@@ -1,5 +1,6 @@
 #include "capture.h"
 #include "dxgi_capture.h"
+#include "selection_region.h"
 #include <condition_variable>
 #include <cstring>
 #include <ctime>
@@ -249,18 +250,27 @@ bool encodeImageToWicStream(const ImageBuffer& img, REFGUID containerFormat, ISt
     if (FAILED(frame->SetPixelFormat(&fmt))) return false;
 
     if (IsEqualGUID(fmt, GUID_WICPixelFormat32bppBGRA)) {
-        if (FAILED(frame->WritePixels(static_cast<UINT>(img.height), static_cast<UINT>(img.stride()),
-                                      static_cast<UINT>(img.pixels.size()),
-                                      const_cast<BYTE*>(img.pixels.data())))) {
+        // BMP 不支持常规工具直接预览透明底，仅 PNG 原样保留 32bpp BGRA 透明通道
+        const ImageBuffer* writeSrc = &img;
+        ImageBuffer flattened;
+        if (!IsEqualGUID(containerFormat, GUID_ContainerFormatPng) && imageHasTransparency(img)) {
+            flattened = flattenAlphaOnWhite(img);
+            writeSrc = &flattened;
+        }
+        if (FAILED(frame->WritePixels(static_cast<UINT>(writeSrc->height), static_cast<UINT>(writeSrc->stride()),
+                                      static_cast<UINT>(writeSrc->pixels.size()),
+                                      const_cast<BYTE*>(writeSrc->pixels.data())))) {
             return false;
         }
     } else {
-        // JPEG 等不支持 Alpha 的格式：通过 WIC 格式转换器转 24bpp BGR
+        // JPEG 等不支持 Alpha 的格式：透明像素先混合纯白底，再经 WIC 格式转换器转 24bpp BGR
+        ImageBuffer flattened = imageHasTransparency(img) ? flattenAlphaOnWhite(img) : ImageBuffer{};
+        const ImageBuffer& writeSrc = flattened.empty() ? img : flattened;
         ComPtr<IWICBitmap> srcBmp;
-        if (FAILED(wic->CreateBitmapFromMemory(static_cast<UINT>(img.width), static_cast<UINT>(img.height),
-                                               GUID_WICPixelFormat32bppBGRA, static_cast<UINT>(img.stride()),
-                                               static_cast<UINT>(img.pixels.size()),
-                                               const_cast<BYTE*>(img.pixels.data()), &srcBmp))) {
+        if (FAILED(wic->CreateBitmapFromMemory(static_cast<UINT>(writeSrc.width), static_cast<UINT>(writeSrc.height),
+                                               GUID_WICPixelFormat32bppBGRA, static_cast<UINT>(writeSrc.stride()),
+                                               static_cast<UINT>(writeSrc.pixels.size()),
+                                               const_cast<BYTE*>(writeSrc.pixels.data()), &srcBmp))) {
             return false;
         }
         ComPtr<IWICFormatConverter> conv;
@@ -311,8 +321,12 @@ ImageBuffer cropImage(const ImageBuffer& src, const RECT& rc) {
 bool copyImageToClipboard(HWND owner, const ImageBuffer& img) {
     if (img.empty()) return false;
 
-    // 1. 准备 CF_DIB (标准自底向上 32bpp BI_RGB，兼容性最广)
-    const size_t pixelBytes = static_cast<size_t>(img.width) * img.height * 4;
+    const bool hasAlpha = imageHasTransparency(img);
+    ImageBuffer dibFlat = hasAlpha ? flattenAlphaOnWhite(img) : ImageBuffer{};
+    const ImageBuffer& dibSrc = hasAlpha ? dibFlat : img;
+
+    // 1. 准备 CF_DIB (标准自底向上 32bpp BI_RGB；含透明像素时以白底兜底，避免老软件粘出黑底)
+    const size_t pixelBytes = static_cast<size_t>(dibSrc.width) * dibSrc.height * 4;
     HGLOBAL hDib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + pixelBytes);
     if (!hDib) return false;
     auto* dst = static_cast<uint8_t*>(GlobalLock(hDib));
@@ -322,8 +336,8 @@ bool copyImageToClipboard(HWND owner, const ImageBuffer& img) {
     }
     BITMAPINFOHEADER bih{};
     bih.biSize = sizeof(bih);
-    bih.biWidth = img.width;
-    bih.biHeight = img.height; // 正数 = 自底向上
+    bih.biWidth = dibSrc.width;
+    bih.biHeight = dibSrc.height; // 正数 = 自底向上
     bih.biPlanes = 1;
     bih.biBitCount = 32;
     bih.biCompression = BI_RGB;
@@ -331,17 +345,18 @@ bool copyImageToClipboard(HWND owner, const ImageBuffer& img) {
     std::memcpy(dst, &bih, sizeof(bih));
 
     uint8_t* dibPixels = dst + sizeof(bih);
-    const size_t rowBytes = static_cast<size_t>(img.width) * 4;
-    for (int y = 0; y < img.height; ++y) {
-        const uint8_t* srcRow = img.pixels.data() + static_cast<size_t>(img.height - 1 - y) * rowBytes;
+    const size_t rowBytes = static_cast<size_t>(dibSrc.width) * 4;
+    for (int y = 0; y < dibSrc.height; ++y) {
+        const uint8_t* srcRow = dibSrc.pixels.data() + static_cast<size_t>(dibSrc.height - 1 - y) * rowBytes;
         std::memcpy(dibPixels + static_cast<size_t>(y) * rowBytes, srcRow, rowBytes);
     }
     GlobalUnlock(hDib);
 
-    // 2. 常规尺寸图同步附加 PNG 流（已启用快速 WICPngFilterSub）；超大图/长图走纯 CF_DIB 避免卡主线程
+    // 2. 同步附加真透明 PNG 流（含透明像素的异形图放宽至 1600 万像素以确保微信/PS/Word 粘出真透明）
     HGLOBAL hPng = nullptr;
     const size_t totalPixels = static_cast<size_t>(img.width) * static_cast<size_t>(img.height);
-    if (totalPixels <= 2500000ull) {
+    const size_t pngLimit = hasAlpha ? 16000000ull : 2500000ull;
+    if (totalPixels <= pngLimit) {
         ComPtr<IStream> memStream;
         if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, FALSE, &memStream))) {
             if (encodeImageToWicStream(img, GUID_ContainerFormatPng, memStream.Get())) {

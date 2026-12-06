@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(YGShot VERSION 1.1.0 LANGUAGES C CXX)
+project(YGShot VERSION 1.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,6 +28,7 @@ add_executable(YGShot WIN32
     src/capture.cpp
     src/dxgi_capture.cpp
     src/smart_selector.cpp
+    src/selection_region.cpp
     src/smart_erase.cpp
     src/annotation.cpp
     src/overlay.cpp
@@ -70,12 +71,20 @@ if(MSVC)
     )
     target_link_options(YGShot PRIVATE
         /MANIFEST:NO
+        /DELAYLOAD:d2d1.dll
+        /DELAYLOAD:d3d11.dll
+        /DELAYLOAD:dxgi.dll
+        /DELAYLOAD:DWrite.dll
+        /DELAYLOAD:OLEAUT32.dll
+        /DELAYLOAD:dwmapi.dll
+        /DELAYLOAD:COMDLG32.dll
         $<$<CONFIG:Release>:/OPT:REF /OPT:ICF /LTCG>
     )
 endif()
 
 target_link_libraries(YGShot PRIVATE
     quirc
+    delayimp
     advapi32
     user32
     gdi32

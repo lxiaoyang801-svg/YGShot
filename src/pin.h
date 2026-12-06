@@ -18,6 +18,7 @@ public:
     void toggleAllVisible();
     void disableAllClickThrough();
     void closeAll();
+    void setOnAllClosed(std::function<void()> cb) { onAllClosed_ = std::move(cb); }
 
     bool hasAny() const { return !pins_.empty(); }
     bool isHidden() const { return hidden_; }
@@ -25,6 +26,7 @@ public:
 
 private:
     std::vector<std::unique_ptr<PinWindow>> pins_;
+    std::function<void()> onAllClosed_;
     bool hidden_ = false;
 };
 

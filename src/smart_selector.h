@@ -31,6 +31,9 @@ public:
     // 截图结束时立即取消未完成查询并释放全部 UIA/窗口缓存
     void endSession();
 
+    // 空闲深度回收：安全停止后台 UIA 线程并彻底释放 COM/线程资源（下次 beginSession 自动重建）
+    void releaseIdle();
+
     // 鼠标移动时调用（非阻塞）：
     // - 立即返回基于内存缓存/顶层窗口的同步候选链（从最细子元素到显示器全屏）
     // - 同时投递异步精细探测请求，完成后通过 PostMessage(notifyHwnd, notifyMsg, seq, 0) 通知

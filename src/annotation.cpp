@@ -1547,6 +1547,313 @@ ImageBuffer AnnotationDocument::compose(const ImageBuffer& fullImg, const RECT& 
     return base;
 }
 
+ImageBuffer AnnotationDocument::compose(const ImageBuffer& fullImg, const SelectionRegion& region) const {
+    if (fullImg.empty() || region.empty()) return {};
+    if (!region.isMulti()) {
+        return compose(fullImg, region.boundingRect());
+    }
+
+    const RECT imgClamp{ 0, 0, fullImg.width, fullImg.height };
+    const auto plan = region.buildCompactionPlan(imgClamp, 0);
+    const RECT bounds = plan.sourceBounds;
+    const int sw = rectW(bounds);
+    const int sh = rectH(bounds);
+    if (sw <= 0 || sh <= 0 || plan.outputWidth <= 0 || plan.outputHeight <= 0) return {};
+
+    std::vector<uint8_t> srcMask;
+    if (!region.buildPixelMask(bounds, srcMask)) return {};
+
+    // 阶段 1：在原始多选区外接盒内合成底图 + 非水印普通标注（确保标注精准贴在各自子区域原位置）
+    ImageBuffer srcCanvas;
+    srcCanvas.width = sw;
+    srcCanvas.height = sh;
+    srcCanvas.pixels.assign(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4, 0);
+    for (int y = 0; y < sh; ++y) {
+        const uint8_t* mRow = srcMask.data() + static_cast<size_t>(y) * sw;
+        const uint8_t* sRow = fullImg.pixels.data() + (static_cast<size_t>(bounds.top + y) * fullImg.width + bounds.left) * 4;
+        uint8_t* dRow = srcCanvas.pixels.data() + static_cast<size_t>(y) * sw * 4;
+        for (int x = 0; x < sw; ++x) {
+            if (mRow[x]) {
+                dRow[x * 4 + 0] = sRow[x * 4 + 0];
+                dRow[x * 4 + 1] = sRow[x * 4 + 1];
+                dRow[x * 4 + 2] = sRow[x * 4 + 2];
+                dRow[x * 4 + 3] = 255;
+            }
+        }
+    }
+
+    bool hasNormalItems = false;
+    bool hasWatermark = false;
+    for (const auto& item : items_) {
+        if (item.type == ToolType::Watermark) hasWatermark = true;
+        else hasNormalItems = true;
+    }
+
+    if (hasNormalItems && gfx().init()) {
+        ComPtr<IWICBitmap> wicBmp;
+        if (SUCCEEDED(gfx().wic->CreateBitmap(static_cast<UINT>(sw), static_cast<UINT>(sh),
+                                              GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wicBmp))) {
+            D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.0f, 96.0f);
+            ComPtr<ID2D1RenderTarget> rt;
+            if (SUCCEEDED(gfx().d2d->CreateWicBitmapRenderTarget(wicBmp.Get(), props, &rt))) {
+                D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+                ComPtr<ID2D1Bitmap> d2dBase;
+                if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(sw, sh),
+                                               srcCanvas.pixels.data(), static_cast<UINT32>(srcCanvas.stride()),
+                                               bmpProps, &d2dBase))) {
+                    auto worldUnion = region.buildUnionGeometry(gfx().d2d.Get());
+                    ComPtr<ID2D1TransformedGeometry> localUnion;
+                    if (worldUnion) {
+                        gfx().d2d->CreateTransformedGeometry(
+                            worldUnion.Get(),
+                            D2D1::Matrix3x2F::Translation(-static_cast<float>(bounds.left), -static_cast<float>(bounds.top)),
+                            &localUnion);
+                    }
+                    D2D1_POINT_2F off{ -static_cast<float>(bounds.left), -static_cast<float>(bounds.top) };
+                    rt->BeginDraw();
+                    rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+                    ComPtr<ID2D1Layer> clipLayer;
+                    bool pushedLayer = false;
+                    if (localUnion && SUCCEEDED(rt->CreateLayer(nullptr, &clipLayer)) && clipLayer) {
+                        rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), localUnion.Get(), D2D1_ANTIALIAS_MODE_ALIASED),
+                                      clipLayer.Get());
+                        pushedLayer = true;
+                    }
+                    rt->DrawBitmap(d2dBase.Get(), D2D1::RectF(0, 0, static_cast<float>(sw), static_cast<float>(sh)));
+                    for (const auto& item : items_) {
+                        if (item.type != ToolType::Watermark) {
+                            drawItem(rt.Get(), fullImg, item, false, off);
+                        }
+                    }
+                    if (pushedLayer) rt->PopLayer();
+                    if (SUCCEEDED(rt->EndDraw())) {
+                        WICRect lockRect{ 0, 0, sw, sh };
+                        wicBmp->CopyPixels(&lockRect, static_cast<UINT>(srcCanvas.stride()),
+                                           static_cast<UINT>(srcCanvas.pixels.size()), srcCanvas.pixels.data());
+                    }
+                }
+            }
+        }
+    }
+
+    // 阶段 2：按 Snow Shot 同款 CompactionPlan 紧凑合并所有选区块（自动消掉分离区域间纯空白行/列，重叠区域保持异形）
+    const int ow = plan.outputWidth;
+    const int oh = plan.outputHeight;
+    ImageBuffer compacted;
+    compacted.width = ow;
+    compacted.height = oh;
+    compacted.pixels.assign(static_cast<size_t>(ow) * static_cast<size_t>(oh) * 4, 0);
+
+    std::vector<uint8_t> outMask(static_cast<size_t>(ow) * static_cast<size_t>(oh), 0);
+    for (const auto& tile : plan.tiles) {
+        const int tw = rectW(tile.srcLocal);
+        const int th = rectH(tile.srcLocal);
+        for (int y = 0; y < th; ++y) {
+            const int sy = tile.srcLocal.top + y;
+            const int dy = tile.dstPos.y + y;
+            if (sy < 0 || sy >= sh || dy < 0 || dy >= oh) continue;
+            const uint8_t* mSrc = srcMask.data() + static_cast<size_t>(sy) * sw + tile.srcLocal.left;
+            const uint8_t* pSrc = srcCanvas.pixels.data() + (static_cast<size_t>(sy) * sw + tile.srcLocal.left) * 4;
+            uint8_t* mDst = outMask.data() + static_cast<size_t>(dy) * ow + tile.dstPos.x;
+            uint8_t* pDst = compacted.pixels.data() + (static_cast<size_t>(dy) * ow + tile.dstPos.x) * 4;
+            for (int x = 0; x < tw; ++x) {
+                if (mSrc[x]) {
+                    mDst[x] = 1;
+                    pDst[x * 4 + 0] = pSrc[x * 4 + 0];
+                    pDst[x * 4 + 1] = pSrc[x * 4 + 1];
+                    pDst[x * 4 + 2] = pSrc[x * 4 + 2];
+                    pDst[x * 4 + 3] = 255;
+                }
+            }
+        }
+    }
+
+    // 阶段 3：水印在紧凑合并后的最终画布上统一连贯铺满，并严格裁剪在有效像素内部（空白角落绝不污染）
+    if (hasWatermark && gfx().init()) {
+        SelectionRegion compactReg;
+        for (const RECT& cr : plan.compactRects) compactReg.addRect(cr);
+        auto compactUnion = compactReg.buildUnionGeometry(gfx().d2d.Get());
+
+        ComPtr<IWICBitmap> wicBmp;
+        if (SUCCEEDED(gfx().wic->CreateBitmap(static_cast<UINT>(ow), static_cast<UINT>(oh),
+                                              GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wicBmp))) {
+            D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.0f, 96.0f);
+            ComPtr<ID2D1RenderTarget> rt;
+            if (SUCCEEDED(gfx().d2d->CreateWicBitmapRenderTarget(wicBmp.Get(), props, &rt))) {
+                D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+                ComPtr<ID2D1Bitmap> d2dBase;
+                if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(ow, oh),
+                                               compacted.pixels.data(), static_cast<UINT32>(compacted.stride()),
+                                               bmpProps, &d2dBase))) {
+                    rt->BeginDraw();
+                    rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+                    ComPtr<ID2D1Layer> clipLayer;
+                    bool pushedLayer = false;
+                    if (compactUnion && SUCCEEDED(rt->CreateLayer(nullptr, &clipLayer)) && clipLayer) {
+                        rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), compactUnion.Get(), D2D1_ANTIALIAS_MODE_ALIASED),
+                                      clipLayer.Get());
+                        pushedLayer = true;
+                    }
+                    rt->DrawBitmap(d2dBase.Get(), D2D1::RectF(0, 0, static_cast<float>(ow), static_cast<float>(oh)));
+                    for (const auto& item : items_) {
+                        if (item.type == ToolType::Watermark) {
+                            drawWatermarkTiled(rt.Get(), D2D1::RectF(0, 0, static_cast<float>(ow), static_cast<float>(oh)),
+                                               item.text, item.fontFamily, item.fontSize, item.colorRgb,
+                                               item.watermarkAngle, item.watermarkOpacity, 1.0f);
+                        }
+                    }
+                    if (pushedLayer) rt->PopLayer();
+                    if (SUCCEEDED(rt->EndDraw())) {
+                        WICRect lockRect{ 0, 0, ow, oh };
+                        if (SUCCEEDED(wicBmp->CopyPixels(&lockRect, static_cast<UINT>(compacted.stride()),
+                                                         static_cast<UINT>(compacted.pixels.size()),
+                                                         compacted.pixels.data()))) {
+                            const size_t totalPx = static_cast<size_t>(ow) * static_cast<size_t>(oh);
+                            uint8_t* dst = compacted.pixels.data();
+                            for (size_t i = 0; i < totalPx; ++i) {
+                                if (outMask[i]) {
+                                    dst[i * 4 + 3] = 255;
+                                } else {
+                                    dst[i * 4 + 0] = 0;
+                                    dst[i * 4 + 1] = 0;
+                                    dst[i * 4 + 2] = 0;
+                                    dst[i * 4 + 3] = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return compacted;
+}
+
+ImageBuffer AnnotationDocument::composeOnMerged(const ImageBuffer& mergedBase, const RECT& mergedScreenRect,
+                                                const SelectionRegion& localCompactRegion) const {
+    if (mergedBase.empty() || items_.empty() || !gfx().init()) {
+        return mergedBase;
+    }
+
+    const int w = mergedBase.width;
+    const int h = mergedBase.height;
+    const bool hasAlpha = imageHasTransparency(mergedBase);
+
+    // 预乘底图上传给 D2D WIC RenderTarget
+    ImageBuffer premul = mergedBase;
+    if (hasAlpha) {
+        for (size_t i = 0; i < premul.pixels.size(); i += 4) {
+            const uint32_t a = premul.pixels[i + 3];
+            if (a == 0) {
+                premul.pixels[i + 0] = premul.pixels[i + 1] = premul.pixels[i + 2] = 0;
+            } else if (a < 255) {
+                premul.pixels[i + 0] = static_cast<uint8_t>((premul.pixels[i + 0] * a + 127) / 255);
+                premul.pixels[i + 1] = static_cast<uint8_t>((premul.pixels[i + 1] * a + 127) / 255);
+                premul.pixels[i + 2] = static_cast<uint8_t>((premul.pixels[i + 2] * a + 127) / 255);
+            }
+        }
+    }
+
+    ComPtr<IWICBitmap> wicBmp;
+    if (FAILED(gfx().wic->CreateBitmap(static_cast<UINT>(w), static_cast<UINT>(h),
+                                       GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wicBmp))) {
+        return mergedBase;
+    }
+
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    ComPtr<ID2D1RenderTarget> rt;
+    if (FAILED(gfx().d2d->CreateWicBitmapRenderTarget(wicBmp.Get(), props, &rt))) {
+        return mergedBase;
+    }
+
+    D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          hasAlpha ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+        96.0f, 96.0f);
+    ComPtr<ID2D1Bitmap> d2dBase;
+    if (FAILED(rt->CreateBitmap(D2D1::SizeU(w, h),
+                                premul.pixels.data(), static_cast<UINT32>(premul.stride()),
+                                bmpProps, &d2dBase))) {
+        return mergedBase;
+    }
+
+    ComPtr<ID2D1PathGeometry> clipGeo;
+    if (hasAlpha && !localCompactRegion.empty()) {
+        clipGeo = localCompactRegion.buildUnionGeometry(gfx().d2d.Get());
+    }
+
+    const float ox = static_cast<float>(mergedScreenRect.left);
+    const float oy = static_cast<float>(mergedScreenRect.top);
+    const int iox = mergedScreenRect.left;
+    const int ioy = mergedScreenRect.top;
+
+    rt->BeginDraw();
+    rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    ComPtr<ID2D1Layer> clipLayer;
+    bool pushedLayer = false;
+    if (clipGeo && SUCCEEDED(rt->CreateLayer(nullptr, &clipLayer)) && clipLayer) {
+        rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeo.Get(), D2D1_ANTIALIAS_MODE_ALIASED),
+                      clipLayer.Get());
+        pushedLayer = true;
+    }
+
+    rt->DrawBitmap(d2dBase.Get(), D2D1::RectF(0, 0, static_cast<float>(w), static_cast<float>(h)));
+    for (const auto& item : items_) {
+        if (item.type == ToolType::Watermark) {
+            drawWatermarkTiled(rt.Get(), D2D1::RectF(0, 0, static_cast<float>(w), static_cast<float>(h)),
+                               item.text, item.fontFamily, item.fontSize, item.colorRgb,
+                               item.watermarkAngle, item.watermarkOpacity, 1.0f);
+        } else {
+            Annotation shifted = item;
+            shifted.start.x -= ox; shifted.start.y -= oy;
+            shifted.end.x   -= ox; shifted.end.y   -= oy;
+            shifted.angleEnd.x -= ox; shifted.angleEnd.y -= oy;
+            for (auto& pt : shifted.points) { pt.x -= ox; pt.y -= oy; }
+            if (!shifted.erasePatch.empty()) OffsetRect(&shifted.eraseRect, -iox, -ioy);
+            drawItem(rt.Get(), mergedBase, shifted, false, D2D1::Point2F(0.0f, 0.0f));
+        }
+    }
+
+    if (pushedLayer) rt->PopLayer();
+    if (FAILED(rt->EndDraw())) return mergedBase;
+
+    ImageBuffer result;
+    result.width = w;
+    result.height = h;
+    result.pixels.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+    WICRect lockRect{ 0, 0, w, h };
+    if (SUCCEEDED(wicBmp->CopyPixels(&lockRect, static_cast<UINT>(result.stride()),
+                                     static_cast<UINT>(result.pixels.size()), result.pixels.data()))) {
+        const size_t totalPx = static_cast<size_t>(w) * static_cast<size_t>(h);
+        const uint8_t* orig = mergedBase.pixels.data();
+        uint8_t* dst = result.pixels.data();
+        for (size_t i = 0; i < totalPx; ++i) {
+            if (orig[i * 4 + 3] == 0) {
+                dst[i * 4 + 0] = 0;
+                dst[i * 4 + 1] = 0;
+                dst[i * 4 + 2] = 0;
+                dst[i * 4 + 3] = 0;
+            } else {
+                dst[i * 4 + 3] = 255;
+            }
+        }
+        return result;
+    }
+    return mergedBase;
+}
+
 namespace {
 
 struct FontPreset {

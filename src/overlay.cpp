@@ -100,6 +100,15 @@ bool OverlayWindow::start(HINSTANCE hInst, HWND ownerMsgHwnd, OverlayCallbacks c
     // 重置会话状态
     hasSelection_ = false;
     selRect_ = {};
+    selRegion_.clear();
+    clearMergedState();
+    addingRegion_ = false;
+    hasAddPreview_ = false;
+    addPreviewRect_ = {};
+    selectedRegionIdx_ = -1;
+    hoverRegionIdx_ = -1;
+    dragStartRegions_.clear();
+    movingAllRegions_ = false;
     hasHoverWin_ = false;
     hoverChain_.clear();
     hoverChainIdx_ = 0;
@@ -217,8 +226,11 @@ bool OverlayWindow::start(HINSTANCE hInst, HWND ownerMsgHwnd, OverlayCallbacks c
     savedImc_ = ImmAssociateContext(hwnd_, nullptr);
     open_ = true;
 
-    // 启动后台三层智能选区会话（顶层/子 HWND + UIA + 视觉补盲）
-    smartSelector_.beginSession(virtualBounds_, &screenImg_, windows_, hwnd_, WM_SMART_HIT);
+    // 按设置决定是否启动后台三层智能选区会话（默认关闭，仅走轻量顶层窗口吸附）
+    smartSelectEnabled_ = getActiveAppSettings().smartSelection;
+    if (smartSelectEnabled_) {
+        smartSelector_.beginSession(virtualBounds_, &screenImg_, windows_, hwnd_, WM_SMART_HIT);
+    }
 
     POINT cursor{};
     GetCursorPos(&cursor);
@@ -239,7 +251,10 @@ bool OverlayWindow::start(HINSTANCE hInst, HWND ownerMsgHwnd, OverlayCallbacks c
 void OverlayWindow::close() {
     if (!open_) return;
     open_ = false;
-    smartSelector_.endSession();
+    if (smartSelectEnabled_) {
+        smartSelector_.endSession();
+        smartSelectEnabled_ = false;
+    }
     closeOcrResultPanel();
     commitTextEdit(false);
     commitDistEdit(false);
@@ -260,6 +275,15 @@ void OverlayWindow::close() {
         ShowWindow(hwnd_, SW_HIDE);
     }
     screenImg_.reset();
+    selRegion_.clear();
+    clearMergedState();
+    addingRegion_ = false;
+    hasAddPreview_ = false;
+    addPreviewRect_ = {};
+    selectedRegionIdx_ = -1;
+    hoverRegionIdx_ = -1;
+    dragStartRegions_.clear();
+    movingAllRegions_ = false;
     windows_.clear();
     windows_.shrink_to_fit();
     doc_.clear();
@@ -320,6 +344,12 @@ void OverlayWindow::close() {
     }
 }
 
+void OverlayWindow::releaseIdleResources() {
+    if (open_) return;
+    discardRenderTarget();
+    smartSelector_.releaseIdle();
+}
+
 void OverlayWindow::destroy() {
     if (open_) {
         cb_.onClosed = nullptr; // 退出销毁阶段不再触发回调
@@ -377,6 +407,7 @@ bool OverlayWindow::ensureRenderTarget() {
 
 void OverlayWindow::discardRenderTarget() {
     screenBmp_.Reset();
+    mergedBmp_.Reset();
     rt_.Reset();
 }
 
@@ -437,8 +468,21 @@ void OverlayWindow::cycleHoverLevel(int step) {
 
 void OverlayWindow::updateHoverWindow(POINT pt) {
     hoverLevelManual_ = false;
-    hoverChain_ = smartSelector_.queryAsync(pt, smartQuerySeq_);
     hoverChainIdx_ = 0;
+    if (!smartSelectEnabled_) {
+        // 智能选区关闭：走 1.0 极轻量顶层窗口吸附（零后台线程/零控件层级跳动）
+        hoverChain_.clear();
+        for (const auto& w : windows_) {
+            if (PtInRect(&w.rect, pt)) {
+                applyHoverTarget(w.rect, true);
+                return;
+            }
+        }
+        POINT screenPt{ pt.x + virtualBounds_.left, pt.y + virtualBounds_.top };
+        applyHoverTarget(getMonitorRectForPoint(screenPt, virtualBounds_), true);
+        return;
+    }
+    hoverChain_ = smartSelector_.queryAsync(pt, smartQuerySeq_);
     if (!hoverChain_.empty()) {
         applyHoverTarget(hoverChain_[0], !hasAnimHover_);
     } else {
@@ -454,8 +498,263 @@ void OverlayWindow::clampSelection() {
     selRect_.bottom = std::clamp<int>(selRect_.bottom, selRect_.top, screenImg_.height);
 }
 
+void OverlayWindow::syncSelectionBounds() {
+    if (selRegion_.empty()) {
+        hasSelection_ = false;
+        selRect_ = {};
+        selectedRegionIdx_ = -1;
+        hoverRegionIdx_ = -1;
+        return;
+    }
+    hasSelection_ = true;
+    selRect_ = selRegion_.boundingRect();
+    clampSelection();
+    if (selectedRegionIdx_ >= selRegion_.size()) {
+        selectedRegionIdx_ = selRegion_.size() - 1;
+    }
+    if (hoverRegionIdx_ >= selRegion_.size()) {
+        hoverRegionIdx_ = -1;
+    }
+}
+
+bool OverlayWindow::pointInSelection(POINT pt) const {
+    if (!hasSelection_) return false;
+    if (mergedMode_) {
+        if (!PtInRect(&selRect_, pt)) return false;
+        if (mergedHasAlpha_ && !mergedLocalRegion_.empty()) {
+            return mergedLocalRegion_.contains(POINT{ pt.x - selRect_.left, pt.y - selRect_.top });
+        }
+        return true;
+    }
+    if (!selRegion_.empty()) return selRegion_.contains(pt);
+    return PtInRect(&selRect_, pt) != FALSE;
+}
+
+void OverlayWindow::clearMergedState() {
+    mergedMode_ = false;
+    mergedHasAlpha_ = false;
+    mergedImg_.reset();
+    mergedBmp_.Reset();
+    mergedLocalRegion_.clear();
+    preMergeBounds_ = {};
+}
+
+bool OverlayWindow::ensureMergedBitmap() {
+    if (!mergedMode_ || mergedImg_.empty() || !rt_) return false;
+    if (mergedBmp_) return true;
+
+    ImageBuffer upload = mergedImg_;
+    if (mergedHasAlpha_) {
+        for (size_t i = 0; i < upload.pixels.size(); i += 4) {
+            const uint32_t a = upload.pixels[i + 3];
+            if (a == 0) {
+                upload.pixels[i + 0] = upload.pixels[i + 1] = upload.pixels[i + 2] = 0;
+            } else if (a < 255) {
+                upload.pixels[i + 0] = static_cast<uint8_t>((upload.pixels[i + 0] * a + 127) / 255);
+                upload.pixels[i + 1] = static_cast<uint8_t>((upload.pixels[i + 1] * a + 127) / 255);
+                upload.pixels[i + 2] = static_cast<uint8_t>((upload.pixels[i + 2] * a + 127) / 255);
+            }
+        }
+    }
+    D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          mergedHasAlpha_ ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+        96.0f, 96.0f);
+    return SUCCEEDED(rt_->CreateBitmap(D2D1::SizeU(upload.width, upload.height),
+                                       upload.pixels.data(), static_cast<UINT32>(upload.stride()),
+                                       bp, &mergedBmp_)) && mergedBmp_;
+}
+
+bool OverlayWindow::commitMultiRegionsToMerged() {
+    if (!hasSelection_ || mergedMode_ || !selRegion_.isMulti()) return false;
+    commitTextEdit(true);
+    commitDistEdit(true);
+    commitWmTextEdit(true);
+    closeOcrResultPanel();
+    ocrOverlay_.clear();
+    ocrOverlayDragging_ = false;
+    origPreviewVisible_ = false;
+    angleWaitingSecondArm_ = false;
+    hasDraft_ = false;
+
+    const RECT imgBounds{ 0, 0, screenImg_.width, screenImg_.height };
+    const auto plan = selRegion_.buildCompactionPlan(imgBounds, 0);
+    ImageBuffer merged = doc_.compose(screenImg_, selRegion_);
+    if (merged.empty()) return false;
+
+    preMergeBounds_ = selRect_;
+    mergedLocalRegion_.clear();
+    for (const RECT& cr : plan.compactRects) {
+        mergedLocalRegion_.addRect(cr);
+    }
+
+    // 合并后的单张图锚定在原多选区中心，并夹紧到当前显示器可视范围内
+    POINT centerScr{
+        (selRect_.left + selRect_.right) / 2 + virtualBounds_.left,
+        (selRect_.top + selRect_.bottom) / 2 + virtualBounds_.top
+    };
+    RECT mon = getMonitorRectForPoint(centerScr, virtualBounds_);
+    const int mw = merged.width;
+    const int mh = merged.height;
+    int nx = (selRect_.left + selRect_.right - mw) / 2;
+    int ny = (selRect_.top + selRect_.bottom - mh) / 2;
+    nx = std::clamp<int>(nx, mon.left, std::max<int>(mon.left, mon.right - mw));
+    ny = std::clamp<int>(ny, mon.top,  std::max<int>(mon.top,  mon.bottom - mh));
+
+    doc_.clear();
+    selectedItem_ = -1;
+    hoverItem_ = -1;
+    pendingSelectIdx_ = -1;
+
+    mergedMode_ = true;
+    mergedHasAlpha_ = imageHasTransparency(merged);
+    mergedImg_ = std::move(merged);
+    mergedBmp_.Reset();
+
+    selRect_ = RECT{ nx, ny, nx + mw, ny + mh };
+    selRegion_.setSingle(selRect_);
+    addingRegion_ = false;
+    hasAddPreview_ = false;
+    selectedRegionIdx_ = -1;
+    hoverRegionIdx_ = -1;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return true;
+}
+
+ImageBuffer OverlayWindow::composeActiveOutput() const {
+    if (mergedMode_) {
+        return doc_.composeOnMerged(mergedImg_, selRect_, mergedLocalRegion_);
+    }
+    return selRegion_.empty() ? doc_.compose(screenImg_, selRect_)
+                              : doc_.compose(screenImg_, selRegion_);
+}
+
+void OverlayWindow::bakeSmartEraseForActiveCanvas(Annotation& item) const {
+    if (!mergedMode_) {
+        doc_.bakeSmartErase(item, screenImg_);
+        return;
+    }
+    const float ox = static_cast<float>(selRect_.left);
+    const float oy = static_cast<float>(selRect_.top);
+    Annotation local = item;
+    local.start.x -= ox; local.start.y -= oy;
+    local.end.x   -= ox; local.end.y   -= oy;
+    for (auto& pt : local.points) { pt.x -= ox; pt.y -= oy; }
+    local.erasePatch.reset();
+    local.eraseRect = {};
+    // 构造不含水印的局部文档副本以支持合并图上连续抹除
+    AnnotationDocument localDoc;
+    for (const auto& existing : doc_.items()) {
+        if (&existing == &item || existing.type != ToolType::SmartErase || existing.erasePatch.empty()) continue;
+        Annotation copy = existing;
+        copy.start.x -= ox; copy.start.y -= oy;
+        copy.end.x   -= ox; copy.end.y   -= oy;
+        for (auto& pt : copy.points) { pt.x -= ox; pt.y -= oy; }
+        OffsetRect(&copy.eraseRect, -selRect_.left, -selRect_.top);
+        localDoc.add(std::move(copy));
+    }
+    localDoc.bakeSmartErase(local, mergedImg_);
+    item.erasePatch = std::move(local.erasePatch);
+    item.eraseRect = local.eraseRect;
+    if (!item.erasePatch.empty()) {
+        OffsetRect(&item.eraseRect, selRect_.left, selRect_.top);
+    }
+}
+
+void OverlayWindow::triggerAddRegionByHotkey() {
+    if (!open_ || !hasSelection_ || mergedMode_ || dragMode_ != DragMode::None) return;
+    POINT cur{};
+    if (GetCursorPos(&cur)) {
+        lastMousePt_ = POINT{ cur.x - virtualBounds_.left, cur.y - virtualBounds_.top };
+    }
+    if (addingRegion_) {
+        toastText_ = tr(StrId::ToastAddRegionHint);
+        toastUntil_ = GetTickCount64() + 2600;
+        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    beginAddRegion();
+}
+
+void OverlayWindow::beginAddRegion() {
+    if (!hasSelection_ || addingRegion_ || mergedMode_) return;
+    commitTextEdit(true);
+    commitDistEdit(true);
+    commitWmTextEdit(true);
+    closeOcrResultPanel();
+    ocrOverlay_.clear();
+    ocrOverlayDragging_ = false;
+    origPreviewVisible_ = false;
+    angleWaitingSecondArm_ = false;
+    hasDraft_ = false;
+    activeTool_ = ToolType::None;
+    selectedItem_ = -1;
+    hoverItem_ = -1;
+    hoverBtnIdx_ = -1;
+    hoverSlider_ = ActiveSlider::None;
+    if (selRegion_.empty() && rectW(selRect_) > 0 && rectH(selRect_) > 0) {
+        selRegion_.setSingle(selRect_);
+    }
+    addingRegion_ = true;
+    hasAddPreview_ = false;
+    addPreviewRect_ = {};
+    selectedRegionIdx_ = -1;
+    hoverRegionIdx_ = -1;
+    hasHoverWin_ = false;
+    hasAnimHover_ = false;
+    hoverChain_.clear();
+    hoverChainIdx_ = 0;
+    toastText_ = tr(StrId::ToastAddRegionHint);
+    toastUntil_ = GetTickCount64() + 2600;
+    SendMessageW(hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd_),
+                 MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void OverlayWindow::cancelAddRegion() {
+    if (!addingRegion_) return;
+    addingRegion_ = false;
+    hasAddPreview_ = false;
+    addPreviewRect_ = {};
+    hasHoverWin_ = false;
+    hasAnimHover_ = false;
+    if (dragMode_ == DragMode::AddRegion) {
+        dragMode_ = DragMode::None;
+        ReleaseCapture();
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+bool OverlayWindow::deleteSelectedSubRegion() {
+    if (!hasSelection_ || addingRegion_ || !selRegion_.isMulti()) return false;
+    int targetIdx = selectedRegionIdx_;
+    if (targetIdx < 0 || targetIdx >= selRegion_.size()) {
+        targetIdx = hoverRegionIdx_;
+    }
+    if (targetIdx < 0 || targetIdx >= selRegion_.size()) return false;
+    if (!selRegion_.removeAt(targetIdx)) return false;
+    if (selRegion_.isMulti()) {
+        selectedRegionIdx_ = std::min(targetIdx, selRegion_.size() - 1);
+    } else {
+        selectedRegionIdx_ = -1;
+    }
+    hoverRegionIdx_ = -1;
+    syncSelectionBounds();
+    // 同步刷新或清理已打开的 OCR 覆盖层
+    if (ocrOverlay_.active()) {
+        ocrOverlay_.clear();
+        ocrOverlayDragging_ = false;
+        origPreviewVisible_ = false;
+    }
+    if (isOcrResultPanelOpen()) {
+        repositionOcrResultPanel(selRectScreen(), false);
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return true;
+}
+
 int OverlayWindow::hitTestResizeHandle(POINT pt, float dpi) const {
-    if (!hasSelection_) return -1;
+    if (!hasSelection_ || addingRegion_ || mergedMode_ || selRegion_.isMulti()) return -1;
     const float r = 7.0f * dpi;
     const float mx = (selRect_.left + selRect_.right) * 0.5f;
     const float my = (selRect_.top + selRect_.bottom) * 0.5f;
@@ -489,7 +788,7 @@ void OverlayWindow::layoutToolbars(float dpi) {
     subSliderIsZoom_ = false;
     outlineSliderTrack_ = {};
     outlineSliderHit_ = {};
-    if (!hasSelection_ || rectW(selRect_) < 4 || rectH(selRect_) < 4) return;
+    if (!hasSelection_ || addingRegion_ || rectW(selRect_) < 4 || rectH(selRect_) < 4) return;
 
     struct Spec { ActionId id; const wchar_t* tip; bool gapAfter; };
     const Spec specs[] = {
@@ -505,6 +804,7 @@ void OverlayWindow::layoutToolbars(float dpi) {
         { ActionId::Ocr,             tr(StrId::ToolOcr),           false },
         { ActionId::Translate,       tr(StrId::ToolTranslate),     false },
         { ActionId::QrScan,          tr(StrId::ToolQrScan),        false },
+        { ActionId::AddRegion,       tr(StrId::ToolAddRegion),     false },
         { ActionId::ScrollCapture,   tr(StrId::ToolScrollCapture), false },
         { ActionId::Pin,             tr(StrId::ToolPin),           false },
         { ActionId::Save,            tr(StrId::ToolSave),          false },
@@ -998,6 +1298,29 @@ void OverlayWindow::drawToolIcon(ActionId id, const D2D1_RECT_F& rc, D2D1_COLOR_
         rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.9f, s * 0.9f), br.Get(), sw * 0.8f);
         rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.45f, s * 0.45f), br.Get());
         break;
+    case ActionId::AddRegion: {
+        // 多区域添加图标：左上选区方框（虚线角框） + 右下角清晰加号「+」
+        ComPtr<ID2D1StrokeStyle> st;
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &st);
+        const float x0 = cx - s * 0.92f;
+        const float y0 = cy - s * 0.86f;
+        const float x1 = cx + s * 0.42f;
+        const float y1 = cy + s * 0.36f;
+        // 左上完整选区 L 框 + 右上/左下短边（右下留空给加号）
+        rt_->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y0), br.Get(), sw * 0.92f, st.Get());
+        rt_->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x0, y1), br.Get(), sw * 0.92f, st.Get());
+        rt_->DrawLine(D2D1::Point2F(x1, y0), D2D1::Point2F(x1, y0 + s * 0.46f), br.Get(), sw * 0.92f, st.Get());
+        rt_->DrawLine(D2D1::Point2F(x0, y1), D2D1::Point2F(x0 + s * 0.46f, y1), br.Get(), sw * 0.92f, st.Get());
+        // 右下角「+」号
+        const float px = cx + s * 0.46f;
+        const float py = cy + s * 0.44f;
+        const float pr = s * 0.44f;
+        rt_->DrawLine(D2D1::Point2F(px - pr, py), D2D1::Point2F(px + pr, py), br.Get(), sw * 1.0f, st.Get());
+        rt_->DrawLine(D2D1::Point2F(px, py - pr), D2D1::Point2F(px, py + pr), br.Get(), sw * 1.0f, st.Get());
+        break;
+    }
     case ActionId::ToolSmartErase: {
         // 矢量斜放橡皮擦图标（斜切机身 + 中缝 + 底部擦除基线）
         D2D1_POINT_2F p0{ cx - s * 0.10f, cy - s * 0.86f };
@@ -1111,8 +1434,8 @@ void OverlayWindow::drawToolIcon(ActionId id, const D2D1_RECT_F& rc, D2D1_COLOR_
 }
 
 void OverlayWindow::drawMagnifier(float dpi) {
-    // 仅在未确认选区或拖拽选区/缩放手柄时显示放大镜
-    if (hasSelection_ && dragMode_ != DragMode::NewSelection && dragMode_ != DragMode::ResizeSelection) return;
+    // 仅在未确认选区、添加新区域或拖拽选区/缩放手柄时显示放大镜
+    if (hasSelection_ && !addingRegion_ && dragMode_ != DragMode::NewSelection && dragMode_ != DragMode::ResizeSelection) return;
 
     constexpr int kCells = 11;
     const float cellPx = std::round(12.0f * dpi);
@@ -1206,7 +1529,17 @@ void OverlayWindow::drawMagnifier(float dpi) {
 }
 
 void OverlayWindow::drawSelectionChrome(float dpi) {
+    const bool useMultiChrome = hasSelection_ && (selRegion_.isMulti() || addingRegion_);
     RECT activeRc = hasSelection_ ? selRect_ : (hasHoverWin_ ? hoverWinRect_ : RECT{});
+    const RECT* previewPtr = nullptr;
+    if (addingRegion_ && dragMode_ == DragMode::AddRegion &&
+        hasAddPreview_ && rectW(addPreviewRect_) > 0 && rectH(addPreviewRect_) > 0) {
+        previewPtr = &addPreviewRect_;
+        activeRc.left   = std::min(activeRc.left, previewPtr->left);
+        activeRc.top    = std::min(activeRc.top, previewPtr->top);
+        activeRc.right  = std::max(activeRc.right, previewPtr->right);
+        activeRc.bottom = std::max(activeRc.bottom, previewPtr->bottom);
+    }
     if (rectW(activeRc) <= 0 || rectH(activeRc) <= 0) return;
 
     ComPtr<ID2D1SolidColorBrush> borderBr, whiteBr, pillBgBr;
@@ -1218,34 +1551,107 @@ void OverlayWindow::drawSelectionChrome(float dpi) {
         ? D2D1::RectF((float)activeRc.left, (float)activeRc.top, (float)activeRc.right, (float)activeRc.bottom)
         : (hasAnimHover_ ? animHoverRect_
                          : D2D1::RectF((float)activeRc.left, (float)activeRc.top, (float)activeRc.right, (float)activeRc.bottom));
-    rt_->DrawRectangle(r, borderBr.Get(), (hasSelection_ ? 1.5f : 2.5f) * dpi);
 
-    // 8 个缩放控制点
-    if (hasSelection_) {
-        const float hs = 3.5f * dpi;
-        const float mx = (r.left + r.right) * 0.5f;
-        const float my = (r.top + r.bottom) * 0.5f;
-        const D2D1_POINT_2F pts[8] = {
-            { r.left, r.top }, { mx, r.top }, { r.right, r.top }, { r.right, my },
-            { r.right, r.bottom }, { mx, r.bottom }, { r.left, r.bottom }, { r.left, my }
-        };
-        for (const auto& p : pts) {
-            D2D1_RECT_F hr = D2D1::RectF(p.x - hs, p.y - hs, p.x + hs, p.y + hs);
-            rt_->FillRectangle(hr, whiteBr.Get());
-            rt_->DrawRectangle(hr, borderBr.Get(), 1.2f * dpi);
+    if (useMultiChrome) {
+        // 多选区/添加态：绘制布尔并集后的干净外轮廓（重叠矩形自动融合，无内部十字接缝）
+        if (auto unionGeo = selRegion_.buildUnionGeometry(gfx().d2d.Get(), previewPtr)) {
+            rt_->DrawGeometry(unionGeo.Get(), borderBr.Get(), 1.8f * dpi);
+        }
+
+        ComPtr<ID2D1StrokeStyle> dashStyle;
+        D2D1_STROKE_STYLE_PROPERTIES dsp = D2D1::StrokeStyleProperties();
+        dsp.dashStyle = D2D1_DASH_STYLE_DASH;
+        gfx().d2d->CreateStrokeStyle(dsp, nullptr, 0, &dashStyle);
+
+        // 添加态下给正在拖拽/悬停的新区域加淡青虚线预览提示
+        if (previewPtr) {
+            ComPtr<ID2D1SolidColorBrush> prevBr;
+            rt_->CreateSolidColorBrush(D2D1::ColorF(0x7DD3FC, 0.92f), &prevBr);
+            D2D1_RECT_F pr = D2D1::RectF((float)previewPtr->left, (float)previewPtr->top,
+                                         (float)previewPtr->right, (float)previewPtr->bottom);
+            rt_->DrawRectangle(pr, prevBr.Get(), 1.4f * dpi, dashStyle.Get());
+        }
+
+        // 多选区常规态（无标注工具）：高亮选中的子区域（支持拖动与按 Del 删除）及悬停子区域
+        if (!addingRegion_ && selRegion_.isMulti() && activeTool_ == ToolType::None) {
+            if (hoverRegionIdx_ >= 0 && hoverRegionIdx_ < selRegion_.size() && hoverRegionIdx_ != selectedRegionIdx_) {
+                RECT hr = selRegion_.rectAt(hoverRegionIdx_);
+                ComPtr<ID2D1SolidColorBrush> hovBr;
+                rt_->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 0.62f), &hovBr);
+                rt_->DrawRectangle(D2D1::RectF((float)hr.left, (float)hr.top, (float)hr.right, (float)hr.bottom),
+                                   hovBr.Get(), 1.2f * dpi, dashStyle.Get());
+            }
+            if (selectedRegionIdx_ >= 0 && selectedRegionIdx_ < selRegion_.size()) {
+                RECT sr = selRegion_.rectAt(selectedRegionIdx_);
+                D2D1_RECT_F srf = D2D1::RectF((float)sr.left, (float)sr.top, (float)sr.right, (float)sr.bottom);
+                ComPtr<ID2D1SolidColorBrush> selSubBr;
+                rt_->CreateSolidColorBrush(D2D1::ColorF(0xFACC15, 0.95f), &selSubBr);
+                rt_->DrawRectangle(srf, selSubBr.Get(), 1.6f * dpi, dashStyle.Get());
+                const float hs = 3.2f * dpi;
+                const D2D1_POINT_2F corners[4] = {
+                    { srf.left, srf.top }, { srf.right, srf.top },
+                    { srf.right, srf.bottom }, { srf.left, srf.bottom }
+                };
+                for (const auto& p : corners) {
+                    D2D1_RECT_F cr = D2D1::RectF(p.x - hs, p.y - hs, p.x + hs, p.y + hs);
+                    rt_->FillRectangle(cr, whiteBr.Get());
+                    rt_->DrawRectangle(cr, selSubBr.Get(), 1.2f * dpi);
+                }
+            }
+        }
+    } else if (mergedMode_) {
+        // 已合并成单张合并图：异形图沿真实异形外轮廓画 2px 实线蓝框，矩形图画标准 2px 实线蓝框
+        if (mergedHasAlpha_ && !mergedLocalRegion_.empty()) {
+            if (auto localGeo = mergedLocalRegion_.buildUnionGeometry(gfx().d2d.Get())) {
+                ComPtr<ID2D1TransformedGeometry> scrGeo;
+                if (SUCCEEDED(gfx().d2d->CreateTransformedGeometry(
+                        localGeo.Get(),
+                        D2D1::Matrix3x2F::Translation(static_cast<float>(selRect_.left), static_cast<float>(selRect_.top)),
+                        &scrGeo)) && scrGeo) {
+                    rt_->DrawGeometry(scrGeo.Get(), borderBr.Get(), 2.0f * dpi);
+                }
+            }
+        } else {
+            rt_->DrawRectangle(r, borderBr.Get(), 2.0f * dpi);
+        }
+    } else {
+        rt_->DrawRectangle(r, borderBr.Get(), (hasSelection_ ? 1.5f : 2.5f) * dpi);
+
+        // 8 个缩放控制点（仅单选区模式显示）
+        if (hasSelection_) {
+            const float hs = 3.5f * dpi;
+            const float mx = (r.left + r.right) * 0.5f;
+            const float my = (r.top + r.bottom) * 0.5f;
+            const D2D1_POINT_2F pts[8] = {
+                { r.left, r.top }, { mx, r.top }, { r.right, r.top }, { r.right, my },
+                { r.right, r.bottom }, { mx, r.bottom }, { r.left, r.bottom }, { r.left, my }
+            };
+            for (const auto& p : pts) {
+                D2D1_RECT_F hr = D2D1::RectF(p.x - hs, p.y - hs, p.x + hs, p.y + hs);
+                rt_->FillRectangle(hr, whiteBr.Get());
+                rt_->DrawRectangle(hr, borderBr.Get(), 1.2f * dpi);
+            }
         }
     }
 
-    // 顶部尺寸胶囊（智能选区存在多层级时附带 [当前/总层] 指示，滚轮可切换父/子层级）
+    // 顶部尺寸胶囊（智能选区多层级附带 [当前/总层]；多选区实时显示紧凑合并后的最终尺寸与区域数）
     wchar_t sizeText[64]{};
-    const bool showLayerBadge = (!hasSelection_ && hoverChain_.size() > 1);
+    const bool showLayerBadge = (!hasSelection_ && dragMode_ == DragMode::None && hoverChain_.size() > 1);
+    const int regCount = selRegion_.size() + (previewPtr ? 1 : 0);
     if (showLayerBadge) {
         swprintf_s(sizeText, L"%d × %d  [%d/%zu]", rectW(activeRc), rectH(activeRc),
                    hoverChainIdx_ + 1, hoverChain_.size());
+    } else if (hasSelection_ && regCount > 1) {
+        SelectionRegion tmpReg = selRegion_;
+        if (previewPtr) tmpReg.addRect(*previewPtr);
+        auto plan = tmpReg.buildCompactionPlan(RECT{ 0, 0, screenImg_.width, screenImg_.height }, 0);
+        int dispW = plan.outputWidth > 0 ? plan.outputWidth : rectW(activeRc);
+        int dispH = plan.outputHeight > 0 ? plan.outputHeight : rectH(activeRc);
+        swprintf_s(sizeText, L"%d × %d  (%d)", dispW, dispH, regCount);
     } else {
         swprintf_s(sizeText, L"%d × %d", rectW(activeRc), rectH(activeRc));
     }
-    const float pillW = (showLayerBadge ? 142.0f : 96.0f) * dpi;
+    const float pillW = (showLayerBadge ? 142.0f : (hasSelection_ && regCount > 1 ? 124.0f : 96.0f)) * dpi;
     const float pillH = 24.0f * dpi;
     float py = r.top - pillH - 6.0f * dpi;
     if (py < 4.0f) py = r.top + 6.0f * dpi;
@@ -1320,6 +1726,7 @@ void OverlayWindow::drawToolbar(float dpi) {
         else if (b.id == ActionId::Translate && (translateBusy_ || (ocrOverlay_.active() && ocrOverlay_.isTranslateMode()))) iconCol = D2D1::ColorF(0x38BDF8);
         else if (b.id == ActionId::Undo && !doc_.canUndo()) iconCol = D2D1::ColorF(0x64748B);
         else if (b.id == ActionId::Redo && !doc_.canRedo()) iconCol = D2D1::ColorF(0x64748B);
+        else if (b.id == ActionId::AddRegion && mergedMode_) iconCol = D2D1::ColorF(0x64748B);
 
         drawToolIcon(b.id, b.rect, iconCol, dpi);
 
@@ -1988,38 +2395,130 @@ void OverlayWindow::render() {
     const float H = static_cast<float>(screenImg_.height);
     rt_->DrawBitmap(screenBmp_.Get(), D2D1::RectF(0, 0, W, H));
 
-    // 四块暗色遮罩挖空选区（未框选悬停时使用平滑插值矩形 animHoverRect_，过渡丝滑）
+    // 暗色遮罩挖空选区（已合并模式直接铺满暗色底再把合并图亮堂堂浮在上方）
     ComPtr<ID2D1SolidColorBrush> maskBr;
     rt_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.45f), &maskBr);
-    D2D1_RECT_F holeF{};
-    if (hasSelection_) {
-        holeF = D2D1::RectF((float)selRect_.left, (float)selRect_.top, (float)selRect_.right, (float)selRect_.bottom);
-    } else if (hasHoverWin_) {
-        holeF = hasAnimHover_ ? animHoverRect_
-                              : D2D1::RectF((float)hoverWinRect_.left, (float)hoverWinRect_.top,
-                                            (float)hoverWinRect_.right, (float)hoverWinRect_.bottom);
-    }
-    if (holeF.right > holeF.left && holeF.bottom > holeF.top) {
-        rt_->FillRectangle(D2D1::RectF(0, 0, W, holeF.top), maskBr.Get());
-        rt_->FillRectangle(D2D1::RectF(0, holeF.bottom, W, H), maskBr.Get());
-        rt_->FillRectangle(D2D1::RectF(0, holeF.top, holeF.left, holeF.bottom), maskBr.Get());
-        rt_->FillRectangle(D2D1::RectF(holeF.right, holeF.top, W, holeF.bottom), maskBr.Get());
-    } else {
+    const bool useMultiRender = hasSelection_ && !mergedMode_ && (selRegion_.isMulti() || addingRegion_);
+    ComPtr<ID2D1PathGeometry> activeUnionGeo;
+    if (mergedMode_) {
         rt_->FillRectangle(D2D1::RectF(0, 0, W, H), maskBr.Get());
+        if (ensureMergedBitmap()) {
+            D2D1_RECT_F dstR = D2D1::RectF((float)selRect_.left, (float)selRect_.top,
+                                           (float)selRect_.right, (float)selRect_.bottom);
+            rt_->DrawBitmap(mergedBmp_.Get(), dstR, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        }
+    } else if (useMultiRender) {
+        const RECT* previewPtr = nullptr;
+        if (addingRegion_ && dragMode_ == DragMode::AddRegion &&
+            hasAddPreview_ && rectW(addPreviewRect_) > 0 && rectH(addPreviewRect_) > 0) {
+            previewPtr = &addPreviewRect_;
+        }
+        activeUnionGeo = selRegion_.buildUnionGeometry(gfx().d2d.Get(), previewPtr);
+        if (auto outMask = SelectionRegion::buildOutsideMaskGeometry(gfx().d2d.Get(), W, H, activeUnionGeo.Get())) {
+            rt_->FillGeometry(outMask.Get(), maskBr.Get());
+        } else {
+            rt_->FillRectangle(D2D1::RectF(0, 0, W, H), maskBr.Get());
+        }
+    } else {
+        D2D1_RECT_F holeF{};
+        if (hasSelection_) {
+            holeF = D2D1::RectF((float)selRect_.left, (float)selRect_.top, (float)selRect_.right, (float)selRect_.bottom);
+        } else if (hasHoverWin_) {
+            holeF = hasAnimHover_ ? animHoverRect_
+                                  : D2D1::RectF((float)hoverWinRect_.left, (float)hoverWinRect_.top,
+                                                (float)hoverWinRect_.right, (float)hoverWinRect_.bottom);
+        }
+        if (holeF.right > holeF.left && holeF.bottom > holeF.top) {
+            rt_->FillRectangle(D2D1::RectF(0, 0, W, holeF.top), maskBr.Get());
+            rt_->FillRectangle(D2D1::RectF(0, holeF.bottom, W, H), maskBr.Get());
+            rt_->FillRectangle(D2D1::RectF(0, holeF.top, holeF.left, holeF.bottom), maskBr.Get());
+            rt_->FillRectangle(D2D1::RectF(holeF.right, holeF.top, W, holeF.bottom), maskBr.Get());
+        } else {
+            rt_->FillRectangle(D2D1::RectF(0, 0, W, H), maskBr.Get());
+        }
     }
 
-    // 裁剪在选区内绘制全部矢量图元
+    // 裁剪在选区内绘制全部矢量图元（多选区与已合并异形图均使用并集几何裁剪层，水印与标注严丝合缝裁剪在有效区域内）
     if (hasSelection_ && rectW(selRect_) > 0 && rectH(selRect_) > 0) {
         D2D1_RECT_F clip = D2D1::RectF((float)selRect_.left, (float)selRect_.top,
                                        (float)selRect_.right, (float)selRect_.bottom);
-        rt_->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        ComPtr<ID2D1Layer> regionLayer;
+        bool pushedRegionLayer = false;
+        if (mergedMode_ && mergedHasAlpha_ && !mergedLocalRegion_.empty()) {
+            if (auto localGeo = mergedLocalRegion_.buildUnionGeometry(gfx().d2d.Get())) {
+                ComPtr<ID2D1TransformedGeometry> scrGeo;
+                if (SUCCEEDED(gfx().d2d->CreateTransformedGeometry(
+                        localGeo.Get(),
+                        D2D1::Matrix3x2F::Translation(static_cast<float>(selRect_.left), static_cast<float>(selRect_.top)),
+                        &scrGeo)) && scrGeo &&
+                    SUCCEEDED(rt_->CreateLayer(nullptr, &regionLayer)) && regionLayer) {
+                    rt_->PushLayer(D2D1::LayerParameters(clip, scrGeo.Get(), D2D1_ANTIALIAS_MODE_ALIASED), regionLayer.Get());
+                    pushedRegionLayer = true;
+                }
+            }
+        } else if (!mergedMode_ && selRegion_.isMulti()) {
+            auto clipGeo = addingRegion_ ? selRegion_.buildUnionGeometry(gfx().d2d.Get()) : activeUnionGeo;
+            if (clipGeo && SUCCEEDED(rt_->CreateLayer(nullptr, &regionLayer)) && regionLayer) {
+                rt_->PushLayer(D2D1::LayerParameters(clip, clipGeo.Get(), D2D1_ANTIALIAS_MODE_ALIASED), regionLayer.Get());
+                pushedRegionLayer = true;
+            }
+        }
+        if (!pushedRegionLayer) {
+            rt_->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        auto drawItemOnActiveCanvas = [&](const Annotation& it, bool highlight) {
+            if (!mergedMode_) {
+                AnnotationDocument::drawItem(rt_.Get(), screenImg_, it, highlight, D2D1::Point2F(0, 0));
+                return;
+            }
+            const float ox = static_cast<float>(selRect_.left);
+            const float oy = static_cast<float>(selRect_.top);
+            Annotation shifted = it;
+            shifted.start.x -= ox; shifted.start.y -= oy;
+            shifted.end.x   -= ox; shifted.end.y   -= oy;
+            shifted.angleEnd.x -= ox; shifted.angleEnd.y -= oy;
+            for (auto& pt : shifted.points) { pt.x -= ox; pt.y -= oy; }
+            if (!shifted.erasePatch.empty()) OffsetRect(&shifted.eraseRect, -selRect_.left, -selRect_.top);
+            D2D1_MATRIX_3X2_F oldXf{};
+            rt_->GetTransform(&oldXf);
+            rt_->SetTransform(D2D1::Matrix3x2F::Translation(ox, oy) * oldXf);
+            AnnotationDocument::drawItem(rt_.Get(), mergedImg_, shifted, highlight, D2D1::Point2F(0, 0));
+            rt_->SetTransform(oldXf);
+        };
         for (int i = 0; i < static_cast<int>(doc_.items().size()); ++i) {
             if (textEditing_ && i == editingTextIdx_) continue; // 正在编辑的原文字由直绘编辑器呈现
             const auto& item = doc_.items()[i];
             if (item.type == ToolType::Watermark) {
-                AnnotationDocument::drawWatermarkTiled(
-                    rt_.Get(), clip, item.text, item.fontFamily, item.fontSize,
-                    item.colorRgb, item.watermarkAngle, item.watermarkOpacity, 1.0f);
+                if (selRegion_.isMulti()) {
+                    // 按紧凑合并后的最终画布坐标系逐块预览水印，与合并导出/钉图像素级一致
+                    auto plan = selRegion_.buildCompactionPlan(RECT{ 0, 0, screenImg_.width, screenImg_.height }, 0);
+                    D2D1_RECT_F wmCompactRc = D2D1::RectF(0.0f, 0.0f,
+                                                          static_cast<float>(std::max(1, plan.outputWidth)),
+                                                          static_cast<float>(std::max(1, plan.outputHeight)));
+                    D2D1_MATRIX_3X2_F oldXf{};
+                    rt_->GetTransform(&oldXf);
+                    for (const auto& tile : plan.tiles) {
+                        D2D1_RECT_F tileScr = D2D1::RectF(
+                            static_cast<float>(plan.sourceBounds.left + tile.srcLocal.left),
+                            static_cast<float>(plan.sourceBounds.top  + tile.srcLocal.top),
+                            static_cast<float>(plan.sourceBounds.left + tile.srcLocal.right),
+                            static_cast<float>(plan.sourceBounds.top  + tile.srcLocal.bottom));
+                        rt_->PushAxisAlignedClip(tileScr, D2D1_ANTIALIAS_MODE_ALIASED);
+                        float shiftX = tileScr.left - static_cast<float>(tile.dstPos.x);
+                        float shiftY = tileScr.top  - static_cast<float>(tile.dstPos.y);
+                        rt_->SetTransform(D2D1::Matrix3x2F::Translation(shiftX, shiftY) * oldXf);
+                        AnnotationDocument::drawWatermarkTiled(
+                            rt_.Get(), wmCompactRc, item.text, item.fontFamily, item.fontSize,
+                            item.colorRgb, item.watermarkAngle, item.watermarkOpacity, 1.0f);
+                        rt_->SetTransform(oldXf);
+                        rt_->PopAxisAlignedClip();
+                    }
+                } else {
+                    AnnotationDocument::drawWatermarkTiled(
+                        rt_.Get(), clip, item.text, item.fontFamily, item.fontSize,
+                        item.colorRgb, item.watermarkAngle, item.watermarkOpacity, 1.0f);
+                }
                 continue;
             }
             if (distEditing_ && i == distEditIdx_ && item.type == ToolType::Distance) {
@@ -2040,8 +2539,7 @@ void OverlayWindow::render() {
                 continue;
             }
             bool highlight = (i == selectedItem_);
-            AnnotationDocument::drawItem(rt_.Get(), screenImg_, item,
-                                         highlight, D2D1::Point2F(0, 0));
+            drawItemOnActiveCanvas(item, highlight);
         }
         if (hasDraft_) {
             if (draftItem_.type == ToolType::Angle) {
@@ -2050,7 +2548,7 @@ void OverlayWindow::render() {
                     angleWaitingSecondArm_, draftItem_.colorRgb, draftItem_.strokeWidth,
                     draftItem_.angleRange, draftItem_.angleUnit, draftItem_.angleDecimals, 1.0f);
             } else {
-                AnnotationDocument::drawItem(rt_.Get(), screenImg_, draftItem_, false, D2D1::Point2F(0, 0));
+                drawItemOnActiveCanvas(draftItem_, false);
             }
         }
         if (textEditing_) {
@@ -2058,8 +2556,8 @@ void OverlayWindow::render() {
         }
         // 马赛克/模糊/橡皮擦涂抹模式：在选区内实时绘制圆形笔刷预览圈
         if ((activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur || activeTool_ == ToolType::SmartErase) && maskBrushMode_ &&
-            !textEditing_ && hoverBtnIdx_ < 0 && hoverSlider_ == ActiveSlider::None &&
-            PtInRect(&selRect_, lastMousePt_)) {
+            !textEditing_ && !addingRegion_ && hoverBtnIdx_ < 0 && hoverSlider_ == ActiveSlider::None &&
+            pointInSelection(lastMousePt_)) {
             float r = maskBrushDiameter(activeStrokeWidth_) * 0.5f;
             D2D1_ELLIPSE el = D2D1::Ellipse(D2D1::Point2F((float)lastMousePt_.x, (float)lastMousePt_.y), r, r);
             ComPtr<ID2D1SolidColorBrush> outerBr, innerBr;
@@ -2069,7 +2567,8 @@ void OverlayWindow::render() {
                 rt_->DrawEllipse(el, innerBr.Get(), 1.2f * dpi);
             }
         }
-        rt_->PopAxisAlignedClip();
+        if (pushedRegionLayer) rt_->PopLayer();
+        else rt_->PopAxisAlignedClip();
     }
 
     // 原图沉浸式 OCR / 翻译覆盖层（仅屏幕实时叠加，绝不烧录进复制/保存/贴图导出）
@@ -3220,6 +3719,7 @@ void OverlayWindow::handleButtonClick(ActionId id) {
     case ActionId::Ocr:             triggerOcr(); return;
     case ActionId::Translate:       triggerTranslate(); return;
     case ActionId::QrScan:          triggerQrScan(); return;
+    case ActionId::AddRegion:       beginAddRegion(); return;
     case ActionId::ScrollCapture:   finishScrollCapture(); return;
     case ActionId::Pin:             finishPinAndClose(); return;
     case ActionId::Save:            finishSaveAndClose(); return;
@@ -3608,10 +4108,14 @@ void OverlayWindow::drawOrigPreview(float dpi) {
         rt_->DrawTextW(L"✕", 1, fmt.Get(), origPreviewCloseRect_, clsFgBr.Get());
     }
 
-    // 零拷贝直接绘制干净原图选区区域
-    D2D1_RECT_F srcR = D2D1::RectF(static_cast<float>(selRect_.left), static_cast<float>(selRect_.top),
-                                   static_cast<float>(selRect_.right), static_cast<float>(selRect_.bottom));
-    rt_->DrawBitmap(screenBmp_.Get(), origPreviewImgRect_, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, srcR);
+    // 绘制干净原图（已合并模式下直接画合并图，绝不露桌面空白背景）
+    if (mergedMode_ && ensureMergedBitmap()) {
+        rt_->DrawBitmap(mergedBmp_.Get(), origPreviewImgRect_, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    } else {
+        D2D1_RECT_F srcR = D2D1::RectF(static_cast<float>(selRect_.left), static_cast<float>(selRect_.top),
+                                       static_cast<float>(selRect_.right), static_cast<float>(selRect_.bottom));
+        rt_->DrawBitmap(screenBmp_.Get(), origPreviewImgRect_, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, srcR);
+    }
     rt_->DrawRectangle(origPreviewImgRect_, bdBr.Get(), 1.0f);
 }
 
@@ -3662,6 +4166,10 @@ RECT OverlayWindow::selRectScreen() const {
 
 void OverlayWindow::triggerOcr(bool fromFollow) {
     if (!hasSelection_ || rectW(selRect_) < 4 || rectH(selRect_) < 4) return;
+    // 多选区点文字识别：先像钉图一样合并成一张完整图呈现，再直接对合并图做文字识别（覆盖层/侧边栏均 1:1 精准对齐）
+    if (!fromFollow && selRegion_.isMulti()) {
+        commitMultiRegionsToMerged();
+    }
     const bool useOverlay = fromFollow
         ? (ocrOverlay_.active() && !isOcrResultPanelOpen())
         : getActiveAppSettings().ocrOverlayMode;
@@ -3690,7 +4198,8 @@ void OverlayWindow::triggerOcr(bool fromFollow) {
     uint32_t seq = ++ocrSeq_;
     lastOcrSelRect_ = selRect_;
 
-    ImageBuffer cropped = doc_.compose(screenImg_, selRect_);
+    ImageBuffer merged = composeActiveOutput();
+    ImageBuffer cropped = flattenAlphaOnWhite(merged);
     if (useOverlay) {
         closeOcrResultPanel();
         lastOcrCrop_ = cropped;
@@ -3719,6 +4228,10 @@ void OverlayWindow::triggerOcr(bool fromFollow) {
 
 void OverlayWindow::triggerTranslate(bool fromFollow) {
     if (!hasSelection_ || rectW(selRect_) < 4 || rectH(selRect_) < 4) return;
+    // 多选区点翻译：先像钉图一样合并成一张完整图呈现，再直接对合并图做识别与翻译
+    if (!fromFollow && selRegion_.isMulti()) {
+        commitMultiRegionsToMerged();
+    }
     const bool useOverlay = fromFollow
         ? (ocrOverlay_.active() && !isOcrResultPanelOpen())
         : getActiveAppSettings().ocrOverlayMode;
@@ -3755,7 +4268,8 @@ void OverlayWindow::triggerTranslate(bool fromFollow) {
     uint32_t seq = ++translateSeq_;
     lastOcrSelRect_ = selRect_;
 
-    ImageBuffer cropped = doc_.compose(screenImg_, selRect_);
+    ImageBuffer merged = composeActiveOutput();
+    ImageBuffer cropped = flattenAlphaOnWhite(merged);
     if (useOverlay) {
         closeOcrResultPanel();
         lastOcrCrop_ = cropped;
@@ -3848,7 +4362,7 @@ void OverlayWindow::triggerQrScan() {
     commitTextEdit(true);
     commitDistEdit(true);
     commitWmTextEdit(true);
-    ImageBuffer cropped = doc_.compose(screenImg_, selRect_);
+    ImageBuffer cropped = composeActiveOutput();
     QrScanResult res = scanQrCodes(cropped);
     if (!res.ok) {
         toastText_ = tr(StrId::ToastNoQr);
@@ -3866,6 +4380,12 @@ void OverlayWindow::finishScrollCapture() {
     commitTextEdit(true);
     commitDistEdit(true);
     commitWmTextEdit(true);
+    if (mergedMode_ || selRegion_.isMulti()) {
+        toastText_ = tr(StrId::ToastScrollMultiUnsupported);
+        toastUntil_ = GetTickCount64() + 2000;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
     if (!hasSelection_ || rectW(selRect_) < 32 || rectH(selRect_) < 32) {
         toastText_ = tr(StrId::ToastSelTooSmall);
         toastUntil_ = GetTickCount64() + 1800;
@@ -3892,7 +4412,7 @@ void OverlayWindow::finishCopyAndClose() {
     commitDistEdit(true);
     commitWmTextEdit(true);
     if (hasSelection_ && rectW(selRect_) > 0 && rectH(selRect_) > 0) {
-        ImageBuffer out = doc_.compose(screenImg_, selRect_);
+        ImageBuffer out = composeActiveOutput();
         copyImageToClipboard(ownerMsgHwnd_, out);
         auto histFn = cb_.onRecordHistory;
         std::wstring ocrTxt = lastOcrText_;
@@ -3909,7 +4429,7 @@ void OverlayWindow::finishPinAndClose() {
     commitDistEdit(true);
     commitWmTextEdit(true);
     if (hasSelection_ && rectW(selRect_) > 0 && rectH(selRect_) > 0 && cb_.onPin) {
-        ImageBuffer out = doc_.compose(screenImg_, selRect_);
+        ImageBuffer out = composeActiveOutput();
         POINT screenPos{ selRect_.left + virtualBounds_.left, selRect_.top + virtualBounds_.top };
         auto pinFn = cb_.onPin;
         auto histFn = cb_.onRecordHistory;
@@ -3931,7 +4451,7 @@ void OverlayWindow::finishSaveAndClose() {
         close();
         return;
     }
-    ImageBuffer out = doc_.compose(screenImg_, selRect_);
+    ImageBuffer out = composeActiveOutput();
     // 先隐藏覆盖窗，避免遮挡系统“另存为”文件框
     ShowWindow(hwnd_, SW_HIDE);
     std::wstring savedPath;
@@ -4044,13 +4564,17 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 return TRUE;
             }
         }
+        if (addingRegion_) {
+            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            return TRUE;
+        }
         if (hasSelection_ && (activeTool_ == ToolType::None || activeTool_ == ToolType::Watermark)) {
             int h = hitTestResizeHandle(pt, dpi);
             if (h == 0 || h == 4) { SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE)); return TRUE; }
             if (h == 2 || h == 6) { SetCursor(LoadCursorW(nullptr, IDC_SIZENESW)); return TRUE; }
             if (h == 1 || h == 5) { SetCursor(LoadCursorW(nullptr, IDC_SIZENS));   return TRUE; }
             if (h == 3 || h == 7) { SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));   return TRUE; }
-            if (hoverItem_ < 0 && PtInRect(&selRect_, pt)) {
+            if (hoverItem_ < 0 && pointInSelection(pt)) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                 return TRUE;
             }
@@ -4099,7 +4623,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             SetCursor(LoadCursorW(nullptr, hoverItem_ == selectedItem_ ? IDC_SIZEALL : IDC_HAND));
             return TRUE;
         }
-        if (hasSelection_ && activeTool_ == ToolType::Text && PtInRect(&selRect_, pt)) {
+        if (hasSelection_ && activeTool_ == ToolType::Text && pointInSelection(pt)) {
             SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
             return TRUE;
         }
@@ -4121,7 +4645,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
     case WM_SMART_HIT: {
         uint32_t seq = static_cast<uint32_t>(wp);
-        if (!hasSelection_ && dragMode_ == DragMode::None && seq == smartQuerySeq_ && !hoverLevelManual_) {
+        if (smartSelectEnabled_ && !hasSelection_ && dragMode_ == DragMode::None && seq == smartQuerySeq_ && !hoverLevelManual_) {
             std::vector<RECT> chain;
             if (smartSelector_.fetchResult(seq, chain) && !chain.empty()) {
                 hoverChain_ = std::move(chain);
@@ -4383,7 +4907,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         lastMousePt_ = pt;
 
         // 先检查工具栏与粗细/字号/描边拖动条（打字时操作样式不打断输入）
-        if (hasSelection_) {
+        if (hasSelection_ && !addingRegion_) {
             if (subSliderHit_.right > subSliderHit_.left && pointInRectF(pt, subSliderHit_)) {
                 if (distEditing_) commitDistEdit(true);
                 if (wmEditing_) commitWmTextEdit(true);
@@ -4520,14 +5044,14 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (ch != L' ' && ch != L'\t' && ch != L'\r' && ch != L'\n') { wasBlank = false; break; }
             }
             commitTextEdit(true);
-            if (activeTool_ == ToolType::Text && PtInRect(&selRect_, pt) && wasBlank) {
+            if (activeTool_ == ToolType::Text && pointInSelection(pt) && wasBlank) {
                 beginTextEdit(pt, -1);
             }
             return 0;
         }
 
         float dpi = getDpiScaleForPoint(POINT{ pt.x + virtualBounds_.left, pt.y + virtualBounds_.top });
-        if (hasSelection_ && ocrOverlay_.active()) {
+        if (hasSelection_ && !addingRegion_ && ocrOverlay_.active()) {
             if (origPreviewVisible_ && origPreviewCardRect_.right > origPreviewCardRect_.left &&
                 pointInRectF(pt, origPreviewCardRect_)) {
                 if (pointInRectF(pt, origPreviewCloseRect_)) {
@@ -4558,6 +5082,14 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         dragStartPt_ = pt;
 
+        if (addingRegion_) {
+            dragMode_ = DragMode::AddRegion;
+            hasAddPreview_ = false;
+            addPreviewRect_ = RECT{ pt.x, pt.y, pt.x, pt.y };
+            SetCapture(hwnd_);
+            return 0;
+        }
+
         if (!hasSelection_) {
             dragMode_ = DragMode::NewSelection;
             selRect_ = RECT{ pt.x, pt.y, pt.x, pt.y };
@@ -4575,7 +5107,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
 
         // 角度工具两步绘制第 2 步：单击确定第二条边完成绘制
-        if (angleWaitingSecondArm_ && hasDraft_ && draftItem_.type == ToolType::Angle && PtInRect(&selRect_, pt)) {
+        if (angleWaitingSecondArm_ && hasDraft_ && draftItem_.type == ToolType::Angle && pointInSelection(pt)) {
             float ex = static_cast<float>(pt.x);
             float ey = static_cast<float>(pt.y);
             if (GetKeyState(VK_SHIFT) & 0x8000) {
@@ -4637,9 +5169,10 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
         // 优先检测是否点中已有标注图元（涂抹打码模式下直接继续补涂不抢选旧马赛克，右键退回指针即可随时选中/拖动/删除）
         const bool paintingMaskNow = (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur || activeTool_ == ToolType::SmartErase) && maskBrushMode_;
-        if (!paintingMaskNow && PtInRect(&selRect_, pt)) {
+        if (!paintingMaskNow && pointInSelection(pt)) {
             int hit = doc_.hitTest(D2D1::Point2F((float)pt.x, (float)pt.y));
             if (hit >= 0) {
+                selectedRegionIdx_ = -1;
                 if (hit == selectedItem_) {
                     // 已选中图元：直接拖动移动
                     movedAnnotation_ = false;
@@ -4658,7 +5191,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
 
         // 未命中已有图元时，执行当前标注工具的新建绘制（水印为一键满铺模式，无需拖拽新建）
-        if (activeTool_ != ToolType::None && activeTool_ != ToolType::Watermark && PtInRect(&selRect_, pt)) {
+        if (activeTool_ != ToolType::None && activeTool_ != ToolType::Watermark && pointInSelection(pt)) {
             if (activeTool_ == ToolType::Text) {
                 beginTextEdit(pt, -1);
                 return 0;
@@ -4716,13 +5249,26 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
 
-        if (PtInRect(&selRect_, pt)) {
+        if (pointInSelection(pt)) {
             selectedItem_ = -1;
+            if (selRegion_.isMulti()) {
+                selectedRegionIdx_ = selRegion_.hitTestSubRect(pt);
+                dragStartRegions_ = selRegion_.rects();
+                movingAllRegions_ = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            } else {
+                selectedRegionIdx_ = -1;
+                movingAllRegions_ = true;
+            }
             dragMode_ = DragMode::MoveSelection;
             dragStartSel_ = selRect_;
             SetCapture(hwnd_);
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
+        }
+        if (selRegion_.isMulti() && (selectedRegionIdx_ >= 0 || selectedItem_ >= 0)) {
+            selectedRegionIdx_ = -1;
+            selectedItem_ = -1;
+            InvalidateRect(hwnd_, nullptr, FALSE);
         }
         return 0;
     }
@@ -4828,12 +5374,44 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 hasSelection_ = true;
                 selRect_ = normalizeRect(dragStartPt_.x, dragStartPt_.y, pt.x, pt.y);
                 clampSelection();
+                selRegion_.setSingle(selRect_);
+            }
+        } else if (dragMode_ == DragMode::AddRegion) {
+            if (std::abs(pt.x - dragStartPt_.x) > 3 || std::abs(pt.y - dragStartPt_.y) > 3) {
+                hasAddPreview_ = true;
+                addPreviewRect_ = normalizeRect(dragStartPt_.x, dragStartPt_.y, pt.x, pt.y);
+                addPreviewRect_.left   = std::clamp<int>(addPreviewRect_.left, 0, screenImg_.width);
+                addPreviewRect_.top    = std::clamp<int>(addPreviewRect_.top, 0, screenImg_.height);
+                addPreviewRect_.right  = std::clamp<int>(addPreviewRect_.right, addPreviewRect_.left, screenImg_.width);
+                addPreviewRect_.bottom = std::clamp<int>(addPreviewRect_.bottom, addPreviewRect_.top, screenImg_.height);
             }
         } else if (dragMode_ == DragMode::MoveSelection) {
-            int w = rectW(dragStartSel_), h = rectH(dragStartSel_);
-            int nx = std::clamp<int>(dragStartSel_.left + (pt.x - dragStartPt_.x), 0, screenImg_.width - w);
-            int ny = std::clamp<int>(dragStartSel_.top + (pt.y - dragStartPt_.y), 0, screenImg_.height - h);
-            selRect_ = RECT{ nx, ny, nx + w, ny + h };
+            if (selRegion_.isMulti()) {
+                selRegion_.rectsMut() = dragStartRegions_;
+                RECT imgBounds{ 0, 0, screenImg_.width, screenImg_.height };
+                int offX = pt.x - dragStartPt_.x;
+                int offY = pt.y - dragStartPt_.y;
+                if (movingAllRegions_ || selectedRegionIdx_ < 0) {
+                    selRegion_.translateAll(offX, offY, imgBounds);
+                } else {
+                    selRegion_.translateAt(selectedRegionIdx_, offX, offY, imgBounds);
+                }
+                syncSelectionBounds();
+            } else {
+                int w = rectW(dragStartSel_), h = rectH(dragStartSel_);
+                int nx = std::clamp<int>(dragStartSel_.left + (pt.x - dragStartPt_.x), 0, screenImg_.width - w);
+                int ny = std::clamp<int>(dragStartSel_.top + (pt.y - dragStartPt_.y), 0, screenImg_.height - h);
+                int deltaX = nx - selRect_.left;
+                int deltaY = ny - selRect_.top;
+                selRect_ = RECT{ nx, ny, nx + w, ny + h };
+                selRegion_.setSingle(selRect_);
+                if (mergedMode_ && (deltaX != 0 || deltaY != 0)) {
+                    // 拖动合并图时，同步平移后来画在合并图上的所有标注
+                    for (int i = 0; i < static_cast<int>(doc_.items().size()); ++i) {
+                        doc_.moveAt(i, static_cast<float>(deltaX), static_cast<float>(deltaY));
+                    }
+                }
+            }
             if (isOcrResultPanelOpen()) ocrPanelSyncPending_ = true;
         } else if (dragMode_ == DragMode::ResizeSelection) {
             RECT r = dragStartSel_;
@@ -4845,6 +5423,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (resizeHandle_ == 4 || resizeHandle_ == 5 || resizeHandle_ == 6) r.bottom += oy;
             selRect_ = normalizeRect(r.left, r.top, r.right, r.bottom);
             clampSelection();
+            selRegion_.setSingle(selRect_);
             if (isOcrResultPanelOpen()) ocrPanelSyncPending_ = true;
         } else if (dragMode_ == DragMode::DrawAnnotation && hasDraft_) {
             float ex = static_cast<float>(pt.x);
@@ -4999,7 +5578,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
         } else if (!hasSelection_) {
             updateHoverWindow(pt);
-        } else {
+        } else if (!addingRegion_) {
             // 更新工具栏按钮 Hover 态（主栏 / 属性栏 / 描边栏）
             hoverBtnIdx_ = -1;
             hoverBarIdx_ = 0;
@@ -5035,10 +5614,16 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             // 更新已有标注图元的悬停命中态（涂抹打码时不触发可选光标，保持专心连续涂抹）
             const int prevHover = hoverItem_;
             const bool paintingMask = (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur || activeTool_ == ToolType::SmartErase) && maskBrushMode_;
-            if (!paintingMask && hoverBtnIdx_ < 0 && hoverSlider_ == ActiveSlider::None && !textEditing_ && PtInRect(&selRect_, pt)) {
+            if (!paintingMask && hoverBtnIdx_ < 0 && hoverSlider_ == ActiveSlider::None && !textEditing_ && pointInSelection(pt)) {
                 hoverItem_ = doc_.hitTest(D2D1::Point2F((float)pt.x, (float)pt.y));
             } else {
                 hoverItem_ = -1;
+            }
+            if (selRegion_.isMulti() && activeTool_ == ToolType::None && hoverBtnIdx_ < 0 &&
+                hoverSlider_ == ActiveSlider::None && hoverItem_ < 0 && !textEditing_) {
+                hoverRegionIdx_ = selRegion_.hitTestSubRect(pt);
+            } else {
+                hoverRegionIdx_ = -1;
             }
             if (hoverItem_ != prevHover) {
                 SendMessageW(hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd_),
@@ -5071,7 +5656,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size())) {
                 auto& it = doc_.itemsMut()[selectedItem_];
                 if (it.type == ToolType::SmartErase && !it.points.empty()) {
-                    doc_.bakeSmartErase(it, screenImg_);
+                    bakeSmartEraseForActiveCanvas(it);
                 }
             }
             sliderUndoPushed_ = false;
@@ -5118,6 +5703,29 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 selRect_ = hoverWinRect_;
                 hasSelection_ = true;
             }
+            if (hasSelection_) {
+                clampSelection();
+                selRegion_.setSingle(selRect_);
+                syncSelectionBounds();
+            }
+        } else if (dragMode_ == DragMode::AddRegion) {
+            // 仅接纳用户明确拖动拉出的新区域，绝不因误单击吞并整个底层窗口
+            if (hasAddPreview_ && rectW(addPreviewRect_) >= 4 && rectH(addPreviewRect_) >= 4) {
+                RECT added = addPreviewRect_;
+                added.left   = std::clamp<int>(added.left, 0, screenImg_.width);
+                added.top    = std::clamp<int>(added.top, 0, screenImg_.height);
+                added.right  = std::clamp<int>(added.right, added.left, screenImg_.width);
+                added.bottom = std::clamp<int>(added.bottom, added.top, screenImg_.height);
+                if (selRegion_.addRect(added)) {
+                    selectedRegionIdx_ = selRegion_.size() - 1;
+                    syncSelectionBounds();
+                }
+            }
+            addingRegion_ = false;
+            hasAddPreview_ = false;
+            addPreviewRect_ = {};
+            hasHoverWin_ = false;
+            hasAnimHover_ = false;
         } else if (dragMode_ == DragMode::PendingSelect) {
             if (pendingSelectIdx_ >= 0 && pendingSelectIdx_ < static_cast<int>(doc_.items().size())) {
                 selectedItem_ = pendingSelectIdx_;
@@ -5128,7 +5736,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (movedAnnotation_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size())) {
                 auto& it = doc_.itemsMut()[selectedItem_];
                 if (it.type == ToolType::SmartErase) {
-                    doc_.bakeSmartErase(it, screenImg_);
+                    bakeSmartEraseForActiveCanvas(it);
                 }
             }
         } else if (dragMode_ == DragMode::DrawAnnotation && hasDraft_) {
@@ -5164,7 +5772,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                                         !draftItem_.points.empty();
                 if (span >= 3.0f || draftItem_.points.size() >= 2 || isMaskBrushDraft) {
                     if (draftItem_.type == ToolType::SmartErase) {
-                        doc_.bakeSmartErase(draftItem_, screenImg_);
+                        bakeSmartEraseForActiveCanvas(draftItem_);
                     }
                     doc_.pushUndoSnapshot();
                     doc_.add(std::move(draftItem_));
@@ -5182,23 +5790,25 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             resizeHandle_ = -1;
             angleDragHandle_ = -1;
             ReleaseCapture();
-            if (finishedMode == DragMode::PendingSelect || finishedMode == DragMode::DrawAnnotation) {
+            if (finishedMode == DragMode::PendingSelect || finishedMode == DragMode::DrawAnnotation ||
+                finishedMode == DragMode::AddRegion) {
                 SendMessageW(hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd_),
                              MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
             }
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
         // 参照 sniplite ocr_follow()：选区移动或缩放结束后，先精准贴齐面板最终位置与高度，若选区变化则自动重识别
+        // 已合并图仅移动位置而不改变图内容，只需同步跟随面板位置，不重复触发 OCR
         if ((finishedMode == DragMode::MoveSelection || finishedMode == DragMode::ResizeSelection) &&
             hasSelection_) {
             if (isOcrResultPanelOpen()) {
                 ocrPanelSyncPending_ = false;
                 repositionOcrResultPanel(selRectScreen(), false);
-                if (!EqualRect(&selRect_, &lastOcrSelRect_)) {
+                if (!mergedMode_ && !EqualRect(&selRect_, &lastOcrSelRect_)) {
                     if (isOcrResultPanelTranslateMode()) triggerTranslate(true);
                     else triggerOcr(true);
                 }
-            } else if (ocrOverlay_.active() && !EqualRect(&selRect_, &lastOcrSelRect_)) {
+            } else if (!mergedMode_ && ocrOverlay_.active() && !EqualRect(&selRect_, &lastOcrSelRect_)) {
                 if (ocrOverlay_.isTranslateMode()) triggerTranslate(true);
                 else triggerOcr(true);
             }
@@ -5231,7 +5841,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 return 0;
             }
         }
-        if (hasSelection_ && PtInRect(&selRect_, pt)) {
+        if (!addingRegion_ && hasSelection_ && pointInSelection(pt)) {
             int hit = doc_.hitTest(D2D1::Point2F((float)pt.x, (float)pt.y));
             if (hit >= 0 && doc_.items()[hit].type == ToolType::Text) {
                 beginTextEdit(pt, hit);
@@ -5251,6 +5861,10 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
     case WM_RBUTTONUP: {
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (addingRegion_) {
+            cancelAddRegion();
+            return 0;
+        }
         if (angleWaitingSecondArm_) {
             angleWaitingSecondArm_ = false;
             hasDraft_ = false;
@@ -5269,7 +5883,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             commitTextEdit(true);
             return 0;
         }
-        if (hasSelection_ && PtInRect(&selRect_, pt)) {
+        if (hasSelection_ && pointInSelection(pt)) {
             if (activeTool_ != ToolType::None) {
                 activeTool_ = ToolType::None;
                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -5283,6 +5897,10 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 ocrOverlay_.clear();
                 ocrOverlayDragging_ = false;
                 hasSelection_ = false;
+                selRegion_.clear();
+                clearMergedState();
+                selectedRegionIdx_ = -1;
+                hoverRegionIdx_ = -1;
                 doc_.clear();
                 selectedItem_ = -1;
                 updateHoverWindow(pt);
@@ -5308,6 +5926,10 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
         if (wp == VK_ESCAPE) {
+            if (addingRegion_) {
+                cancelAddRegion();
+                return 0;
+            }
             if (angleWaitingSecondArm_) {
                 angleWaitingSecondArm_ = false;
                 hasDraft_ = false;
@@ -5426,7 +6048,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
         // 取色放大镜显示期间：按 Shift 一键切换 HEX / RGB 格式，按 C 复制当前格式色值
-        const bool magVisible = !hasSelection_ || dragMode_ == DragMode::NewSelection || dragMode_ == DragMode::ResizeSelection;
+        const bool magVisible = !hasSelection_ || addingRegion_ || dragMode_ == DragMode::NewSelection || dragMode_ == DragMode::ResizeSelection;
         if (!hasSelection_ && dragMode_ == DragMode::None && wp == VK_TAB && hoverChain_.size() > 1) {
             int n = static_cast<int>(hoverChain_.size());
             int step = shift ? -1 : 1;
@@ -5455,15 +6077,20 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
-        if (hasSelection_) {
+        if (hasSelection_ && !addingRegion_) {
             if (wp == VK_RETURN) { finishCopyAndClose(); return 0; }
             if (ctrl && wp == 'Z') { doc_.undo(); selectedItem_ = -1; InvalidateRect(hwnd_, nullptr, FALSE); return 0; }
-            if ((wp == VK_DELETE || wp == VK_BACK) && selectedItem_ >= 0) {
-                doc_.removeAt(selectedItem_);
-                selectedItem_ = -1;
-                hoverItem_ = -1;
-                InvalidateRect(hwnd_, nullptr, FALSE);
-                return 0;
+            if (wp == VK_DELETE || wp == VK_BACK) {
+                if (selectedItem_ >= 0) {
+                    doc_.removeAt(selectedItem_);
+                    selectedItem_ = -1;
+                    hoverItem_ = -1;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                if (deleteSelectedSubRegion()) {
+                    return 0;
+                }
             }
         }
         return 0;

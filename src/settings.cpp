@@ -327,6 +327,8 @@ AppSettings loadAppSettings() {
             if (!v.empty()) s.langCode = v;
         } else if (_wcsicmp(k.c_str(), L"auto_save_collection") == 0) {
             s.autoSaveCollection = !(_wcsicmp(v.c_str(), L"0") == 0 || _wcsicmp(v.c_str(), L"false") == 0);
+        } else if (_wcsicmp(k.c_str(), L"smart_selection") == 0) {
+            s.smartSelection = (_wcsicmp(v.c_str(), L"1") == 0 || _wcsicmp(v.c_str(), L"true") == 0);
         } else if (_wcsicmp(k.c_str(), L"ocr_display_mode") == 0) {
             s.ocrOverlayMode = (_wcsicmp(v.c_str(), L"overlay") == 0 || _wcsicmp(v.c_str(), L"1") == 0);
         } else if (_wcsicmp(k.c_str(), L"hk_capture") == 0) {
@@ -371,6 +373,7 @@ bool saveAppSettings(const AppSettings& s) {
         L"[YGShot]\r\n"
         L"lang=" + (s.langCode.empty() ? std::wstring(L"auto") : s.langCode) + L"\r\n"
         L"auto_save_collection=" + std::wstring(s.autoSaveCollection ? L"1" : L"0") + L"\r\n"
+        L"smart_selection=" + std::wstring(s.smartSelection ? L"1" : L"0") + L"\r\n"
         L"ocr_display_mode=" + std::wstring(s.ocrOverlayMode ? L"overlay" : L"panel") + L"\r\n"
         L"hk_capture=" + formatHotkeyIni(s.hkCapture) + L"\r\n"
         L"hk_canvas=" + formatHotkeyIni(s.hkCanvas) + L"\r\n"

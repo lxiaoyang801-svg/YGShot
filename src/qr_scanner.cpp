@@ -40,7 +40,17 @@ bool scanPass(quirc* q, const ImageBuffer& img, bool invert, std::vector<std::ws
         const uint8_t* src = img.pixels.data() + static_cast<size_t>(y) * img.width * 4;
         uint8_t* dst = buf + static_cast<size_t>(y + kPad) * gw + kPad;
         for (int x = 0; x < img.width; ++x) {
-            uint8_t lum = static_cast<uint8_t>((src[x * 4 + 2] * 77 + src[x * 4 + 1] * 150 + src[x * 4 + 0] * 29) >> 8);
+            const uint32_t a = src[x * 4 + 3];
+            uint32_t b = src[x * 4 + 0];
+            uint32_t g = src[x * 4 + 1];
+            uint32_t r = src[x * 4 + 2];
+            if (a < 255) {
+                const uint32_t inv = 255 - a;
+                b = (b * a + 255 * inv + 127) / 255;
+                g = (g * a + 255 * inv + 127) / 255;
+                r = (r * a + 255 * inv + 127) / 255;
+            }
+            uint8_t lum = static_cast<uint8_t>((r * 77 + g * 150 + b * 29) >> 8);
             dst[x] = invert ? static_cast<uint8_t>(255 - lum) : lum;
         }
     }

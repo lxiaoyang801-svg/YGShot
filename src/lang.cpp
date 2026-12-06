@@ -524,6 +524,16 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     { L"版面较复杂，已自动在侧边栏显示译文", L"版面較複雜，已自動在側邊欄顯示譯文", L"Complex layout — showing translation in side panel", L"レイアウトが複雑なためサイドパネルに表示しました", L"레이아웃이 복잡하여 사이드 패널에 번역을 표시합니다", L"Mise en page complexe — traduction affichée dans le panneau", L"Komplexes Layout — Übersetzung im Seitenpanel", L"Diseño complejo — traducción mostrada en el panel lateral" },
     // ToolSmartErase
     { L"智能橡皮擦（抹除并填充背景）", L"智慧橡皮擦（抹除並填充背景）", L"Smart Eraser (Content-Aware Fill)", L"スマート消しゴム（背景補完消去）", L"스마트 지우개 (배경 채우기)", L"Gomme intelligente (Remplissage)", L"Smart-Radierer (Inhaltsbasiert)", L"Borrador inteligente (Relleno)" },
+    // OptSmartSelection
+    { L"智能选区", L"智慧選區", L"Smart Selection", L"スマート選択", L"스마트 영역 선택", L"Sélection intelligente", L"Intelligente Auswahl", L"Selección inteligente" },
+    // OptSmartSelectionDesc
+    { L"悬停自动吸附窗口与 UI 控件，支持滚轮 / Tab 切换父子层级（默认关闭）", L"懸停自動吸附視窗與 UI 控制項，支援滾輪 / Tab 切換父子層級（預設關閉）", L"Auto-detect UI controls on hover with wheel / Tab level switching (off by default)", L"ホバーでUI要素を自動検出し、ホイール/Tabで階層切替（既定オフ）", L"호버 시 UI 요소 자동 감지 및 휠/Tab 계층 전환 (기본 꺼짐)", L"Détection automatique des contrôles UI au survol avec molette / Tab (désactivé par défaut)", L"UI-Elemente beim Zeigen automatisch erkennen, Ebenen per Mausrad / Tab wechseln (standardmäßig aus)", L"Detecta controles UI al pasar el cursor y cambia niveles con rueda / Tab (desactivado por defecto)" },
+    // ToolAddRegion
+    { L"添加截图区域 (选中区域按 Del 删除)", L"新增截圖區域 (選取區域按 Del 刪除)", L"Add capture region (select & press Del to remove)", L"撮影領域を追加 (選択して Del で削除)", L"캡처 영역 추가 (선택 후 Del 키로 삭제)", L"Ajouter une zone (sélectionner + Suppr pour retirer)", L"Bereich hinzufügen (auswählen & Entf zum Löschen)", L"Añadir área (seleccionar y Supr para quitar)" },
+    // ToastAddRegionHint
+    { L"拖动框选添加新区域 · 选中区域按 Del 删除 · Esc 取消", L"拖曳框選新增區域 · 選取區域按 Del 刪除 · Esc 取消", L"Drag to add a new region · Del removes selected · Esc cancels", L"ドラッグで新領域を追加 · Delで削除 · Escで取消", L"드래그하여 영역 추가 · Del로 삭제 · Esc로 취소", L"Glisser pour ajouter une zone · Suppr retire · Échap annule", L"Ziehen zum Hinzufügen · Entf löscht · Esc bricht ab", L"Arrastra para añadir área · Supr quita · Esc cancela" },
+    // ToastScrollMultiUnsupported
+    { L"当前模式下该功能无法使用", L"目前模式下無法使用此功能", L"This feature is unavailable in current mode", L"現在のモードではこの機能は使用できません", L"현재 모드에서는 이 기능을 사용할 수 없습니다", L"Cette fonction est indisponible dans ce mode", L"Diese Funktion ist im aktuellen Modus nicht verfügbar", L"Esta función no está disponible en el modo actual" },
 };
 
 static_assert(std::size(kStrings) == static_cast<size_t>(StrId::Count), "kStrings must match StrId::Count");
