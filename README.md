@@ -6,6 +6,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%207%20SP1%20%2F%2010%20%2F%2011%20x64-0284c7.svg)](https://github.com/lxiaoyang801-svg/YGShot)
 [![Language](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://github.com/lxiaoyang801-svg/YGShot)
 [![Portable](https://img.shields.io/badge/Portable-Single%20EXE-16a34a.svg)](https://github.com/lxiaoyang801-svg/YGShot)
+[![QQ Group](https://img.shields.io/badge/QQ%E4%BA%A4%E6%B5%81%E7%BE%A4-1136968890-12b7f5.svg)](#加入-qq-交流群)
 
 **YGShot** 是一款基于 **C++20 / Win32 / Direct3D 11 / Direct2D 1.1 / DirectComposition / DirectWrite** 原生开发的 Windows 绿色便携截图、标注、演示画布、60FPS 滚动长截图、离线 OCR、离线翻译与截图收藏管理工具。
 
@@ -146,6 +147,18 @@ YGShot/
     ├── lang.h/.cpp                 # 8 语言完整国际化词表
     └── tray.h/.cpp                 # 系统托盘图标与右键菜单
 ```
+
+---
+
+## 加入 QQ 交流群
+
+使用问题、Bug 反馈与功能建议，欢迎加入 **YGShot 交流群（群号：1136968890）**。
+
+<p align="center">
+  <img src="./docs/qq-group.png" alt="YGShot 交流群二维码（群号 1136968890）" width="320">
+</p>
+
+<p align="center">扫码加入群聊，或在 QQ 中搜索群号 <b>1136968890</b></p>
 
 ---
 
