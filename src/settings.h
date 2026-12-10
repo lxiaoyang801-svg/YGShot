@@ -42,7 +42,7 @@ struct HotkeySpec {
 struct AppSettings {
     std::wstring langCode = L"auto"; // "auto" 或 "zh-CN"/"zh-TW"/"en"/"ja"/"ko"/"fr"/"de"/"es"
     bool autoSaveCollection = true;  // 截图完成后自动保存到截图收藏夹（默认开启）
-    bool smartSelection = false;     // 智能选区（窗口/UI控件层级吸附与视觉补盲，默认关闭）
+    bool smartSelection = true;      // 智能选区（窗口/UI控件层级吸附与视觉补盲，默认开启）
     bool ocrOverlayMode = true;      // true=原图覆盖（默认，仿 Snow Shot），false=侧边面板（经典模式）
     HotkeySpec hkCapture{ MOD_CONTROL, '1', 0, 0 };
     HotkeySpec hkCanvas{ MOD_CONTROL, '2', 0, 0 };
