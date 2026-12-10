@@ -228,6 +228,68 @@ bool normalizeHotkey(HotkeySpec& hk) {
     return true;
 }
 
+int hotkeyConflictKind(const AppSettings& s, const HotkeySpec& hk, const HotkeySpec* self) {
+    if (hk.empty()) return 0;
+
+    // 1) 软件内查重：这几个热键由主线程 RegisterHotKey 持有，撞了就是硬冲突（对方注册失败）。
+    //    跳过「调用方传进来的就是这一项」的情况，否则自己和自己比必然判重。
+    for (const HotkeySpec* other : { &s.hkCapture, &s.hkCanvas, &s.hkCanvasPass, &s.hkRecord, &s.hkZoomMark }) {
+        if (other == &hk || (self && other == self)) continue;
+        if (!other->empty() && *other == hk) return 1;
+    }
+
+    // 2) 钩子专属组合（纯修饰键 / 多非修饰键 / 键盘+鼠标键）系统无法注册，探测不了，只做查重
+    if (!hk.canUseRegisterHotKey()) return 0;
+    if (modBitFromVk(hk.vk) != 0) return 0; // 主键本身是修饰键（纯修饰键组合）
+
+    // 3) 系统级占用试探
+    return hotkeyTakenByOtherApp(hk) ? 2 : 0;
+}
+
+// 快捷键「系统保留 / 通用常用键」分类（参考 SnowAir WinSettingHotkeys.cpp 的 system/common 列表）
+// 返回 0=无 / 1=通用常用键（橙色提醒，允许保存） / 2=系统保留（红色禁用，禁止保存）
+int hotkeyReservedClass(const HotkeySpec& hk) {
+    if (hk.empty() || hk.hasMouse() || hk.keyCount() != 1) return 0;
+    struct Entry { UINT mods; UINT vk; };
+    static constexpr Entry kCommon[] = {
+        { MOD_CONTROL, 'C' }, { MOD_CONTROL, 'V' }, { MOD_CONTROL, 'X' },
+        { MOD_CONTROL, 'Z' }, { MOD_CONTROL, 'Y' }, { MOD_CONTROL, 'A' },
+        { MOD_CONTROL, 'S' },
+    };
+    static constexpr Entry kSystem[] = {
+        { MOD_CONTROL | MOD_ALT,   VK_DELETE }, // Ctrl+Alt+Delete
+        { MOD_CONTROL | MOD_SHIFT, VK_ESCAPE }, // Ctrl+Shift+Esc
+        { MOD_CONTROL,             VK_ESCAPE }, // Ctrl+Esc
+        { MOD_ALT,                 VK_TAB    }, // Alt+Tab
+        { MOD_ALT,                 VK_ESCAPE }, // Alt+Esc
+        { MOD_ALT,                 VK_F4     }, // Alt+F4
+        { MOD_WIN, 'L' }, { MOD_WIN, 'D' }, { MOD_WIN, 'E' },
+        { MOD_WIN, 'R' }, { MOD_WIN, VK_TAB },
+    };
+    for (const auto& e : kSystem) {
+        if (hk.mods == e.mods && hk.vk == e.vk) return 2;
+    }
+    for (const auto& e : kCommon) {
+        if (hk.mods == e.mods && hk.vk == e.vk) return 1;
+    }
+    return 0;
+}
+
+bool hotkeyTakenByOtherApp(const HotkeySpec& hk) {
+    if (hk.empty() || !hk.canUseRegisterHotKey() || modBitFromVk(hk.vk) != 0) return false;
+    // 注册成功后立刻注销，不改变任何持久状态。
+    // id 固定，探测后必须注销，否则同一 id 再次注册会一直失败。
+    constexpr int kProbeId = 0x4A11;
+    MSG msg{};
+    PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE); // 确保本线程有消息队列（CLI 场景也成立）
+    if (RegisterHotKey(nullptr, kProbeId, hk.mods, hk.vk)) {
+        UnregisterHotKey(nullptr, kProbeId);
+        return false;
+    }
+    // 只有"已被注册"才算冲突；其它失败（会话限制、线程无队列等）不误报
+    return GetLastError() == ERROR_HOTKEY_ALREADY_REGISTERED;
+}
+
 std::wstring formatHotkey(const HotkeySpec& hk) {
     return formatHotkeyImpl(hk, true);
 }
@@ -340,6 +402,75 @@ AppSettings loadAppSettings() {
         } else if (_wcsicmp(k.c_str(), L"hk_canvas_pass") == 0) {
             HotkeySpec hk{};
             if (parseHotkey(v, hk)) s.hkCanvasPass = hk;
+        } else if (_wcsicmp(k.c_str(), L"hk_record") == 0) {
+            HotkeySpec hk{};
+            if (parseHotkey(v, hk)) s.hkRecord = hk;
+        } else if (_wcsicmp(k.c_str(), L"hk_zoom_mark") == 0) {
+            HotkeySpec hk{};
+            if (parseHotkey(v, hk)) s.hkZoomMark = hk;
+        } else if (_wcsicmp(k.c_str(), L"rec_resolution") == 0) {
+            s.recResolution = std::clamp(_wtoi(v.c_str()), 0, 2);
+        } else if (_wcsicmp(k.c_str(), L"rec_fps") == 0) {
+            int f = _wtoi(v.c_str());
+            s.recFps = (f == 24 || f == 30 || f == 60) ? f : 30;
+        } else if (_wcsicmp(k.c_str(), L"rec_encoder") == 0) {
+            s.recEncoder = std::clamp(_wtoi(v.c_str()), 0, 1);
+        } else if (_wcsicmp(k.c_str(), L"rec_quality") == 0) {
+            s.recQuality = std::clamp(_wtoi(v.c_str()), 10, 100);
+        } else if (_wcsicmp(k.c_str(), L"rec_capture_api") == 0) {
+            s.recCaptureApi = std::clamp(_wtoi(v.c_str()), 0, 2);
+        } else if (_wcsicmp(k.c_str(), L"gif_resolution") == 0) {
+            s.gifResolution = std::clamp(_wtoi(v.c_str()), 0, 2);
+        } else if (_wcsicmp(k.c_str(), L"gif_fps") == 0) {
+            int f = _wtoi(v.c_str());
+            s.gifFps = (f == 10 || f == 15 || f == 20) ? f : 10;
+        } else if (_wcsicmp(k.c_str(), L"rec_format") == 0) {
+            s.recFormat = std::clamp(_wtoi(v.c_str()), 0, 1);
+        } else if (_wcsicmp(k.c_str(), L"rec_sys_audio") == 0) {
+            s.recSysAudio = !(_wcsicmp(v.c_str(), L"0") == 0 || _wcsicmp(v.c_str(), L"false") == 0);
+        } else if (_wcsicmp(k.c_str(), L"rec_mic_audio") == 0) {
+            s.recMicAudio = !(_wcsicmp(v.c_str(), L"0") == 0 || _wcsicmp(v.c_str(), L"false") == 0);
+        } else if (_wcsicmp(k.c_str(), L"rec_camera") == 0) {
+            s.recCamera = (_wcsicmp(v.c_str(), L"1") == 0 || _wcsicmp(v.c_str(), L"true") == 0);
+        } else if (_wcsicmp(k.c_str(), L"rec_sys_device") == 0) {
+            s.recSysDeviceId = v;
+        } else if (_wcsicmp(k.c_str(), L"rec_mic_device") == 0) {
+            s.recMicDeviceId = v;
+        } else if (_wcsicmp(k.c_str(), L"rec_cam_device") == 0) {
+            s.recCamDeviceId = v;
+        } else if (_wcsicmp(k.c_str(), L"rec_cam_style") == 0) {
+            s.recCamStyle = std::clamp(_wtoi(v.c_str()), 0, 2);
+        } else if (_wcsicmp(k.c_str(), L"rec_cam_mirror") == 0) {
+            s.recCamMirror = !(_wcsicmp(v.c_str(), L"0") == 0 || _wcsicmp(v.c_str(), L"false") == 0);
+        } else if (_wcsicmp(k.c_str(), L"rec_cam_pos") == 0) {
+            s.recCamPos = std::clamp(_wtoi(v.c_str()), 0, 7);
+        } else if (_wcsicmp(k.c_str(), L"rec_cam_size") == 0) {
+            s.recCamSizePct = std::clamp(_wtoi(v.c_str()), 12, 36);
+        } else if (_wcsicmp(k.c_str(), L"rec_cam_auto_avoid") == 0) {
+            s.recCamAutoAvoid = !(_wcsicmp(v.c_str(), L"0") == 0 || _wcsicmp(v.c_str(), L"false") == 0);
+        } else if (_wcsicmp(k.c_str(), L"rec_window_follow") == 0) {
+            s.recWindowFollow = (_wcsicmp(v.c_str(), L"1") == 0 || _wcsicmp(v.c_str(), L"true") == 0);
+        } else if (_wcsicmp(k.c_str(), L"rec_bar_in_capture") == 0) {
+            s.recBarInCapture = (_wcsicmp(v.c_str(), L"1") == 0 || _wcsicmp(v.c_str(), L"true") == 0);
+        } else if (_wcsicmp(k.c_str(), L"rec_save_dir") == 0) {
+            // 迁移旧版默认 <USERPROFILE>\Videos\YGShot 到新版 <exeDir>\Recordings
+            if (v.size() >= 14 && _wcsicmp(v.c_str() + v.size() - 14, L"\\Videos\\YGShot") == 0) {
+                s.recSaveDir = getDefaultRecordSaveDir();
+            } else {
+                s.recSaveDir = v;
+            }
+        } else if (_wcsicmp(k.c_str(), L"zoom_easing") == 0) {
+            s.zoomEasing = std::clamp(_wtoi(v.c_str()), 0, 2);
+        } else if (_wcsicmp(k.c_str(), L"zoom_smooth_connect") == 0) {
+            s.zoomSmoothConnect = !(_wcsicmp(v.c_str(), L"0") == 0 || _wcsicmp(v.c_str(), L"false") == 0);
+        } else if (_wcsicmp(k.c_str(), L"zoom_follow_smooth") == 0) {
+            s.zoomFollowSmooth = std::clamp(_wtoi(v.c_str()), 0, 100);
+        } else if (_wcsicmp(k.c_str(), L"zoom_motion_blur") == 0) {
+            s.zoomMotionBlur = std::clamp(_wtoi(v.c_str()), 0, 100);
+        } else if (_wcsicmp(k.c_str(), L"editor_click_ripples") == 0) {
+            s.editorClickRipples = (_wcsicmp(v.c_str(), L"1") == 0 || _wcsicmp(v.c_str(), L"true") == 0);
+        } else if (_wcsicmp(k.c_str(), L"editor_key_osd") == 0) {
+            s.editorKeyOsd = (_wcsicmp(v.c_str(), L"1") == 0 || _wcsicmp(v.c_str(), L"true") == 0);
         } else if (_wcsicmp(k.c_str(), L"groups") == 0) {
             s.customGroups.clear();
             size_t gp = 0;
@@ -361,6 +492,17 @@ AppSettings loadAppSettings() {
     return s;
 }
 
+namespace {
+// 配置写盘失败（最常见原因是 exe 被放在 Program Files 等只读目录）
+// 每次运行只提示一次：设置页拖滑块、剪辑器调缩放都会高频保存，否则会连弹。
+void notifySettingsSaveFailedOnce() {
+    static bool warned = false;
+    if (warned) return;
+    warned = true;
+    MessageBoxW(nullptr, tr(StrId::SettingsSaveFail), kAppName, MB_OK | MB_ICONWARNING | MB_TOPMOST);
+}
+} // namespace
+
 bool saveAppSettings(const AppSettings& s) {
     std::wstring ini = getSettingsIniPath();
     std::wstring groupsJoined;
@@ -378,14 +520,52 @@ bool saveAppSettings(const AppSettings& s) {
         L"hk_capture=" + formatHotkeyIni(s.hkCapture) + L"\r\n"
         L"hk_canvas=" + formatHotkeyIni(s.hkCanvas) + L"\r\n"
         L"hk_canvas_pass=" + formatHotkeyIni(s.hkCanvasPass) + L"\r\n"
+        L"hk_record=" + formatHotkeyIni(s.hkRecord) + L"\r\n"
+        L"hk_zoom_mark=" + formatHotkeyIni(s.hkZoomMark) + L"\r\n"
+        L"rec_resolution=" + std::to_wstring(s.recResolution) + L"\r\n"
+        L"rec_fps=" + std::to_wstring(s.recFps) + L"\r\n"
+        L"rec_encoder=" + std::to_wstring(s.recEncoder) + L"\r\n"
+        L"rec_quality=" + std::to_wstring(s.recQuality) + L"\r\n"
+        L"rec_capture_api=" + std::to_wstring(s.recCaptureApi) + L"\r\n"
+        L"gif_resolution=" + std::to_wstring(s.gifResolution) + L"\r\n"
+        L"gif_fps=" + std::to_wstring(s.gifFps) + L"\r\n"
+        L"rec_format=" + std::to_wstring(s.recFormat) + L"\r\n"
+        L"rec_sys_audio=" + std::wstring(s.recSysAudio ? L"1" : L"0") + L"\r\n"
+        L"rec_mic_audio=" + std::wstring(s.recMicAudio ? L"1" : L"0") + L"\r\n"
+        L"rec_camera=" + std::wstring(s.recCamera ? L"1" : L"0") + L"\r\n"
+        L"rec_sys_device=" + s.recSysDeviceId + L"\r\n"
+        L"rec_mic_device=" + s.recMicDeviceId + L"\r\n"
+        L"rec_cam_device=" + s.recCamDeviceId + L"\r\n"
+        L"rec_cam_style=" + std::to_wstring(s.recCamStyle) + L"\r\n"
+        L"rec_cam_mirror=" + std::wstring(s.recCamMirror ? L"1" : L"0") + L"\r\n"
+        L"rec_cam_pos=" + std::to_wstring(s.recCamPos) + L"\r\n"
+        L"rec_cam_size=" + std::to_wstring(s.recCamSizePct) + L"\r\n"
+        L"rec_cam_auto_avoid=" + std::wstring(s.recCamAutoAvoid ? L"1" : L"0") + L"\r\n"
+        L"rec_window_follow=" + std::wstring(s.recWindowFollow ? L"1" : L"0") + L"\r\n"
+        L"rec_bar_in_capture=" + std::wstring(s.recBarInCapture ? L"1" : L"0") + L"\r\n"
+        L"rec_save_dir=" + s.recSaveDir + L"\r\n"
+        L"zoom_easing=" + std::to_wstring(s.zoomEasing) + L"\r\n"
+        L"zoom_smooth_connect=" + std::wstring(s.zoomSmoothConnect ? L"1" : L"0") + L"\r\n"
+        L"zoom_follow_smooth=" + std::to_wstring(s.zoomFollowSmooth) + L"\r\n"
+        L"zoom_motion_blur=" + std::to_wstring(s.zoomMotionBlur) + L"\r\n"
+        L"editor_click_ripples=" + std::wstring(s.editorClickRipples ? L"1" : L"0") + L"\r\n"
+        L"editor_key_osd=" + std::wstring(s.editorKeyOsd ? L"1" : L"0") + L"\r\n"
         L"groups=" + groupsJoined + L"\r\n";
 
     std::string u8 = "\xEF\xBB\xBF" + wideToUtf8Local(body);
-    HANDLE hf = CreateFileW(ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hf == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    bool ok = WriteFile(hf, u8.data(), static_cast<DWORD>(u8.size()), &written, nullptr) != FALSE && written == u8.size();
-    CloseHandle(hf);
+    // 先写临时文件再原子替换：写到一半崩溃/断电也不会把原配置截断成空文件（与 history.cpp 索引写法一致）
+    std::wstring tmp = ini + L".tmp";
+    HANDLE hf = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool ok = false;
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        ok = WriteFile(hf, u8.data(), static_cast<DWORD>(u8.size()), &written, nullptr) != FALSE && written == u8.size();
+        if (ok) FlushFileBuffers(hf); // 内容落盘后再改名，断电也不会留下空配置
+        CloseHandle(hf);
+        if (ok && !MoveFileExW(tmp.c_str(), ini.c_str(), MOVEFILE_REPLACE_EXISTING)) ok = false;
+        if (!ok) DeleteFileW(tmp.c_str());
+    }
+    if (!ok) notifySettingsSaveFailedOnce();
     return ok;
 }
 
@@ -449,6 +629,38 @@ bool setAutoStartEnabled(bool enable) {
     }
     RegCloseKey(hKey);
     return st == ERROR_SUCCESS;
+}
+
+std::wstring getDefaultRecordSaveDir() {
+    std::wstring exe = getCurrentExePath();
+    size_t pos = exe.find_last_of(L"\\/");
+    std::wstring exeDir = (pos != std::wstring::npos) ? exe.substr(0, pos) : L".";
+    std::wstring portableDir = exeDir + L"\\Recordings";
+
+    // 轻量探测 <exeDir> 是否可写：便携目录优先用 <exeDir>\Recordings；
+    // 若软件被安装到 Program Files 等只读目录，自动回退到 %USERPROFILE%\Videos\YGShot 避免导出无权限失败
+    auto isDirWritable = [](const std::wstring& dir) -> bool {
+        std::wstring probe = dir + L"\\.ygshot_dir_probe_" + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+        HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(h);
+        return true;
+    };
+    DWORD attr = GetFileAttributesW(portableDir.c_str());
+    bool portableWritable = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
+        ? isDirWritable(portableDir)
+        : isDirWritable(exeDir);
+    if (portableWritable) {
+        return portableDir;
+    }
+
+    wchar_t prof[MAX_PATH]{};
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        return std::wstring(prof) + L"\\Videos\\YGShot";
+    }
+    return portableDir;
 }
 
 } // namespace yg

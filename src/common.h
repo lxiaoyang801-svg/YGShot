@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,10 @@ namespace yg {
 constexpr wchar_t kAppName[] = L"YGShot";
 constexpr wchar_t kMutexName[] = L"Local\\YGShot_SingleInstance_Mutex_v1";
 constexpr int IDI_APP_ICON = 101;
+
+// 单张图像像素上限（2.5 亿像素 ≈ 1GB BGRA 内存）：仅用于拒绝畸形/恶意的超大图，
+// 避免解码后 resize 时抛 bad_alloc 直接崩溃；正常截图与长截图远低于此值。
+constexpr uint64_t kMaxImagePixels = 250000000ull;
 
 inline HICON loadAppIconShared(HINSTANCE hInst, bool smallIcon) {
     int cx = GetSystemMetrics(smallIcon ? SM_CXSMICON : SM_CXICON);
@@ -53,6 +58,7 @@ enum : int {
     HOTKEY_TOGGLE_PINS   = 3,
     HOTKEY_HISTORY       = 4,
     HOTKEY_PRESENTER     = 5, // Ctrl+2
+    HOTKEY_RECORD        = 6, // Ctrl+3
 };
 
 // 32bpp BGRA 像素图像（自顶向下，stride = width * 4）
@@ -82,14 +88,17 @@ struct ImageBuffer {
 };
 
 // 全局按需 D2D/DWrite/WIC 工厂（静态生命周期，体积极小）
+// 注意：OCR/翻译工作线程、后台 I/O 线程也会按需 init()，因此必须用锁保护，
+// 且 D2D 工厂取 MULTI_THREADED 版本，避免多线程创建资源时踩单线程工厂的未定义行为。
 struct GraphicsFactories {
     ComPtr<ID2D1Factory> d2d;
     ComPtr<IDWriteFactory> dwrite;
     ComPtr<IWICImagingFactory> wic;
 
     bool init() {
+        std::lock_guard<std::mutex> lk(mu_);
         if (d2d && dwrite && wic) return true;
-        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.ReleaseAndGetAddressOf())))
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, d2d.ReleaseAndGetAddressOf())))
             return false;
         if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                        reinterpret_cast<IUnknown**>(dwrite.ReleaseAndGetAddressOf()))))
@@ -101,10 +110,14 @@ struct GraphicsFactories {
     }
 
     void release() {
+        std::lock_guard<std::mutex> lk(mu_);
         wic.Reset();
         dwrite.Reset();
         d2d.Reset();
     }
+
+private:
+    std::mutex mu_;
 };
 
 inline GraphicsFactories& gfx() {

@@ -3,6 +3,8 @@
 #include "annotation.h"
 #include "settings.h"
 
+#include <array>
+
 namespace yg {
 
 // 全屏实时演示画布：
@@ -48,7 +50,8 @@ private:
         Tool tool = Tool::Pen;
         uint32_t colorRgb = 0xEF4444;
         float width = 4.0f;
-        float zoom = 2.0f; // 放大镜专用倍率 (1.5x ~ 4.0x)
+        float maskStrength = 4.0f; // 遮挡强度（马赛克块/模糊半径），与笔刷直径解耦；滚轮/滑块只改它
+        float zoom = 2.0f; // 放大镜专用倍率 (1.5x ~ 8.0x)
         bool magnifierRect = false; // 放大镜形态：false=圆形, true=方形框选
         DistanceUnit distUnit = DistanceUnit::Mm;
         int distDecimals = 2;
@@ -57,9 +60,14 @@ private:
         AngleRange angleRange = AngleRange::Deg180;
         AngleUnit angleUnit = AngleUnit::Degree;
         int angleDecimals = 0;
+        float angleArcR = 0.0f; // 角度圆弧半径（0=自适应；拖弧中点后固定）
         D2D1_POINT_2F start{};
         D2D1_POINT_2F end{};
         D2D1_POINT_2F angleEnd{};
+        // 箭头：中间控制点 / 路径形态 / 杆是否尾部收尖（与 Annotation 同款）
+        D2D1_POINT_2F arrowMid{};
+        ArrowKind arrowKind = ArrowKind::Straight;
+        bool arrowTapered = false;
         std::vector<D2D1_POINT_2F> pts;
         // 序号步骤专用
         int stepNumber = 1;
@@ -72,6 +80,9 @@ private:
         bool outline = false;
         uint32_t outlineColorRgb = 0xFFFFFF;
         float outlineWidth = 3.0f;
+        float textAngle = 0.0f;      // 文字 / 矩形 / 椭圆共用旋转角度（度，绕各自局部矩形中心）
+        // 方形四角独立圆角半径（TL,TR,BR,BL；0=直角，单位与坐标一致）：与截图侧 Annotation 同款
+        std::array<float, 4> cornerRadii{};
         // 水印专用参数
         float watermarkAngle = -30.0f;
         float watermarkOpacity = 0.25f;
@@ -191,6 +202,7 @@ private:
     void buildMaskPatch(PresItem& item);
     void ensureDesktopSnap();
     int nextStepNumber() const;
+    D2D1_SIZE_F textSizeOf(const PresItem& it) const;
     D2D1_RECT_F boundsOfItem(const PresItem& it) const;
     int hitTestItem(POINT localPt) const;
     int hitTextItem(POINT localPt) const;
@@ -204,6 +216,10 @@ private:
     void measureActiveTextBounds(D2D1_RECT_F& outTextRc, D2D1_RECT_F& outOuterRc) const;
     size_t hitTestActiveTextPos(POINT localPt) const;
     D2D1_RECT_F activeTextEditRect() const;
+    // 编辑态旋转：局部矩形中心 / 世界→局部 / 局部→世界（与已提交文字共用 annotation.h 通用几何）
+    D2D1_RECT_F activeTextLocalRect() const;
+    D2D1_POINT_2F activeTextLocalPoint(D2D1_POINT_2F worldPt) const;
+    D2D1_POINT_2F activeTextWorldPoint(D2D1_POINT_2F localPt) const;
 
     void beginDistEdit(int itemIdx, bool inBar);
     void commitDistEdit(bool apply);
@@ -288,6 +304,45 @@ private:
     ComPtr<ID2D1DCRenderTarget> uiRt_;
     ComPtr<ID2D1StrokeStyle> roundStyle_;
     ComPtr<ID2D1StrokeStyle> dashStyle_;
+
+    // 三条悬浮工具条各自复用"内存 DC + 兼容位图"，避免每次重绘都新建/销毁 GDI 对象
+    struct BarSurface {
+        HDC dc = nullptr;
+        HBITMAP bmp = nullptr;
+        HGDIOBJ oldBmp = nullptr;
+        int w = 0;
+        int h = 0;
+    };
+    BarSurface barSurf_;
+    BarSurface subBarSurf_;
+    BarSurface outlineSurf_;
+    HDC acquireBarSurface(BarSurface& surface, HDC refDc, int w, int h);
+
+    // 按颜色复用的纯色画刷（工具条绘制用）。画刷绑在渲染目标上，目标变化时自动作废。
+    struct BrushEntry {
+        D2D1_COLOR_F color{};
+        ComPtr<ID2D1SolidColorBrush> brush;
+    };
+    ID2D1RenderTarget* barBrushOwner_ = nullptr;
+    std::vector<BrushEntry> barBrushCache_;
+    ComPtr<ID2D1SolidColorBrush> barBrushFor(const D2D1_COLOR_F& color);
+
+    // 按参数复用的文字格式（与设备无关，无需随渲染目标重建而清空）
+    struct TextFormatEntry {
+        std::wstring family;
+        std::wstring locale;
+        float size = 0.0f;
+        DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+        DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL;
+        DWRITE_TEXT_ALIGNMENT alignH = DWRITE_TEXT_ALIGNMENT_LEADING;
+        DWRITE_PARAGRAPH_ALIGNMENT alignV = DWRITE_PARAGRAPH_ALIGNMENT_NEAR;
+        ComPtr<IDWriteTextFormat> format;
+    };
+    std::vector<TextFormatEntry> textFormatCache_;
+    ComPtr<IDWriteTextFormat> textFormatFor(const wchar_t* family, DWRITE_FONT_WEIGHT weight,
+                                            DWRITE_FONT_STYLE style, float size, const wchar_t* locale,
+                                            DWRITE_TEXT_ALIGNMENT alignH, DWRITE_PARAGRAPH_ALIGNMENT alignV);
+
     ImageBuffer desktopSnap_;
     ComPtr<ID2D1Bitmap> desktopSnapBmp_;
     ComPtr<ID2D1BitmapBrush> desktopSnapBrush_;
@@ -320,8 +375,15 @@ private:
     uint32_t activeColor_ = 0xEF4444;
     uint32_t laserColor_ = 0xEF4444;
     float laserWidth_ = 6.5f;     // 2..16
-    float activeStrokeW_ = 4.0f;  // 1..20
-    float activeZoom_ = 2.0f;     // 1.5..4.0
+    // 每个标注工具各自记住自己的粗细默认值（索引 = Tool 枚举序号，None..Spotlight 共 18 项，
+    // 前 17 项与截图侧 ToolType 同序）。替换原先所有工具共用的 activeStrokeW_。
+    std::array<float, 18> toolStrokeW_ = [] {
+        std::array<float, 18> a{};
+        a.fill(4.0f);
+        return a;
+    }();
+    float& strokeWFor(Tool t) { return toolStrokeW_[static_cast<int>(t)]; }
+    float activeZoom_ = 2.0f;     // 1.5..8.0
     DistanceUnit activeDistUnit_ = DistanceUnit::Mm;
     int activeDistDecimals_ = 2;
     bool activeDistHasCustom_ = false;
@@ -331,6 +393,14 @@ private:
     int activeAngleDecimals_ = 0;
     bool angleWaitingSecondArm_ = false;
     int angleDragHandle_ = -1;
+    int distDragHandle_ = -1;    // 测量端点拖拽：0=start 1=end；-1=无
+    int cornerDragIdx_ = -1;            // 方形：正在拖的圆角柄（0..3 = TL,TR,BR,BL）；-1=无
+    bool cornerDragShift_ = false;      // 按下时 Shift：true=四角加同一增量
+    std::array<float, 4> cornerDragStartR_{}; // 按下时四角半径快照（相对增量基准）
+    float cornerDragStartProj_ = 0.0f;  // 按下时鼠标在该角对角线上的投影
+    int triAnchorIdx_ = -1;      // 三角形：正在拖的顶点索引（0..n-1）；-1=无
+    int triSegIdx_ = -1;         // 三角形：正在拖的中点柄所在段（0..n-1，含闭合段）；-1=拖顶点
+    bool triSegPendingAdd_ = false; // 中点柄首次移动才插入新顶点
     float spotlightRadius_ = 150.0f; // 70..380 (逻辑值 * dpi_)
     float activeFontSize_ = 26.0f; // 12..120
     std::wstring activeFontFamily_ = L"Microsoft YaHei UI";
@@ -390,6 +460,18 @@ private:
     POINT pendingPressPt_{};
     bool movingItem_ = false;
     bool resizingTextItem_ = false;
+    bool rotatingTextItem_ = false;
+    bool resizingItem_ = false;  // 右下角圆点整体等比缩放（序号/放大镜/遮挡/画笔）
+    // 固定中心 + 初始距离 + 按下时快照：每帧从快照重算，不累积误差
+    D2D1_POINT_2F resizeItemCenter_{};
+    float resizeItemBaseDist_ = 1.0f;
+    PresItem resizeItemSnapshot_;
+    int dragArrowHandle_ = -1;   // 箭头控制点拖拽：0=头 1=尾 2=中；-1=无
+    int lineAnchorIdx_ = -1;     // 直线：正在拖的锚点索引（0=start, 1..n=中间锚点, n+1=end）
+    int lineSegIdx_ = -1;        // 直线：正在拖的中点柄所在段索引（0..n）；-1=拖锚点
+    bool lineSegPendingAdd_ = false; // 中点柄首次移动才插入新锚点，避免按下未动就多点
+    float rotateLastPointer_ = 0.0f;
+    float textEditAngle_ = 0.0f;
     bool itemDragUndoPushed_ = false;
     POINT itemDragLast_{};
     float resizeStartFontSize_ = 26.0f;

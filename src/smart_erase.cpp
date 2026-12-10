@@ -2,6 +2,7 @@
 #include <queue>
 #include <cmath>
 #include <cstdint>
+#include <algorithm>
 
 namespace yg {
 
@@ -180,6 +181,44 @@ bool ringHasTextureOrStructure(const std::vector<FloatRGB>& img, const std::vect
     double meanGrad = gradSum / static_cast<double>(ringCnt);
     double edgeFrac = static_cast<double>(strongEdgeCnt) / static_cast<double>(ringCnt);
     return (meanGrad >= 11.0 || edgeFrac >= 0.055);
+}
+
+// 判定洞边界外紧邻 1~2px 环带是否为近纯色背景：
+// 用中位数 + MAD（对白色文字笔画、抗锯齿、图标边缘等离群点鲁棒），
+// 纯色/平滑渐变返回 true —— 此时调和扩散已一次到位，不应再跑 PatchMatch。
+bool ringIsFlatColor(const std::vector<FloatRGB>& img, const std::vector<uint8_t>& hole, int w, int h) {
+    if (w < 6 || h < 6) return false;
+    std::vector<FloatRGB> ring;
+    ring.reserve(static_cast<size_t>(w) * 4);
+    for (int y = 2; y < h - 2; ++y) {
+        for (int x = 2; x < w - 2; ++x) {
+            if (hole[static_cast<size_t>(y) * w + x]) continue;
+            bool isNear = false;
+            for (int dy = -2; dy <= 2 && !isNear; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    if (dx * dx + dy * dy > 4) continue;
+                    if (hole[static_cast<size_t>(y + dy) * w + (x + dx)]) { isNear = true; break; }
+                }
+            }
+            if (isNear) ring.push_back(img[static_cast<size_t>(y) * w + x]);
+        }
+    }
+    if (ring.size() < 16) return false;
+
+    auto medianOf = [](std::vector<float> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    std::vector<float> rs, gs, bs;
+    rs.reserve(ring.size()); gs.reserve(ring.size()); bs.reserve(ring.size());
+    for (const auto& c : ring) { rs.push_back(c.r); gs.push_back(c.g); bs.push_back(c.b); }
+    const FloatRGB med{ medianOf(rs), medianOf(gs), medianOf(bs) };
+    std::vector<float> dev;
+    dev.reserve(ring.size());
+    for (const auto& c : ring) {
+        dev.push_back(std::max({ std::fabs(c.r - med.r), std::fabs(c.g - med.g), std::fabs(c.b - med.b) }));
+    }
+    return medianOf(dev) <= 12.0f;
 }
 
 // 第 2 阶段：单尺度 PatchMatch + EM 块投票重建（7x7 块，仅从完全非洞合法源采样）
@@ -517,8 +556,10 @@ bool solveSmartEraseCore(const ImageBuffer& fullImg, const RECT& maskBox,
     // 第 1 阶段：调和扩散（纯色/渐变背景一次到位）
     harmonicDiffuse(workImg, workHole, ww, wh, 32);
 
-    // 第 2 阶段：若周边存在线条/纹理/照片结构，自动启用多尺度 PatchMatch 纹理重建
-    if (ringHasTextureOrStructure(workImg, workHole, ww, wh)) {
+    // 第 2 阶段：纯色/近纯色背景调和扩散已一次到位，跳过 PatchMatch（否则会把洞外白/浅色块灌进洞）；
+    // 仅当背景非纯色且周边存在线条/纹理/照片结构时，才启用多尺度 PatchMatch 纹理重建
+    if (!ringIsFlatColor(workImg, workHole, ww, wh) &&
+        ringHasTextureOrStructure(workImg, workHole, ww, wh)) {
         uint32_t rng = 0x9E3779B9u ^ static_cast<uint32_t>(ww * 73856093u ^ wh * 19349663u ^ holeCount);
         if (std::min(ww, wh) >= 64) {
             std::vector<FloatRGB> lvl1;

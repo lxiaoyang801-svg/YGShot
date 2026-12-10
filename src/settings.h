@@ -47,6 +47,39 @@ struct AppSettings {
     HotkeySpec hkCapture{ MOD_CONTROL, '1', 0, 0 };
     HotkeySpec hkCanvas{ MOD_CONTROL, '2', 0, 0 };
     HotkeySpec hkCanvasPass{ 0, VK_TAB, 0, 0 }; // 演示画布开启时的鼠标穿透快捷键（默认 Tab）
+    HotkeySpec hkRecord{ MOD_CONTROL, '3', 0, 0 }; // 屏幕录制快捷键（默认 Ctrl+3）
+    HotkeySpec hkZoomMark{ MOD_ALT, 'Z', 0, 0 }; // 录制中快捷打点运镜快捷键（默认 Alt+Z）
+
+    // 屏幕录制偏好（严格对齐录制设置面板）
+    int recResolution = 0;   // 0=原始尺寸, 1=1080p, 2=720p
+    int recFps = 30;         // 24 / 30 / 60
+    int recEncoder = 0;      // 0=H.264(硬件), 1=H.264(软件)
+    int recQuality = 80;     // 10..100 (%)
+    int recCaptureApi = 0;   // 0=DXGI(推荐), 1=WGC, 2=GDI
+    int gifResolution = 0;   // 0=原始尺寸, 1=720p, 2=480p
+    int gifFps = 10;         // 10 / 15 / 20
+    int recFormat = 0;       // 0=MP4, 1=GIF
+    bool recSysAudio = true;
+    bool recMicAudio = true;
+    bool recCamera = false;
+    std::wstring recSysDeviceId; // 空=系统默认输出设备（回环采集系统声音）
+    std::wstring recMicDeviceId; // 空=系统默认麦克风
+    std::wstring recCamDeviceId; // 空=默认首台
+    int recCamStyle = 0;         // 0=矩形, 1=圆形, 2=方形
+    bool recCamMirror = true;    // 摄像头画中画左右镜像
+    int recCamPos = 4;           // 摄像头 8 方位吸附 (0=左上..4=右下..7=左中)
+    int recCamSizePct = 22;      // 摄像头画中画占比 (12..36%)
+    bool recCamAutoAvoid = true; // 运镜放大时轻微收缩避让
+    bool recWindowFollow = false;// 窗口跟随（WGC 单窗口纯净捕获开关）
+    bool recBarInCapture = false;// 录制时是否让工具条等自身 UI 进入画面（false=不入镜，默认）
+    std::wstring recSaveDir;     // 空=默认 <exeDir>\Recordings
+    int zoomEasing = 0;            // 剪辑运镜：缓动曲线 (0=三次平滑, 1=五次电影, 2=弹簧)
+    bool zoomSmoothConnect = true; // 剪辑运镜：相邻镜头直连平移平滑衔接
+    int zoomFollowSmooth = 50;     // 剪辑运镜：跟随鼠标平滑阻尼 (0..100%)
+    int zoomMotionBlur = 20;       // 剪辑运镜：运镜运动模糊强度 (0..100%)
+    bool editorClickRipples = false; // 剪辑叠加：点击波纹（默认关闭以保留零剪辑秒保存快路径）
+    bool editorKeyOsd = false;       // 剪辑叠加：快捷键 OSD 提示
+
     std::vector<std::wstring> customGroups; // 收藏夹顶部自定义分组
 };
 
@@ -74,10 +107,31 @@ std::wstring formatHotkey(const HotkeySpec& hk);    // 界面本地化展示
 std::wstring formatHotkeyIni(const HotkeySpec& hk); // INI 稳定英文存储
 bool parseHotkey(const std::wstring& text, HotkeySpec& out);
 
+// 快捷键冲突体检（返回 0=无冲突 / 1=与本软件其他快捷键重复 / 2=已被系统或其他程序占用）
+// 说明：录制中的运镜打点热键走的是低级键盘钩子而不是 RegisterHotKey，所以即使这个组合
+// 被别的程序注册了，我们依然收得到 —— 但对方也会同时响应（双触发）。这里用「注册-立即
+// 注销」的试探方式把这种隐患提前告诉用户，避免录制完才发现别人的窗口也弹出来了。
+// 探测对纯修饰键、多键组合、鼠标组合无效（系统不支持），这类只做软件内查重。
+// self：跳过"自己这一项"（传入 s 中对应字段的地址；若 hk 是拷贝值，函数无法靠引用判断）。
+int hotkeyConflictKind(const AppSettings& s, const HotkeySpec& hk, const HotkeySpec* self = nullptr);
+
+// 快捷键「系统保留 / 通用常用键」分类（参考 SnowAir WinSettingHotkeys.cpp 的 system/common 列表）
+// 返回 0=无 / 1=通用常用键（橙色提醒，允许保存） / 2=系统保留（红色禁用，禁止保存）
+int hotkeyReservedClass(const HotkeySpec& hk);
+
+// 只做系统级探测：这个组合是否已被「别的程序」注册（不查软件内重复）。
+// 钩子专属组合系统无法注册，一律返回 false。
+bool hotkeyTakenByOtherApp(const HotkeySpec& hk);
+
 // 默认快捷键
 inline HotkeySpec defaultCaptureHotkey()    { return HotkeySpec{ MOD_CONTROL, '1', 0, 0 }; }
 inline HotkeySpec defaultCanvasHotkey()     { return HotkeySpec{ MOD_CONTROL, '2', 0, 0 }; }
 inline HotkeySpec defaultCanvasPassHotkey() { return HotkeySpec{ 0, VK_TAB, 0, 0 }; }
+inline HotkeySpec defaultRecordHotkey()     { return HotkeySpec{ MOD_CONTROL, '3', 0, 0 }; }
+inline HotkeySpec defaultZoomMarkHotkey()   { return HotkeySpec{ MOD_ALT, 'Z', 0, 0 }; }
+
+// 获取默认录制保存目录（<exeDir>\Recordings）
+std::wstring getDefaultRecordSaveDir();
 
 // 轻量低级键鼠钩子热键匹配器（用于 RegisterHotKey 不支持的纯修饰键、多非修饰键及鼠标左/右键组合）
 struct HotkeyHookMatcher {

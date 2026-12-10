@@ -430,8 +430,10 @@ struct SettingsWinState {
     bool autoStart = false;
     bool capHkOk = true;
     bool canHkOk = true;
+    bool recHkOk = true;
 
-    int recordingSlot = -1; // -1=无, 0=截图, 1=画布, 2=画布穿透
+    int recordingSlot = -1; // -1=无, 0=截图, 1=画布, 2=画布穿透, 3=屏幕录制
+    int rejectedSlot = -1;  // 上次因「系统保留键」被拒绝录入的行，用于持续显示红字
     HotkeySpec recPeak{};
     bool recCommitPending = false;
     bool recSuppressNextRUp = false;
@@ -502,6 +504,10 @@ struct SettingsWinState {
     bool hoverSearchClear = false;
     bool hoverAboutGithub = false;
 
+    // 关于页 QQ 群二维码：从 EXE 内嵌 PNG 资源解码一次并缓存 D2D 位图（窗口重建时释放）
+    ComPtr<ID2D1Bitmap> qqBmp;
+    bool qqLoadTried = false;
+
     uint64_t copyToastId = 0;
     uint64_t pendingPreviewId = 0;
     PreviewPopup preview;
@@ -527,6 +533,8 @@ struct SettingsWinState {
     D2D1_RECT_F rcHkCanReset{};
     D2D1_RECT_F rcHkPassBox{};
     D2D1_RECT_F rcHkPassReset{};
+    D2D1_RECT_F rcHkRecBox{};
+    D2D1_RECT_F rcHkRecReset{};
     D2D1_RECT_F rcHkResetAll{};
     D2D1_RECT_F rcGroupBar{};
     std::vector<GroupPill> groupPills;
@@ -681,6 +689,7 @@ void beginRecording(SettingsWinState* st, int slot) {
     if (!st) return;
     if (st->recordingSlot >= 0) cancelRecording(st);
     st->recordingSlot = slot;
+    st->rejectedSlot = -1;
     st->recPeak = {};
     st->recCommitPending = false;
     st->recSuppressNextRUp = false;
@@ -697,18 +706,33 @@ void commitRecording(SettingsWinState* st, const HotkeySpec& picked) {
         cancelRecording(st);
         return;
     }
+    // 系统保留键：不写入、不保存，只留红字提示（值保持原样）
+    if (hotkeyReservedClass(hk) == 2) {
+        st->rejectedSlot = st->recordingSlot;
+        cancelRecording(st);
+        return;
+    }
+    st->rejectedSlot = -1;
     if (st->recordingSlot == 0) {
         if (st->settings.hkCanvas == hk) st->settings.hkCanvas = {};
         if (st->settings.hkCanvasPass == hk) st->settings.hkCanvasPass = {};
+        if (st->settings.hkRecord == hk) st->settings.hkRecord = {};
         st->settings.hkCapture = hk;
     } else if (st->recordingSlot == 1) {
         if (st->settings.hkCapture == hk) st->settings.hkCapture = {};
         if (st->settings.hkCanvasPass == hk) st->settings.hkCanvasPass = {};
+        if (st->settings.hkRecord == hk) st->settings.hkRecord = {};
         st->settings.hkCanvas = hk;
+    } else if (st->recordingSlot == 2) {
+        if (st->settings.hkCapture == hk) st->settings.hkCapture = {};
+        if (st->settings.hkCanvas == hk) st->settings.hkCanvas = {};
+        if (st->settings.hkRecord == hk) st->settings.hkRecord = {};
+        st->settings.hkCanvasPass = hk;
     } else {
         if (st->settings.hkCapture == hk) st->settings.hkCapture = {};
         if (st->settings.hkCanvas == hk) st->settings.hkCanvas = {};
-        st->settings.hkCanvasPass = hk;
+        if (st->settings.hkCanvasPass == hk) st->settings.hkCanvasPass = {};
+        st->settings.hkRecord = hk;
     }
     cancelRecording(st);
     applyAndSaveSettings(st);
@@ -729,9 +753,10 @@ void cancelRecording(SettingsWinState* st) {
 
 void applyAndSaveSettings(SettingsWinState* st) {
     if (!st) return;
+    st->rejectedSlot = -1; // 任何一次成功保存都清掉「系统保留键被拒」的红字
     saveAppSettings(st->settings);
     if (st->cb.onApplySettings) {
-        st->cb.onApplySettings(st->settings, st->capHkOk, st->canHkOk);
+        st->cb.onApplySettings(st->settings, st->capHkOk, st->canHkOk, st->recHkOk);
     }
 }
 
@@ -1043,6 +1068,12 @@ void computeLayout(SettingsWinState* st) {
                                        innerR - 14.0f * d, y + (rowH + ctlH) * 0.5f);
         st->rcHkCanBox = D2D1::RectF(st->rcHkCanReset.left - 8.0f * d - boxW, y + (rowH - ctlH) * 0.5f,
                                      st->rcHkCanReset.left - 8.0f * d, y + (rowH + ctlH) * 0.5f);
+
+        y += rowH + 10.0f * d;
+        st->rcHkRecReset = D2D1::RectF(innerR - 14.0f * d - rstW, y + (rowH - ctlH) * 0.5f,
+                                       innerR - 14.0f * d, y + (rowH + ctlH) * 0.5f);
+        st->rcHkRecBox = D2D1::RectF(st->rcHkRecReset.left - 8.0f * d - boxW, y + (rowH - ctlH) * 0.5f,
+                                     st->rcHkRecReset.left - 8.0f * d, y + (rowH + ctlH) * 0.5f);
 
         y += rowH + 10.0f * d;
         st->rcHkPassReset = D2D1::RectF(innerR - 14.0f * d - rstW, y + (rowH - ctlH) * 0.5f,
@@ -1400,7 +1431,7 @@ void renderSettingsWindow(SettingsWinState* st) {
                      sel ? kColTextPrimary : kColTextSecond);
     }
 
-    drawTextFast(st, st->fmtSmall.Get(), L"v1.2",
+    drawTextFast(st, st->fmtSmall.Get(), L"v1.3",
                  D2D1::RectF(16.0f * d, st->winH - 28.0f * d, 150.0f * d, st->winH - 10.0f * d), kColTextMuted);
 
     // 3. 右侧白底卡片容器
@@ -1566,10 +1597,18 @@ void renderSettingsWindow(SettingsWinState* st) {
                                      setBrush(st, kColBorder), 1.0f * d);
             drawTextFast(st, st->fmtHead.Get(), title,
                          D2D1::RectF(innerL + 14.0f * d, y + 10.0f * d, rcBox.left - 74.0f * d, y + 30.0f * d), kColTextPrimary);
-            drawTextFast(st, st->fmtSmall.Get(), desc,
-                         D2D1::RectF(innerL + 14.0f * d, y + 34.0f * d, rcBox.left - 10.0f * d, y + 52.0f * d), kColTextSecond);
+            // 系统保留 / 通用常用键：行内替换描述为对应提示并变色（橙 0xD97706 / 红 kColDanger）
+            const int cls = (st->rejectedSlot == slot) ? 2 : hotkeyReservedClass(hk);
+            const wchar_t* descTxt = (cls == 2) ? tr(StrId::HkReserved)
+                                   : (cls == 1) ? tr(StrId::HkCommonWarn)
+                                                : desc;
+            const uint32_t descCol = (cls == 2) ? kColDanger
+                                   : (cls == 1) ? 0xD97706u
+                                                : kColTextSecond;
+            drawTextFast(st, st->fmtSmall.Get(), descTxt,
+                         D2D1::RectF(innerL + 14.0f * d, y + 34.0f * d, rcBox.left - 10.0f * d, y + 52.0f * d), descCol);
 
-            if (!hk.empty() && st->recordingSlot != slot) {
+            if (cls == 0 && !hk.empty() && st->recordingSlot != slot) {
                 uint32_t stCol = ok ? kColSuccess : kColDanger;
                 float dx = rcBox.left - 62.0f * d, dy = y + 20.0f * d;
                 rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dx, dy), 3.2f * d, 3.2f * d), setBrush(st, stCol));
@@ -1611,10 +1650,13 @@ void renderSettingsWindow(SettingsWinState* st) {
         drawHkRow(1, y, rowH, tr(StrId::OptHkCanvas), tr(StrId::OptHkCanvasDesc),
                   st->settings.hkCanvas, st->canHkOk, st->rcHkCanBox, st->rcHkCanReset);
         y += rowH + 10.0f * d;
+        drawHkRow(3, y, rowH, tr(StrId::OptHkRecord), tr(StrId::OptHkRecordDesc),
+                  st->settings.hkRecord, st->recHkOk, st->rcHkRecBox, st->rcHkRecReset);
+        y += rowH + 10.0f * d;
         drawHkRow(2, y, rowH, tr(StrId::OptHkCanvasPass), tr(StrId::OptHkCanvasPassDesc),
                   st->settings.hkCanvasPass, true, st->rcHkPassBox, st->rcHkPassReset);
 
-        bool hovAll = (st->hoverHotkey == 6);
+        bool hovAll = (st->hoverHotkey == 8);
         rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcHkResetAll, 6.0f * d, 6.0f * d),
                                  setBrush(st, hovAll ? 0xF1F5F9 : 0xFFFFFF));
         rt->DrawRoundedRectangle(D2D1::RoundedRect(st->rcHkResetAll, 6.0f * d, 6.0f * d), setBrush(st, 0xCBD5E1), 1.0f * d);
@@ -1964,14 +2006,14 @@ void renderSettingsWindow(SettingsWinState* st) {
                      D2D1::RectF(innerL, innerT, innerR, innerT + 24.0f * d), kColTextPrimary);
 
         float cardTop = innerT + 38.0f * d;
-        float cardH = 166.0f * d;
+        float cardH = 172.0f * d;
         D2D1_RECT_F infoCard = D2D1::RectF(innerL, cardTop, innerR, cardTop + cardH);
         rt->FillRoundedRectangle(D2D1::RoundedRect(infoCard, 11.0f * d, 11.0f * d), setBrush(st, 0xFAFBFC));
         rt->DrawRoundedRectangle(D2D1::RoundedRect(infoCard, 11.0f * d, 11.0f * d), setBrush(st, kColBorder), 1.0f * d);
 
         // 左侧品牌大图标（60×60 蓝白圆角取景框，与主图标视觉完全一致）
         float ix = infoCard.left + 24.0f * d;
-        float iy = infoCard.top + 28.0f * d;
+        float iy = infoCard.top + 26.0f * d;
         float isz = 60.0f * d;
         rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(ix, iy, ix + isz, iy + isz), 14.0f * d, 14.0f * d),
                                  setBrush(st, kColAccent));
@@ -1987,25 +2029,49 @@ void renderSettingsWindow(SettingsWinState* st) {
         rt->DrawLine(D2D1::Point2F(ix + isz - ip, iy + isz - ip), D2D1::Point2F(ix + isz - ip, iy + isz - ip - iseg), whiteBr, istroke);
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ix + isz * 0.5f, iy + isz * 0.5f), 4.0f * d, 4.0f * d), whiteBr);
 
-        // 右侧产品信息与标语
-        float tx = ix + isz + 22.0f * d;
-        float trR = infoCard.right - 22.0f * d;
-        drawTextFast(st, st->fmtTitle.Get(), L"YGShot 1.2",
-                     D2D1::RectF(tx, iy + 2.0f * d, trR, iy + 28.0f * d), kColTextPrimary);
-        drawTextFast(st, st->fmtHead.Get(), L"最牛逼的截图画布工具",
-                     D2D1::RectF(tx, iy + 34.0f * d, trR, iy + 58.0f * d), kColAccent);
-
-        // 对比简介（支持自动换行，避免窄窗口截断）
-        const wchar_t* descText = L"相比SnipLite增加更多功能，相比SnowAir我们更快更稳定！";
-        ComPtr<IDWriteTextFormat> wrapFmt;
-        if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                     13.0f * d, L"zh-CN", &wrapFmt))) {
-            wrapFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            rt->DrawTextW(descText, static_cast<UINT32>(wcslen(descText)), wrapFmt.Get(),
-                          D2D1::RectF(tx, iy + 68.0f * d, trR, infoCard.bottom - 14.0f * d),
-                          setBrush(st, kColTextSecond));
+        // 右侧 QQ 群二维码（EXE 内嵌资源，解码一次后缓存）
+        constexpr float kQrSize = 100.0f;
+        float qrTop = infoCard.top + 26.0f * d;
+        float qrRight = infoCard.right - 24.0f * d;
+        float qrLeft = qrRight - kQrSize * d;
+        D2D1_RECT_F qrRect = D2D1::RectF(qrLeft, qrTop, qrRight, qrTop + kQrSize * d);
+        if (!st->qqLoadTried) {
+            st->qqLoadTried = true;
+            ImageBuffer qrImg;
+            if (loadImageFromPngResource(200 /*IDR_QQ_GROUP_PNG，见 res/app.rc*/, qrImg) && !qrImg.empty()) {
+                // WIC 输出为直通 Alpha，D2D 位图要求预乘：原地预乘一次，边缘过渡才自然
+                for (size_t i = 0; i + 3 < qrImg.pixels.size(); i += 4) {
+                    const uint32_t a = qrImg.pixels[i + 3];
+                    if (a == 255) continue;
+                    qrImg.pixels[i + 0] = static_cast<uint8_t>(qrImg.pixels[i + 0] * a / 255);
+                    qrImg.pixels[i + 1] = static_cast<uint8_t>(qrImg.pixels[i + 1] * a / 255);
+                    qrImg.pixels[i + 2] = static_cast<uint8_t>(qrImg.pixels[i + 2] * a / 255);
+                }
+                D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                rt->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(qrImg.width), static_cast<UINT32>(qrImg.height)),
+                                 qrImg.pixels.data(), static_cast<UINT32>(qrImg.width * 4), bp,
+                                 st->qqBmp.ReleaseAndGetAddressOf());
+            }
         }
+        if (st->qqBmp) {
+            rt->DrawBitmap(st->qqBmp.Get(), qrRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
+        } else {
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(qrRect, 6.0f * d, 6.0f * d), setBrush(st, kColBorder), 1.0f * d);
+        }
+        drawTextFast(st, st->fmtSmall.Get(), L"扫码加入 QQ 交流群",
+                     D2D1::RectF(qrLeft - 24.0f * d, qrRect.bottom + 4.0f * d, qrRight + 24.0f * d, qrRect.bottom + 20.0f * d),
+                     kColTextSecond, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        // 中间产品信息与标语
+        float tx = ix + isz + 22.0f * d;
+        float trR = qrLeft - 22.0f * d;
+        drawTextFast(st, st->fmtTitle.Get(), L"YGShot 1.3",
+                     D2D1::RectF(tx, iy + 2.0f * d, std::max(tx + 40.0f * d, trR), iy + 28.0f * d), kColTextPrimary);
+        drawTextFast(st, st->fmtHead.Get(), L"最牛逼的截图录屏画布工具",
+                     D2D1::RectF(tx, iy + 34.0f * d, std::max(tx + 40.0f * d, trR), iy + 58.0f * d), kColAccent);
+        drawTextFast(st, st->fmtSmall.Get(), L"免费、简洁、高效、极速",
+                     D2D1::RectF(tx, iy + 62.0f * d, std::max(tx + 40.0f * d, trR), iy + 82.0f * d), kColTextSecond);
 
         // 底部 GitHub 仓库按钮（点击默认浏览器打开）
         bool hovGh = st->hoverAboutGithub;
@@ -2019,6 +2085,8 @@ void renderSettingsWindow(SettingsWinState* st) {
 
     if (rt->EndDraw() == D2DERR_RECREATE_TARGET) {
         st->thumbCache.clear();
+        st->qqBmp.Reset();
+        st->qqLoadTried = false;
         st->dynBrush.Reset();
         st->rt.Reset();
     }
@@ -2692,7 +2760,9 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (ptInF(pt, st->rcHkCanReset)) st->hoverHotkey = 3;
                 else if (ptInF(pt, st->rcHkPassBox)) st->hoverHotkey = 4;
                 else if (ptInF(pt, st->rcHkPassReset)) st->hoverHotkey = 5;
-                else if (ptInF(pt, st->rcHkResetAll)) st->hoverHotkey = 6;
+                else if (ptInF(pt, st->rcHkRecBox)) st->hoverHotkey = 6;
+                else if (ptInF(pt, st->rcHkRecReset)) st->hoverHotkey = 7;
+                else if (ptInF(pt, st->rcHkResetAll)) st->hoverHotkey = 8;
             } else if (st->page == SettingsPage::Collection) {
                 for (int i = 0; i < static_cast<int>(st->groupPills.size()); ++i) {
                     if (ptInF(pt, st->groupPills[i].rc)) { st->hoverGroupPill = i; break; }
@@ -2806,9 +2876,11 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_APP_REC_CLEAR:
         if (st && st->recordingSlot >= 0) {
+            st->rejectedSlot = -1;
             if (st->recordingSlot == 0) st->settings.hkCapture = {};
             else if (st->recordingSlot == 1) st->settings.hkCanvas = {};
-            else st->settings.hkCanvasPass = {};
+            else if (st->recordingSlot == 2) st->settings.hkCanvasPass = {};
+            else st->settings.hkRecord = {};
             cancelRecording(st);
             applyAndSaveSettings(st);
             repaintNow(st);
@@ -3025,11 +3097,17 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     repaintNow(st);
                     return 0;
                 }
+                if (ptInF(pt, st->rcHkRecBox)) {
+                    beginRecording(st, 3);
+                    repaintNow(st);
+                    return 0;
+                }
                 if (ptInF(pt, st->rcHkCapReset)) {
                     cancelRecording(st);
                     st->settings.hkCapture = defaultCaptureHotkey();
                     if (st->settings.hkCanvas == st->settings.hkCapture) st->settings.hkCanvas = {};
                     if (st->settings.hkCanvasPass == st->settings.hkCapture) st->settings.hkCanvasPass = {};
+                    if (st->settings.hkRecord == st->settings.hkCapture) st->settings.hkRecord = {};
                     applyAndSaveSettings(st);
                     repaintNow(st);
                     return 0;
@@ -3039,6 +3117,7 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     st->settings.hkCanvas = defaultCanvasHotkey();
                     if (st->settings.hkCapture == st->settings.hkCanvas) st->settings.hkCapture = {};
                     if (st->settings.hkCanvasPass == st->settings.hkCanvas) st->settings.hkCanvasPass = {};
+                    if (st->settings.hkRecord == st->settings.hkCanvas) st->settings.hkRecord = {};
                     applyAndSaveSettings(st);
                     repaintNow(st);
                     return 0;
@@ -3048,6 +3127,17 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     st->settings.hkCanvasPass = defaultCanvasPassHotkey();
                     if (st->settings.hkCapture == st->settings.hkCanvasPass) st->settings.hkCapture = {};
                     if (st->settings.hkCanvas == st->settings.hkCanvasPass) st->settings.hkCanvas = {};
+                    if (st->settings.hkRecord == st->settings.hkCanvasPass) st->settings.hkRecord = {};
+                    applyAndSaveSettings(st);
+                    repaintNow(st);
+                    return 0;
+                }
+                if (ptInF(pt, st->rcHkRecReset)) {
+                    cancelRecording(st);
+                    st->settings.hkRecord = defaultRecordHotkey();
+                    if (st->settings.hkCapture == st->settings.hkRecord) st->settings.hkCapture = {};
+                    if (st->settings.hkCanvas == st->settings.hkRecord) st->settings.hkCanvas = {};
+                    if (st->settings.hkCanvasPass == st->settings.hkRecord) st->settings.hkCanvasPass = {};
                     applyAndSaveSettings(st);
                     repaintNow(st);
                     return 0;
@@ -3057,6 +3147,7 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     st->settings.hkCapture = defaultCaptureHotkey();
                     st->settings.hkCanvas = defaultCanvasHotkey();
                     st->settings.hkCanvasPass = defaultCanvasPassHotkey();
+                    st->settings.hkRecord = defaultRecordHotkey();
                     applyAndSaveSettings(st);
                     repaintNow(st);
                     return 0;
@@ -3249,7 +3340,8 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if ((vk == VK_DELETE || vk == VK_BACK) && st->recPeak.empty()) {
                     if (st->recordingSlot == 0) st->settings.hkCapture = {};
                     else if (st->recordingSlot == 1) st->settings.hkCanvas = {};
-                    else st->settings.hkCanvasPass = {};
+                    else if (st->recordingSlot == 2) st->settings.hkCanvasPass = {};
+                    else st->settings.hkRecord = {};
                     cancelRecording(st);
                     applyAndSaveSettings(st);
                     repaintNow(st);
@@ -3330,12 +3422,13 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 void showSettingsWindow(HINSTANCE hInst, HWND owner, SettingsPage initialPage,
-                        const AppSettings& currentSettings, bool capHkOk, bool canHkOk,
+                        const AppSettings& currentSettings, bool capHkOk, bool canHkOk, bool recHkOk,
                         SettingsWindowCallbacks cb) {
     if (gSettingsWin && gSettingsWin->hwnd && IsWindow(gSettingsWin->hwnd)) {
         gSettingsWin->settings = currentSettings;
         gSettingsWin->capHkOk = capHkOk;
         gSettingsWin->canHkOk = canHkOk;
+        gSettingsWin->recHkOk = recHkOk;
         gSettingsWin->cb = std::move(cb);
         switchPage(gSettingsWin, initialPage);
         ShowWindow(gSettingsWin->hwnd, IsIconic(gSettingsWin->hwnd) ? SW_RESTORE : SW_SHOW);
@@ -3373,6 +3466,7 @@ void showSettingsWindow(HINSTANCE hInst, HWND owner, SettingsPage initialPage,
     st->autoStart = isAutoStartEnabled();
     st->capHkOk = capHkOk;
     st->canHkOk = canHkOk;
+    st->recHkOk = recHkOk;
     st->cb = std::move(cb);
     gSettingsWin = st;
 

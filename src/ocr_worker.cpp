@@ -324,6 +324,11 @@ std::wstring OcrClient::pipeName() const {
 }
 
 bool OcrClient::ensureWorkerRunning(std::wstring& outErr) {
+    // 串行化「拉起 Worker」：多个识别线程同时命中未就绪状态时只允许一个 CreateProcess，
+    // 避免连点 OCR 拉起两个 Worker 各占一份模型内存（另一个要空转 30 秒才退出）。
+    static std::mutex spawnMu;
+    std::lock_guard<std::mutex> spawnLock(spawnMu);
+
     std::wstring pipe = pipeName();
     if (WaitNamedPipeW(pipe.c_str(), 120)) return true;
 

@@ -22,20 +22,13 @@ float distPointToSegment(D2D1_POINT_2F p, D2D1_POINT_2F a, D2D1_POINT_2F b) {
     return std::hypot(p.x - px, p.y - py);
 }
 
-D2D1_RECT_F makeNormRectF(D2D1_POINT_2F a, D2D1_POINT_2F b) {
-    return D2D1::RectF(std::min(a.x, b.x), std::min(a.y, b.y),
-                       std::max(a.x, b.x), std::max(a.y, b.y));
-}
-
 D2D1_SIZE_F measureTextBounds(const std::wstring& text, float fontSize, bool bold, bool italic,
                               const std::wstring& fontFamily) {
     if (text.empty() || !gfx().init()) return D2D1::SizeF(40.0f, fontSize * 1.4f);
-    auto layout = AnnotationDocument::createTextLayout(text, fontSize, bold, italic, fontFamily);
-    if (!layout) return D2D1::SizeF(80.0f, fontSize * 1.4f);
-    DWRITE_TEXT_METRICS tm{};
-    layout->GetMetrics(&tm);
-    return D2D1::SizeF(std::max(24.0f, tm.widthIncludingTrailingWhitespace + 8.0f),
-                       std::max(fontSize * 1.3f, tm.height + 6.0f));
+    const D2D1_SIZE_F raw = AnnotationDocument::textMetricsFor(text, fontSize, bold, italic, fontFamily);
+    if (raw.width < 0.0f) return D2D1::SizeF(80.0f, fontSize * 1.4f);
+    return D2D1::SizeF(std::max(24.0f, raw.width + 8.0f),
+                       std::max(fontSize * 1.3f, raw.height + 6.0f));
 }
 
 // 轻量 2-pass BoxBlur（3次迭代近似高斯模糊），直接操作局部 BGRA 图像块
@@ -224,7 +217,7 @@ void strokePatchAlongPoints(ID2D1RenderTarget* rt, const ImageBuffer& patch,
 }
 
 void drawMosaicRect(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
-                    const D2D1_RECT_F& worldRc, float strokeWidth, D2D1_POINT_2F off) {
+                    const D2D1_RECT_F& worldRc, float strength, D2D1_POINT_2F off) {
     RECT rc{
         std::clamp<int>(static_cast<int>(worldRc.left), 0, fullImg.width),
         std::clamp<int>(static_cast<int>(worldRc.top), 0, fullImg.height),
@@ -233,7 +226,7 @@ void drawMosaicRect(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
     };
     if (rectW(rc) <= 0 || rectH(rc) <= 0) return;
 
-    const int block = std::clamp<int>(static_cast<int>(strokeWidth * 2.0f + 4.0f), 6, 44);
+    const int block = std::clamp<int>(static_cast<int>(strength * 2.0f + 4.0f), 6, 44);
     ImageBuffer patch = buildWorldAlignedMosaicPatch(fullImg, rc, block);
     if (patch.empty()) return;
 
@@ -250,7 +243,8 @@ void drawMosaicRect(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
 }
 
 void drawMosaicStroke(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
-                      const std::vector<D2D1_POINT_2F>& points, float strokeWidth, D2D1_POINT_2F off) {
+                      const std::vector<D2D1_POINT_2F>& points, float strokeWidth, float strength,
+                      D2D1_POINT_2F off) {
     if (fullImg.empty() || points.empty()) return;
     const float brushDiam = maskBrushDiameter(strokeWidth);
     const float rad = brushDiam * 0.5f + 2.0f;
@@ -265,14 +259,14 @@ void drawMosaicStroke(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
         std::clamp<int>(static_cast<int>(std::ceil(x1 + rad)), 0, fullImg.width),
         std::clamp<int>(static_cast<int>(std::ceil(y1 + rad)), 0, fullImg.height),
     };
-    const int block = std::clamp<int>(static_cast<int>(strokeWidth * 2.0f + 4.0f), 6, 44);
+    const int block = std::clamp<int>(static_cast<int>(strength * 2.0f + 4.0f), 6, 44);
     ImageBuffer patch = buildWorldAlignedMosaicPatch(fullImg, rc, block);
     strokePatchAlongPoints(rt, patch, static_cast<float>(rc.left), static_cast<float>(rc.top),
                            1.0f, 1.0f, points, brushDiam, off);
 }
 
 void drawBlurRect(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
-                  const D2D1_RECT_F& worldRc, float strokeWidth, D2D1_POINT_2F off) {
+                  const D2D1_RECT_F& worldRc, float strength, D2D1_POINT_2F off) {
     RECT rc{
         std::clamp<int>(static_cast<int>(worldRc.left), 0, fullImg.width),
         std::clamp<int>(static_cast<int>(worldRc.top), 0, fullImg.height),
@@ -284,7 +278,7 @@ void drawBlurRect(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
     ImageBuffer patch = cropImage(fullImg, rc);
     if (patch.empty()) return;
 
-    const int radius = std::clamp<int>(static_cast<int>(strokeWidth * 1.4f + 3.0f), 4, 30);
+    const int radius = std::clamp<int>(static_cast<int>(strength * 1.4f + 3.0f), 4, 30);
     if (patch.width >= 64 && patch.height >= 64) {
         patch = downsampleHalfBGRA(patch);
         boxBlurBGRA(patch.pixels, patch.width, patch.height, std::max(2, radius / 2));
@@ -305,10 +299,11 @@ void drawBlurRect(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
 }
 
 void drawBlurStroke(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
-                    const std::vector<D2D1_POINT_2F>& points, float strokeWidth, D2D1_POINT_2F off) {
+                    const std::vector<D2D1_POINT_2F>& points, float strokeWidth, float strength,
+                    D2D1_POINT_2F off) {
     if (fullImg.empty() || points.empty()) return;
     const float brushDiam = maskBrushDiameter(strokeWidth);
-    const int radius = std::clamp<int>(static_cast<int>(strokeWidth * 1.4f + 3.0f), 4, 30);
+    const int radius = std::clamp<int>(static_cast<int>(strength * 1.4f + 3.0f), 4, 30);
     const float pad = brushDiam * 0.5f + static_cast<float>(radius) + 2.0f;
 
     float x0 = points[0].x, x1 = x0, y0 = points[0].y, y1 = y0;
@@ -349,7 +344,7 @@ void drawMagnifierCircle(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
     const float cx = (start.x + end.x) * 0.5f;
     const float cy = (start.y + end.y) * 0.5f;
     const float r = std::max(18.0f, std::max(std::abs(end.x - start.x), std::abs(end.y - start.y)) * 0.5f);
-    const float z = std::clamp(zoom, 1.5f, 4.0f);
+    const float z = std::clamp(zoom, kMinZoom, kMaxZoom);
     const float dcx = cx + off.x;
     const float dcy = cy + off.y;
 
@@ -414,7 +409,7 @@ void drawMagnifierRect(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
     const float cy = (norm.top + norm.bottom) * 0.5f;
     const float hw = std::max(16.0f, (norm.right - norm.left) * 0.5f);
     const float hh = std::max(14.0f, (norm.bottom - norm.top) * 0.5f);
-    const float z = std::clamp(zoom, 1.5f, 4.0f);
+    const float z = std::clamp(zoom, kMinZoom, kMaxZoom);
     const float dcx = cx + off.x;
     const float dcy = cy + off.y;
     const D2D1_RECT_F dstRc = D2D1::RectF(dcx - hw, dcy - hh, dcx + hw, dcy + hh);
@@ -474,6 +469,12 @@ void drawMagnifierRect(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
 
 } // namespace
 
+// 对外暴露文字度量（供截图/画布旋转几何共用，与图元渲染同一套 DirectWrite 布局）
+D2D1_SIZE_F AnnotationDocument::textBoundsFor(const std::wstring& text, float fontSize, bool bold, bool italic,
+                                              const std::wstring& fontFamily) {
+    return measureTextBounds(text, fontSize, bold, italic, fontFamily);
+}
+
 void AnnotationDocument::clear() {
     items_.clear();
     undoStack_.clear();
@@ -521,6 +522,7 @@ void AnnotationDocument::moveAt(int index, float dx, float dy) {
     a.start.x += dx; a.start.y += dy;
     a.end.x += dx;   a.end.y += dy;
     a.angleEnd.x += dx; a.angleEnd.y += dy;
+    a.arrowMid.x += dx; a.arrowMid.y += dy;
     for (auto& pt : a.points) {
         pt.x += dx;
         pt.y += dy;
@@ -602,7 +604,8 @@ D2D1_RECT_F AnnotationDocument::boundsOf(const Annotation& a) const {
     switch (a.type) {
     case ToolType::Rect:
     case ToolType::Ellipse:
-    case ToolType::Triangle:
+        // 可旋转：返回旋转后 AABB；命中判定另走「逆旋转回局部」，不用这个框判边框
+        return rotatedRectAabb(makeNormRectF(a.start, a.end), a.textAngle);
     case ToolType::Mosaic:
     case ToolType::Blur:
     case ToolType::SmartErase:
@@ -616,9 +619,38 @@ D2D1_RECT_F AnnotationDocument::boundsOf(const Annotation& a) const {
             return D2D1::RectF(x0 - rad, y0 - rad, x1 + rad, y1 + rad);
         }
         return makeNormRectF(a.start, a.end);
-    case ToolType::Line:
-    case ToolType::Arrow:
-        return makeNormRectF(a.start, a.end);
+    case ToolType::Triangle: {
+        // 三角形可编辑多角形：points 为完整顶点序列，包围盒纳入全部顶点（不能走遮挡笔刷半径逻辑）
+        const auto v = triangleVertices(a.start, a.end, a.points);
+        float x0 = v[0].x, x1 = x0, y0 = v[0].y, y1 = y0;
+        for (const auto& q : v) {
+            x0 = std::min(x0, q.x); x1 = std::max(x1, q.x);
+            y0 = std::min(y0, q.y); y1 = std::max(y1, q.y);
+        }
+        const float pad = std::max(14.0f, a.strokeWidth + 12.0f);
+        return D2D1::RectF(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
+    }
+    case ToolType::Line: {
+        // 中间锚点可能落在起终点连线之外，包围盒纳入整条实际路径，避免选中框/导出裁切
+        const auto anchors = lineAnchorPoints(a.start, a.end, a.points);
+        const auto path = lineSamplePoints(anchors, a.arrowKind == ArrowKind::Curved);
+        float x0 = path[0].x, x1 = x0, y0 = path[0].y, y1 = y0;
+        for (const auto& q : path) {
+            x0 = std::min(x0, q.x); x1 = std::max(x1, q.x);
+            y0 = std::min(y0, q.y); y1 = std::max(y1, q.y);
+        }
+        const float pad = std::max(14.0f, a.strokeWidth + 12.0f);
+        return D2D1::RectF(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
+    }
+    case ToolType::Arrow: {
+        // 折线/曲线的中间点可能落在起终点连线之外，包围盒必须纳入，否则选中框/导出会裁切
+        const D2D1_POINT_2F m = arrowMidPoint(a.start, a.end, a.arrowMid, a.arrowKind);
+        const float pad = std::max(14.0f, a.strokeWidth + 12.0f);
+        return D2D1::RectF(std::min({ a.start.x, a.end.x, m.x }) - pad,
+                           std::min({ a.start.y, a.end.y, m.y }) - pad,
+                           std::max({ a.start.x, a.end.x, m.x }) + pad,
+                           std::max({ a.start.y, a.end.y, m.y }) + pad);
+    }
     case ToolType::Distance: {
         D2D1_RECT_F r = makeNormRectF(a.start, a.end);
         float mx = (a.start.x + a.end.x) * 0.5f;
@@ -631,10 +663,13 @@ D2D1_RECT_F AnnotationDocument::boundsOf(const Annotation& a) const {
         return r;
     }
     case ToolType::Angle: {
-        float x0 = std::min({ a.start.x, a.end.x, a.angleEnd.x });
-        float x1 = std::max({ a.start.x, a.end.x, a.angleEnd.x });
-        float y0 = std::min({ a.start.y, a.end.y, a.angleEnd.y });
-        float y1 = std::max({ a.start.y, a.end.y, a.angleEnd.y });
+        // 弧柄拉远后可能落在三端点之外，包围盒纳入它，否则选中框/整体缩放手柄错位
+        const D2D1_POINT_2F arcH = angleArcHandlePos(a.start, a.end, a.angleEnd,
+                                                        a.angleRange, 1.0f, a.angleArcR);
+        float x0 = std::min({ a.start.x, a.end.x, a.angleEnd.x, arcH.x });
+        float x1 = std::max({ a.start.x, a.end.x, a.angleEnd.x, arcH.x });
+        float y0 = std::min({ a.start.y, a.end.y, a.angleEnd.y, arcH.y });
+        float y1 = std::max({ a.start.y, a.end.y, a.angleEnd.y, arcH.y });
         float pad = std::max(14.0f, a.strokeWidth * 2.0f + 10.0f);
         return D2D1::RectF(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
     }
@@ -663,12 +698,13 @@ D2D1_RECT_F AnnotationDocument::boundsOf(const Annotation& a) const {
         return D2D1::RectF(x0, y0, x1, y1);
     }
     case ToolType::Step: {
-        float r = std::clamp(11.0f + a.strokeWidth * 1.15f, 12.0f, 34.0f);
+        float r = std::clamp(11.0f + a.strokeWidth * 1.15f, 12.0f, 57.0f);
         return D2D1::RectF(a.start.x - r, a.start.y - r, a.start.x + r, a.start.y + r);
     }
     case ToolType::Text: {
         auto sz = measureTextBounds(a.text, a.fontSize, a.bold, a.italic, a.fontFamily);
-        return D2D1::RectF(a.start.x, a.start.y, a.start.x + sz.width, a.start.y + sz.height);
+        return rotatedRectAabb(D2D1::RectF(a.start.x, a.start.y, a.start.x + sz.width, a.start.y + sz.height),
+                               a.textAngle);
     }
     default:
         return D2D1::RectF(0, 0, 0, 0);
@@ -682,40 +718,54 @@ int AnnotationDocument::hitTest(D2D1_POINT_2F pt) const {
         const float kTol = std::max(kBaseTol, a.strokeWidth * 0.5f + 5.0f);
         switch (a.type) {
         case ToolType::Rect: {
-            auto r = makeNormRectF(a.start, a.end);
-            bool inOuter = pt.x >= r.left - kTol && pt.x <= r.right + kTol &&
-                           pt.y >= r.top - kTol && pt.y <= r.bottom + kTol;
-            bool inInner = pt.x >= r.left + kTol && pt.x <= r.right - kTol &&
-                           pt.y >= r.top + kTol && pt.y <= r.bottom - kTol;
+            const auto r = makeNormRectF(a.start, a.end);
+            const D2D1_POINT_2F q = toLocalPoint(pt, rectCenterF(r), a.textAngle);
+            bool inOuter = q.x >= r.left - kTol && q.x <= r.right + kTol &&
+                           q.y >= r.top - kTol && q.y <= r.bottom + kTol;
+            bool inInner = q.x >= r.left + kTol && q.x <= r.right - kTol &&
+                           q.y >= r.top + kTol && q.y <= r.bottom - kTol;
             if (inOuter && !inInner) return i;
             break;
         }
         case ToolType::Ellipse: {
-            auto r = makeNormRectF(a.start, a.end);
-            float cx = (r.left + r.right) * 0.5f;
-            float cy = (r.top + r.bottom) * 0.5f;
-            float rx = std::max(1.0f, (r.right - r.left) * 0.5f);
-            float ry = std::max(1.0f, (r.bottom - r.top) * 0.5f);
-            float norm = std::hypot((pt.x - cx) / rx, (pt.y - cy) / ry);
-            float tolNorm = kTol / std::min(rx, ry);
+            const auto r = makeNormRectF(a.start, a.end);
+            const float cx = (r.left + r.right) * 0.5f;
+            const float cy = (r.top + r.bottom) * 0.5f;
+            const float rx = std::max(1.0f, (r.right - r.left) * 0.5f);
+            const float ry = std::max(1.0f, (r.bottom - r.top) * 0.5f);
+            const D2D1_POINT_2F q = toLocalPoint(pt, D2D1::Point2F(cx, cy), a.textAngle);
+            const float norm = std::hypot((q.x - cx) / rx, (q.y - cy) / ry);
+            const float tolNorm = kTol / std::min(rx, ry);
             if (std::abs(norm - 1.0f) <= std::max(0.14f, tolNorm)) return i;
             break;
         }
         case ToolType::Triangle: {
-            auto r = makeNormRectF(a.start, a.end);
-            D2D1_POINT_2F v0{ (r.left + r.right) * 0.5f, r.top };
-            D2D1_POINT_2F v1{ r.left, r.bottom };
-            D2D1_POINT_2F v2{ r.right, r.bottom };
-            if (distPointToSegment(pt, v0, v1) <= kTol ||
-                distPointToSegment(pt, v1, v2) <= kTol ||
-                distPointToSegment(pt, v2, v0) <= kTol) {
-                return i;
+            // 按闭合多边形逐段判定（含末顶点→首顶点），多角形任意边都能点中
+            const auto v = triangleVertices(a.start, a.end, a.points);
+            const float tol = std::max(kTol, a.strokeWidth + 4.0f);
+            for (size_t k = 0; k < v.size(); ++k) {
+                if (distPointToSegment(pt, v[k], v[(k + 1) % v.size()]) <= tol) return i;
             }
             break;
         }
-        case ToolType::Line:
+        case ToolType::Line: {
+            // 按实际路径逐段判定：多锚点折线 / 平滑曲线都能点中
+            const auto anchors = lineAnchorPoints(a.start, a.end, a.points);
+            const auto path = lineSamplePoints(anchors, a.arrowKind == ArrowKind::Curved);
+            const float tol = std::max(kTol, a.strokeWidth + 4.0f);
+            for (size_t k = 1; k < path.size(); ++k) {
+                if (distPointToSegment(pt, path[k - 1], path[k]) <= tol) return i;
+            }
+            break;
+        }
         case ToolType::Arrow: {
-            if (distPointToSegment(pt, a.start, a.end) <= std::max(kTol, a.strokeWidth + 4.0f)) return i;
+            // 按实际路径采样逐段判定：折线走两段、曲线走贝塞尔采样，避免用直线外接误命中
+            const float tol = std::max(kTol, a.strokeWidth + 4.0f);
+            const D2D1_POINT_2F m = arrowMidPoint(a.start, a.end, a.arrowMid, a.arrowKind);
+            const std::vector<D2D1_POINT_2F> path = arrowPathPoints(a.start, a.end, m, a.arrowKind);
+            for (size_t k = 1; k < path.size(); ++k) {
+                if (distPointToSegment(pt, path[k - 1], path[k]) <= tol) return i;
+            }
             break;
         }
         case ToolType::Distance: {
@@ -732,11 +782,8 @@ int AnnotationDocument::hitTest(D2D1_POINT_2F pt) const {
                 distPointToSegment(pt, a.start, a.angleEnd) <= atol) {
                 return i;
             }
-            // 圆弧及度数文字附近区域也可点选
-            float len1 = std::hypot(a.end.x - a.start.x, a.end.y - a.start.y);
-            float len2 = std::hypot(a.angleEnd.x - a.start.x, a.angleEnd.y - a.start.y);
-            float arcR = std::min(std::clamp(std::min(len1, len2) * 0.28f, 16.0f, 46.0f),
-                                  std::max(8.0f, std::min(len1, len2) * 0.65f));
+            // 圆弧及度数文字附近区域也可点选（弧半径与绘制共用一份 helper）
+            const float arcR = angleArcRadius(a.start, a.end, a.angleEnd, 1.0f, a.angleArcR);
             float dv = std::hypot(pt.x - a.start.x, pt.y - a.start.y);
             if (dv <= arcR + 28.0f && dv >= std::max(4.0f, arcR - 10.0f)) return i;
             break;
@@ -784,10 +831,10 @@ int AnnotationDocument::hitTest(D2D1_POINT_2F pt) const {
         }
         case ToolType::Step:
         case ToolType::Text: {
-            auto r = boundsOf(a);
-            if (pt.x >= r.left - 4 && pt.x <= r.right + 4 && pt.y >= r.top - 4 && pt.y <= r.bottom + 4) {
-                return i;
-            }
+            // 旋转后按文字自身局部矩形判定：通用件内部把点逆旋转回未旋转坐标系，避免外接框误命中
+            auto sz = measureTextBounds(a.text, a.fontSize, a.bold, a.italic, a.fontFamily);
+            D2D1_RECT_F lr = D2D1::RectF(a.start.x, a.start.y, a.start.x + sz.width, a.start.y + sz.height);
+            if (hitRotatedRect(pt, lr, a.textAngle, 4.0f)) return i;
             break;
         }
         default:
@@ -795,6 +842,43 @@ int AnnotationDocument::hitTest(D2D1_POINT_2F pt) const {
         }
     }
     return -1;
+}
+
+D2D1_SIZE_F AnnotationDocument::textMetricsFor(const std::wstring& text, float fontSize, bool bold,
+                                               bool italic, const std::wstring& fontFamily) {
+    // 命中测试（每次鼠标移动都会遍历全部图元）与每帧绘制会对同一段文字反复度量，
+    // 原先每次都新建 IDWriteTextFormat + IDWriteTextLayout 两个 COM 对象。
+    // 这里按「文字 + 字号 + 粗/斜 + 字体」缓存原始度量值，条数固定上限，不会无界增长。
+    struct Entry {
+        std::wstring text;
+        std::wstring family;
+        float fontSize = 0.0f;
+        bool bold = false;
+        bool italic = false;
+        D2D1_SIZE_F size{ 0.0f, 0.0f };
+    };
+    static std::vector<Entry> cache;
+    constexpr size_t kMaxEntries = 16;
+    for (const auto& e : cache) {
+        if (e.fontSize == fontSize && e.bold == bold && e.italic == italic &&
+            e.family == fontFamily && e.text == text) {
+            return e.size;
+        }
+    }
+    auto layout = createTextLayout(text, fontSize, bold, italic, fontFamily);
+    if (!layout) return D2D1::SizeF(-1.0f, -1.0f); // 度量失败不入缓存，交给调用方兜底
+    DWRITE_TEXT_METRICS tm{};
+    layout->GetMetrics(&tm);
+    Entry e;
+    e.text = text;
+    e.family = fontFamily;
+    e.fontSize = fontSize;
+    e.bold = bold;
+    e.italic = italic;
+    e.size = D2D1::SizeF(tm.widthIncludingTrailingWhitespace, tm.height);
+    if (cache.size() >= kMaxEntries) cache.erase(cache.begin());
+    cache.push_back(std::move(e));
+    return cache.back().size;
 }
 
 ComPtr<IDWriteTextLayout> AnnotationDocument::createTextLayout(const std::wstring& text, float fontSize,
@@ -850,9 +934,10 @@ void AnnotationDocument::drawStyledText(ID2D1RenderTarget* rt, IDWriteTextLayout
     rt->DrawTextLayout(pos, layout, textBr.Get());
 }
 
-void AnnotationDocument::drawTriangleShape(ID2D1RenderTarget* rt, D2D1_RECT_F normRc,
-                                           uint32_t colorRgb, float strokeWidth) {
-    if (!rt) return;
+void AnnotationDocument::drawPolygonShape(ID2D1RenderTarget* rt,
+                                          const std::vector<D2D1_POINT_2F>& v,
+                                          uint32_t colorRgb, float strokeWidth) {
+    if (!rt || v.size() < 3) return;
     ComPtr<ID2D1SolidColorBrush> br;
     if (FAILED(rt->CreateSolidColorBrush(colorFromRGB(colorRgb, 0.98f), &br))) return;
     ComPtr<ID2D1StrokeStyle> style;
@@ -860,19 +945,66 @@ void AnnotationDocument::drawTriangleShape(ID2D1RenderTarget* rt, D2D1_RECT_F no
         D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
     gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &style);
 
-    D2D1_POINT_2F v0{ (normRc.left + normRc.right) * 0.5f, normRc.top };
-    D2D1_POINT_2F v1{ normRc.left, normRc.bottom };
-    D2D1_POINT_2F v2{ normRc.right, normRc.bottom };
     ComPtr<ID2D1PathGeometry> geo;
     ComPtr<ID2D1GeometrySink> sink;
     if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
-        sink->BeginFigure(v0, D2D1_FIGURE_BEGIN_HOLLOW);
-        sink->AddLine(v1);
-        sink->AddLine(v2);
+        sink->BeginFigure(v[0], D2D1_FIGURE_BEGIN_HOLLOW);
+        for (size_t k = 1; k < v.size(); ++k) sink->AddLine(v[k]);
         sink->EndFigure(D2D1_FIGURE_END_CLOSED);
         sink->Close();
         rt->DrawGeometry(geo.Get(), br.Get(), strokeWidth, style.Get());
     }
+}
+
+void AnnotationDocument::drawRoundedRectShape(ID2D1RenderTarget* rt, D2D1_RECT_F r,
+                                              const std::array<float, 4>& radii,
+                                              uint32_t colorRgb, float strokeWidth) {
+    if (!rt || r.right <= r.left || r.bottom <= r.top) return;
+    // 每角半径上限 min(w,h)/2，保证任意相邻两角之和不超过边长、路径不自交
+    const float lim = cornerRadiusLimit(r);
+    const float q[4] = {
+        std::clamp(radii[0], 0.0f, lim), std::clamp(radii[1], 0.0f, lim),
+        std::clamp(radii[2], 0.0f, lim), std::clamp(radii[3], 0.0f, lim)
+    };
+    ComPtr<ID2D1SolidColorBrush> br;
+    if (FAILED(rt->CreateSolidColorBrush(colorFromRGB(colorRgb, 0.98f), &br))) return;
+    ComPtr<ID2D1StrokeStyle> style;
+    D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+    gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &style);
+
+    ComPtr<ID2D1PathGeometry> geo;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(gfx().d2d->CreatePathGeometry(&geo)) || FAILED(geo->Open(&sink))) return;
+    const float l = r.left, t = r.top, rr = r.right, b = r.bottom;
+    sink->BeginFigure(D2D1::Point2F(l + q[0], t), D2D1_FIGURE_BEGIN_HOLLOW);
+    // 顶边 → 右上角
+    sink->AddLine(D2D1::Point2F(rr - q[1], t));
+    if (q[1] > 0.5f)
+        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(rr, t + q[1]), D2D1::SizeF(q[1], q[1]),
+                                      0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+    else sink->AddLine(D2D1::Point2F(rr, t));
+    // 右边 → 右下角
+    sink->AddLine(D2D1::Point2F(rr, b - q[2]));
+    if (q[2] > 0.5f)
+        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(rr - q[2], b), D2D1::SizeF(q[2], q[2]),
+                                      0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+    else sink->AddLine(D2D1::Point2F(rr, b));
+    // 底边 → 左下角
+    sink->AddLine(D2D1::Point2F(l + q[3], b));
+    if (q[3] > 0.5f)
+        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(l, b - q[3]), D2D1::SizeF(q[3], q[3]),
+                                      0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+    else sink->AddLine(D2D1::Point2F(l, b));
+    // 左边 → 左上角（回到起点闭合）
+    sink->AddLine(D2D1::Point2F(l, t + q[0]));
+    if (q[0] > 0.5f)
+        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(l + q[0], t), D2D1::SizeF(q[0], q[0]),
+                                      0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+    else sink->AddLine(D2D1::Point2F(l + q[0], t));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink->Close();
+    rt->DrawGeometry(geo.Get(), br.Get(), strokeWidth, style.Get());
 }
 
 namespace {
@@ -1100,7 +1232,7 @@ void AnnotationDocument::drawAngleMeasure(ID2D1RenderTarget* rt, D2D1_POINT_2F v
                                           D2D1_POINT_2F arm1, D2D1_POINT_2F arm2,
                                           bool hasSecondArm, uint32_t colorRgb, float strokeWidth,
                                           AngleRange rangeMode, AngleUnit unit,
-                                          int decimals, float dpiScale) {
+                                          int decimals, float dpiScale, float arcROverride) {
     if (!rt) return;
     constexpr double kPi = 3.14159265358979323846;
     float len1 = std::hypot(arm1.x - vertex.x, arm1.y - vertex.y);
@@ -1129,32 +1261,18 @@ void AnnotationDocument::drawAngleMeasure(ID2D1RenderTarget* rt, D2D1_POINT_2F v
     // 第二条边
     rt->DrawLine(vertex, arm2, br.Get(), strokeWidth, style.Get());
 
-    double a1 = std::atan2(static_cast<double>(arm1.y - vertex.y), static_cast<double>(arm1.x - vertex.x));
-    double a2 = std::atan2(static_cast<double>(arm2.y - vertex.y), static_cast<double>(arm2.x - vertex.x));
-    double ccw = std::fmod(a1 - a2, 2.0 * kPi);
-    if (ccw < 0.0) ccw += 2.0 * kPi;
-
-    bool sweepCCW = true;
-    double sweep = ccw;
-    if (rangeMode == AngleRange::Deg180 && ccw > kPi) {
-        sweepCCW = false;
-        sweep = 2.0 * kPi - ccw;
-    }
-    double midAng = sweepCCW ? (a1 - sweep * 0.5) : (a1 + sweep * 0.5);
-
-    float minLen = std::min(len1, len2);
-    float arcR = std::min(std::clamp(minLen * 0.28f, 16.0f * dpiScale, 46.0f * dpiScale),
-                          std::max(6.0f * dpiScale, minLen * 0.65f));
+    const AngleArcInfo g = angleArcInfo(vertex, arm1, arm2, rangeMode);
+    const float arcR = angleArcRadius(vertex, arm1, arm2, dpiScale, arcROverride);
 
     // 角度圆弧（细于主射线，柔和精致）
-    if (sweep > 1e-3 && sweep < 2.0 * kPi - 1e-3 && arcR >= 4.0f) {
+    if (g.sweep > 1e-3 && g.sweep < 2.0 * kPi - 1e-3 && arcR >= 4.0f) {
         D2D1_POINT_2F arcStart{
-            vertex.x + static_cast<float>(std::cos(a1)) * arcR,
-            vertex.y + static_cast<float>(std::sin(a1)) * arcR
+            vertex.x + static_cast<float>(std::cos(g.a1)) * arcR,
+            vertex.y + static_cast<float>(std::sin(g.a1)) * arcR
         };
         D2D1_POINT_2F arcEnd{
-            vertex.x + static_cast<float>(std::cos(a2)) * arcR,
-            vertex.y + static_cast<float>(std::sin(a2)) * arcR
+            vertex.x + static_cast<float>(std::cos(g.a2)) * arcR,
+            vertex.y + static_cast<float>(std::sin(g.a2)) * arcR
         };
         ComPtr<ID2D1PathGeometry> geo;
         ComPtr<ID2D1GeometrySink> sink;
@@ -1164,8 +1282,8 @@ void AnnotationDocument::drawAngleMeasure(ID2D1RenderTarget* rt, D2D1_POINT_2F v
                 arcEnd,
                 D2D1::SizeF(arcR, arcR),
                 0.0f,
-                sweepCCW ? D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE : D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                (sweep > kPi) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL);
+                g.sweepCCW ? D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE : D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                (g.sweep > kPi) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL);
             sink->AddArc(seg);
             sink->EndFigure(D2D1_FIGURE_END_OPEN);
             sink->Close();
@@ -1175,7 +1293,7 @@ void AnnotationDocument::drawAngleMeasure(ID2D1RenderTarget* rt, D2D1_POINT_2F v
     }
 
     // 纯净无白描边高清角度数值，放在圆弧角平分线外侧不压线的位置
-    std::wstring label = formatAngleLabel(sweep, unit, decimals);
+    std::wstring label = formatAngleLabel(g.sweep, unit, decimals);
     float fontSize = std::clamp(13.5f * dpiScale + strokeWidth * 0.4f, 13.5f * dpiScale, 20.0f * dpiScale);
     if (auto layout = createTextLayout(label, fontSize, false, false, L"Segoe UI")) {
         DWRITE_TEXT_METRICS tm{};
@@ -1184,8 +1302,8 @@ void AnnotationDocument::drawAngleMeasure(ID2D1RenderTarget* rt, D2D1_POINT_2F v
         float th = tm.height;
         float labelR = arcR + std::max(14.0f * dpiScale, std::hypot(tw * 0.5f, th * 0.5f) * 0.82f + 4.0f * dpiScale);
         D2D1_POINT_2F pos{
-            vertex.x + static_cast<float>(std::cos(midAng)) * labelR - tw * 0.5f,
-            vertex.y + static_cast<float>(std::sin(midAng)) * labelR - th * 0.5f
+            vertex.x + static_cast<float>(std::cos(g.midAng)) * labelR - tw * 0.5f,
+            vertex.y + static_cast<float>(std::sin(g.midAng)) * labelR - th * 0.5f
         };
         rt->DrawTextLayout(pos, layout.Get(), br.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
     }
@@ -1241,6 +1359,138 @@ void AnnotationDocument::drawWatermarkTiled(ID2D1RenderTarget* rt, D2D1_RECT_F t
     rt->PopAxisAlignedClip();
 }
 
+void AnnotationDocument::drawArrow(ID2D1RenderTarget* rt, D2D1_POINT_2F start, D2D1_POINT_2F end,
+                                   D2D1_POINT_2F mid, uint32_t colorRgb, float swLogical, float dpi,
+                                   ArrowKind kind, bool tapered) {
+    const float sw = swLogical * dpi;
+
+    // 曲线控制点一律由「真实 end + mid」反推：绘制与命中判定用同一条曲线
+    const D2D1_POINT_2F curveC = arrowCurveControl(start, end, mid);
+    // 末端切线方向：直线取 start→end，折线取 mid→end，曲线取控制点→end
+    D2D1_POINT_2F dirRef = (kind == ArrowKind::Straight) ? start : mid;
+    if (kind == ArrowKind::Curved) dirRef = curveC;
+    const float dx = end.x - dirRef.x, dy = end.y - dirRef.y;
+    const float len = std::hypot(dx, dy);
+    if (len < 2.0f * dpi) return;
+    const float ux = dx / len, uy = dy / len;
+    const float px = -uy, py = ux;
+    // 1.B：头部随线宽线性等比变化（基准线宽 4 = 细杆小头比例），去掉固定 30*dpi 硬上限；
+    // 仅保留相对箭头长度的 60% 上限，避免短箭头头部反向吞掉杆。
+    const float headLen = std::min(sw * 4.4f, len * 0.6f);
+    const float headW  = headLen * 0.52f;
+
+    // 杆末端截短到头部三角内部，避免描边圆帽从尖端穿出
+    const D2D1_POINT_2F shaftEnd{ end.x - ux * headLen * 0.60f, end.y - uy * headLen * 0.60f };
+    // 截短后把控制点沿同一条切线补量，使曲线 t=0.5 仍精确经过 mid；
+    // shaftCtrl 仍在 end-curveC 直线上，末端切线方向不变，头部与杆严丝合缝。
+    const D2D1_POINT_2F shaftCtrl{ curveC.x + ux * headLen * 0.30f,
+                                   curveC.y + uy * headLen * 0.30f };
+    const D2D1_POINT_2F base{ end.x - ux * headLen, end.y - uy * headLen };
+    const D2D1_POINT_2F wingL{ base.x + px * headW, base.y + py * headW };
+    const D2D1_POINT_2F wingR{ base.x - px * headW, base.y - py * headW };
+    const D2D1_POINT_2F notch{ base.x + ux * headLen * 0.30f, base.y + uy * headLen * 0.30f };
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (FAILED(rt->CreateSolidColorBrush(colorFromRGB(colorRgb, 1.0f), &brush))) return;
+
+    // 曲线杆用真二次贝塞尔采样（自适应加密）；折线/直线仍走原路径点
+    const std::vector<D2D1_POINT_2F> path = (kind == ArrowKind::Curved)
+        ? quadraticBezierPoints(start, shaftCtrl, shaftEnd,
+                                bezierSampleSteps(start, shaftCtrl, shaftEnd))
+        : arrowPathPoints(start, shaftEnd, mid, kind);
+    if (path.size() < 2) return;
+
+    if (tapered) {
+        // 尖端线杆：半宽沿路径从 0 线性增到头部宽度，尾部收尖
+        float total = 0.0f;
+        for (size_t k = 1; k < path.size(); ++k)
+            total += std::hypot(path[k].x - path[k - 1].x, path[k].y - path[k - 1].y);
+        if (total < 1.0f) return;
+        std::vector<D2D1_POINT_2F> left, right;
+        float acc = 0.0f;
+        const float maxHalf = std::max(sw * 0.5f, headW * 0.30f);
+        for (size_t k = 0; k < path.size(); ++k) {
+            if (k > 0) acc += std::hypot(path[k].x - path[k - 1].x, path[k].y - path[k - 1].y);
+            const D2D1_POINT_2F prev = path[k > 0 ? k - 1 : 0];
+            const D2D1_POINT_2F next = path[k + 1 < path.size() ? k + 1 : k];
+            float tx = next.x - prev.x, ty = next.y - prev.y;
+            float tl = std::hypot(tx, ty);
+            if (tl < 0.001f) { tx = ux; ty = uy; tl = 1.0f; }
+            const float nx = -ty / tl, ny = tx / tl;
+            const float half = maxHalf * (acc / total);
+            left.push_back(D2D1::Point2F(path[k].x + nx * half, path[k].y + ny * half));
+            right.push_back(D2D1::Point2F(path[k].x - nx * half, path[k].y - ny * half));
+        }
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(left[0], D2D1_FIGURE_BEGIN_FILLED);
+            for (size_t k = 1; k < left.size(); ++k) sink->AddLine(left[k]);
+            for (size_t k = 0; k < right.size(); ++k) sink->AddLine(right[right.size() - 1 - k]);
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            rt->FillGeometry(geo.Get(), brush.Get());
+        }
+    } else {
+        // 等粗杆：起点圆头、终点平头（末端藏进三角头内），圆角连接
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        ComPtr<ID2D1StrokeStyle> style;
+        gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &style);
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(path[0], D2D1_FIGURE_BEGIN_HOLLOW);
+            if (kind == ArrowKind::Curved)
+                sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(shaftCtrl, shaftEnd));
+            else
+                for (size_t k = 1; k < path.size(); ++k) sink->AddLine(path[k]);
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            rt->DrawGeometry(geo.Get(), brush.Get(), sw, style.Get());
+        }
+    }
+
+    // 头部：独立填充凹尾三角（尖端 + 两翼 + 内凹点），与杆解耦
+    ComPtr<ID2D1PathGeometry> headGeo;
+    ComPtr<ID2D1GeometrySink> headSink;
+    if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&headGeo)) && SUCCEEDED(headGeo->Open(&headSink))) {
+        headSink->BeginFigure(end, D2D1_FIGURE_BEGIN_FILLED);
+        D2D1_POINT_2F pts[3] = { wingL, notch, wingR };
+        headSink->AddLines(pts, 3);
+        headSink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        headSink->Close();
+        rt->FillGeometry(headGeo.Get(), brush.Get());
+    }
+}
+
+void AnnotationDocument::drawLinePath(ID2D1RenderTarget* rt,
+                                      const std::vector<D2D1_POINT_2F>& anchors,
+                                      bool curved, uint32_t colorRgb, float swLogical, float dpi) {
+    if (anchors.size() < 2) return;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (FAILED(rt->CreateSolidColorBrush(colorFromRGB(colorRgb, 1.0f), &brush))) return;
+    D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+    ComPtr<ID2D1StrokeStyle> style;
+    gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &style);
+    ComPtr<ID2D1PathGeometry> geo;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+        sink->BeginFigure(anchors[0], D2D1_FIGURE_BEGIN_HOLLOW);
+        if (curved) {
+            // 真三次贝塞尔段串联：经过全部锚点、切线连续，任意弯曲与自交都圆滑
+            for (const auto& s : lineBezierSegments(anchors))
+                sink->AddBezier(D2D1::BezierSegment(s.c1, s.c2, s.end));
+        } else {
+            for (size_t k = 1; k < anchors.size(); ++k) sink->AddLine(anchors[k]);
+        }
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        sink->Close();
+        rt->DrawGeometry(geo.Get(), brush.Get(), swLogical * dpi, style.Get());
+    }
+}
+
 void AnnotationDocument::drawItem(ID2D1RenderTarget* rt, const ImageBuffer& fullImg,
                                   const Annotation& a, bool selected, D2D1_POINT_2F off) {
     ComPtr<ID2D1SolidColorBrush> brush;
@@ -1252,11 +1502,13 @@ void AnnotationDocument::drawItem(ID2D1RenderTarget* rt, const ImageBuffer& full
     switch (a.type) {
     case ToolType::Rect: {
         auto r = makeNormRectF(P(a.start), P(a.end));
-        rt->DrawRectangle(r, brush.Get(), a.strokeWidth);
+        ScopedRotation xf(rt, a.textAngle, rectCenterF(r));
+        drawRoundedRectShape(rt, r, a.cornerRadii, a.colorRgb, a.strokeWidth);
         break;
     }
     case ToolType::Ellipse: {
         auto r = makeNormRectF(P(a.start), P(a.end));
+        ScopedRotation xf(rt, a.textAngle, rectCenterF(r));
         D2D1_ELLIPSE e = D2D1::Ellipse(
             D2D1::Point2F((r.left + r.right) * 0.5f, (r.top + r.bottom) * 0.5f),
             (r.right - r.left) * 0.5f, (r.bottom - r.top) * 0.5f);
@@ -1264,7 +1516,9 @@ void AnnotationDocument::drawItem(ID2D1RenderTarget* rt, const ImageBuffer& full
         break;
     }
     case ToolType::Triangle: {
-        drawTriangleShape(rt, makeNormRectF(P(a.start), P(a.end)), a.colorRgb, a.strokeWidth);
+        std::vector<D2D1_POINT_2F> v = triangleVertices(a.start, a.end, a.points);
+        for (auto& q : v) q = P(q);
+        drawPolygonShape(rt, v, a.colorRgb, a.strokeWidth);
         break;
     }
     case ToolType::Distance: {
@@ -1274,51 +1528,21 @@ void AnnotationDocument::drawItem(ID2D1RenderTarget* rt, const ImageBuffer& full
     }
     case ToolType::Angle: {
         drawAngleMeasure(rt, P(a.start), P(a.end), P(a.angleEnd), true,
-                         a.colorRgb, a.strokeWidth, a.angleRange, a.angleUnit, a.angleDecimals, 1.0f);
+                         a.colorRgb, a.strokeWidth, a.angleRange, a.angleUnit, a.angleDecimals,
+                         1.0f, a.angleArcR);
         break;
     }
     case ToolType::Line: {
-        ComPtr<ID2D1StrokeStyle> style;
-        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
-            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
-        gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, &style);
-        rt->DrawLine(P(a.start), P(a.end), brush.Get(), a.strokeWidth, style.Get());
+        // 多锚点直线：折线依次连接，曲线走真贝塞尔（中间锚点统一加 off 偏移）
+        std::vector<D2D1_POINT_2F> anchors = lineAnchorPoints(P(a.start), P(a.end), a.points);
+        for (size_t k = 1; k + 1 < anchors.size(); ++k) anchors[k] = P(anchors[k]);
+        drawLinePath(rt, anchors, a.arrowKind == ArrowKind::Curved,
+                     a.colorRgb, a.strokeWidth, 1.0f);
         break;
     }
     case ToolType::Arrow: {
-        auto p0 = P(a.start);
-        auto p1 = P(a.end);
-        float dx = p1.x - p0.x;
-        float dy = p1.y - p0.y;
-        float len = std::hypot(dx, dy);
-        if (len < 2.0f) break;
-        float ux = dx / len, uy = dy / len;
-        float px = -uy, py = ux;
-
-        float headLen = std::clamp(a.strokeWidth * 5.2f + 8.0f, 14.0f, std::min(38.0f, len * 0.65f));
-        float headW   = headLen * 0.42f;
-        float tailW   = a.strokeWidth * 0.55f;
-
-        D2D1_POINT_2F base{ p1.x - ux * headLen, p1.y - uy * headLen };
-        D2D1_POINT_2F neckL{ base.x + px * (a.strokeWidth * 0.85f), base.y + py * (a.strokeWidth * 0.85f) };
-        D2D1_POINT_2F neckR{ base.x - px * (a.strokeWidth * 0.85f), base.y - py * (a.strokeWidth * 0.85f) };
-        D2D1_POINT_2F wingL{ base.x + px * headW, base.y + py * headW };
-        D2D1_POINT_2F wingR{ base.x - px * headW, base.y - py * headW };
-        D2D1_POINT_2F tailL{ p0.x + px * tailW, p0.y + py * tailW };
-        D2D1_POINT_2F tailR{ p0.x - px * tailW, p0.y - py * tailW };
-
-        ComPtr<ID2D1PathGeometry> geo;
-        if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo))) {
-            ComPtr<ID2D1GeometrySink> sink;
-            if (SUCCEEDED(geo->Open(&sink))) {
-                sink->BeginFigure(p1, D2D1_FIGURE_BEGIN_FILLED);
-                D2D1_POINT_2F pts[6] = { wingL, neckL, tailL, tailR, neckR, wingR };
-                sink->AddLines(pts, 6);
-                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                sink->Close();
-                rt->FillGeometry(geo.Get(), brush.Get());
-            }
-        }
+        drawArrow(rt, P(a.start), P(a.end), P(a.arrowMid), a.colorRgb, a.strokeWidth, 1.0f,
+                  a.arrowKind, a.arrowTapered);
         break;
     }
     case ToolType::Pen:
@@ -1346,17 +1570,17 @@ void AnnotationDocument::drawItem(ID2D1RenderTarget* rt, const ImageBuffer& full
     }
     case ToolType::Mosaic: {
         if (!a.points.empty()) {
-            drawMosaicStroke(rt, fullImg, a.points, a.strokeWidth, off);
+            drawMosaicStroke(rt, fullImg, a.points, a.strokeWidth, a.maskStrength, off);
         } else {
-            drawMosaicRect(rt, fullImg, makeNormRectF(a.start, a.end), a.strokeWidth, off);
+            drawMosaicRect(rt, fullImg, makeNormRectF(a.start, a.end), a.maskStrength, off);
         }
         break;
     }
     case ToolType::Blur: {
         if (!a.points.empty()) {
-            drawBlurStroke(rt, fullImg, a.points, a.strokeWidth, off);
+            drawBlurStroke(rt, fullImg, a.points, a.strokeWidth, a.maskStrength, off);
         } else {
-            drawBlurRect(rt, fullImg, makeNormRectF(a.start, a.end), a.strokeWidth, off);
+            drawBlurRect(rt, fullImg, makeNormRectF(a.start, a.end), a.maskStrength, off);
         }
         break;
     }
@@ -1426,7 +1650,7 @@ void AnnotationDocument::drawItem(ID2D1RenderTarget* rt, const ImageBuffer& full
         break;
     }
     case ToolType::Step: {
-        float r = std::clamp(11.0f + a.strokeWidth * 1.15f, 12.0f, 34.0f);
+        float r = std::clamp(11.0f + a.strokeWidth * 1.15f, 12.0f, 57.0f);
         D2D1_POINT_2F c = P(a.start);
         ComPtr<ID2D1SolidColorBrush> whiteBrush;
         rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &whiteBrush);
@@ -1449,7 +1673,18 @@ void AnnotationDocument::drawItem(ID2D1RenderTarget* rt, const ImageBuffer& full
         if (a.text.empty()) break;
         auto layout = createTextLayout(a.text, a.fontSize, a.bold, a.italic, a.fontFamily);
         if (layout) {
-            drawStyledText(rt, layout.Get(), P(a.start), a.colorRgb, a.outline, a.outlineColorRgb, a.outlineWidth);
+            if (a.textAngle != 0.0f) {
+                auto sz = measureTextBounds(a.text, a.fontSize, a.bold, a.italic, a.fontFamily);
+                D2D1_POINT_2F c = D2D1::Point2F(P(a.start).x + sz.width * 0.5f,
+                                                P(a.start).y + sz.height * 0.5f);
+                D2D1_MATRIX_3X2_F oldXf{};
+                rt->GetTransform(&oldXf);
+                rt->SetTransform(D2D1::Matrix3x2F::Rotation(a.textAngle, c) * oldXf);
+                drawStyledText(rt, layout.Get(), P(a.start), a.colorRgb, a.outline, a.outlineColorRgb, a.outlineWidth);
+                rt->SetTransform(oldXf);
+            } else {
+                drawStyledText(rt, layout.Get(), P(a.start), a.colorRgb, a.outline, a.outlineColorRgb, a.outlineWidth);
+            }
         }
         break;
     }
@@ -1469,24 +1704,116 @@ void AnnotationDocument::drawItem(ID2D1RenderTarget* rt, const ImageBuffer& full
         dsp.dashStyle = D2D1_DASH_STYLE_DASH;
         gfx().d2d->CreateStrokeStyle(dsp, nullptr, 0, &dashStyle);
         if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.95f), &selBrush))) {
-            if (a.type == ToolType::Angle) {
-                ComPtr<ID2D1SolidColorBrush> whiteBr;
-                rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &whiteBr);
-                for (D2D1_POINT_2F hp : { P(a.start), P(a.end), P(a.angleEnd) }) {
+            ComPtr<ID2D1SolidColorBrush> whiteBr;
+            rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &whiteBr);
+            if (a.type == ToolType::Rect || a.type == ToolType::Ellipse) {
+                // 矩形 / 椭圆：虚线框、右下缩放圆点、顶部旋转手柄随整体旋转；方形另有四角内部圆角柄
+                const D2D1_RECT_F localRc = makeNormRectF(P(a.start), P(a.end));
+                const D2D1_RECT_F lr = expandRectF(localRc, 4.0f);
+                ScopedRotation xf(rt, a.textAngle, rectCenterF(lr));
+                rt->DrawRectangle(lr, selBrush.Get(), 1.5f, dashStyle.Get());
+                D2D1_ELLIPSE szHdl = D2D1::Ellipse(D2D1::Point2F(lr.right, lr.bottom), 5.0f, 5.0f);
+                rt->FillEllipse(szHdl, whiteBr.Get());
+                rt->DrawEllipse(szHdl, selBrush.Get(), 1.8f);
+                D2D1_POINT_2F rotHdl = D2D1::Point2F((lr.left + lr.right) * 0.5f, lr.top - 18.0f);
+                rt->DrawLine(D2D1::Point2F((lr.left + lr.right) * 0.5f, lr.top), rotHdl, selBrush.Get(), 1.5f);
+                D2D1_ELLIPSE rh = D2D1::Ellipse(rotHdl, 5.0f, 5.0f);
+                rt->FillEllipse(rh, whiteBr.Get());
+                rt->DrawEllipse(rh, selBrush.Get(), 1.8f);
+                if (a.type == ToolType::Rect) {
+                    // 在旋转变换内部用「未旋转的局部位置」绘制，transform 自动把它们转到世界坐标
+                    for (const auto& hp : cornerHandlePositions(localRc, 24.0f, 0.0f)) {
+                        D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f, 5.0f);
+                        rt->FillEllipse(hdl, whiteBr.Get());
+                        rt->DrawEllipse(hdl, selBrush.Get(), 1.8f);
+                    }
+                }
+            } else if (a.type == ToolType::Angle) {
+                // 蓝色虚线选中框 + 三个端点 + 弧中点半径拖柄 + 右下角整体缩放圆点
+                rt->DrawRectangle(b, selBrush.Get(), 1.5f, dashStyle.Get());
+                const D2D1_POINT_2F arcH = P(angleArcHandlePos(a.start, a.end, a.angleEnd,
+                                                                  a.angleRange, 1.0f, a.angleArcR));
+                for (D2D1_POINT_2F hp : { P(a.start), P(a.end), P(a.angleEnd), arcH }) {
                     D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f, 5.0f);
                     rt->FillEllipse(hdl, whiteBr.Get());
                     rt->DrawEllipse(hdl, selBrush.Get(), 1.8f);
                 }
-            } else {
-                rt->DrawRectangle(b, selBrush.Get(), 1.5f, dashStyle.Get());
-            }
-            // 文字标注选中时在右下角绘制缩放圆点手柄（支持直接拉大拉小）
-            if (a.type == ToolType::Text) {
-                ComPtr<ID2D1SolidColorBrush> whiteBr;
-                rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &whiteBr);
+                // 右下角整体缩放圆点（与通用分支同款白底蓝边）：上一轮 Angle 专属分支漏画，补上才可拖
                 D2D1_ELLIPSE hdl = D2D1::Ellipse(D2D1::Point2F(b.right, b.bottom), 5.0f, 5.0f);
                 rt->FillEllipse(hdl, whiteBr.Get());
                 rt->DrawEllipse(hdl, selBrush.Get(), 1.8f);
+            } else if (a.type == ToolType::Line) {
+                // 直线选中态：所有锚点空心圆 + 每段中点实心蓝拖出柄（拖出柄可无限新增锚点）
+                std::vector<D2D1_POINT_2F> anchors = lineAnchorPoints(P(a.start), P(a.end), a.points);
+                for (size_t k = 1; k + 1 < anchors.size(); ++k) anchors[k] = P(anchors[k]);
+                for (const auto& hp : anchors) {
+                    D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f, 5.0f);
+                    rt->FillEllipse(hdl, whiteBr.Get());
+                    rt->DrawEllipse(hdl, selBrush.Get(), 1.8f);
+                }
+                for (const auto& hp : lineMidHandles(anchors, a.arrowKind == ArrowKind::Curved))
+                    rt->FillEllipse(D2D1::Ellipse(hp, 4.0f, 4.0f), selBrush.Get());
+            } else if (a.type == ToolType::Arrow) {
+                // 箭头选中态：头尾端点空心圆、中间点实心小点（仅选中时显示，导出/未选中画面干净）
+                const D2D1_POINT_2F head = P(a.end);
+                const D2D1_POINT_2F tail = P(a.start);
+                const D2D1_POINT_2F middle = arrowMidPoint(head, tail, P(a.arrowMid), a.arrowKind);
+                for (D2D1_POINT_2F hp : { head, tail }) {
+                    D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f, 5.0f);
+                    rt->FillEllipse(hdl, whiteBr.Get());
+                    rt->DrawEllipse(hdl, selBrush.Get(), 1.8f);
+                }
+                rt->FillEllipse(D2D1::Ellipse(middle, 4.0f, 4.0f), selBrush.Get());
+            } else if (a.type == ToolType::Text) {
+                // 文字标注：选中虚线框、右下缩放圆点、顶部旋转手柄全部随文字一起旋转
+                auto sz = measureTextBounds(a.text, a.fontSize, a.bold, a.italic, a.fontFamily);
+                D2D1_RECT_F lr = D2D1::RectF(P(a.start).x - 4.0f, P(a.start).y - 4.0f,
+                                             P(a.start).x + sz.width + 4.0f, P(a.start).y + sz.height + 4.0f);
+                D2D1_POINT_2F c{ (lr.left + lr.right) * 0.5f, (lr.top + lr.bottom) * 0.5f };
+                D2D1_MATRIX_3X2_F oldXf{};
+                rt->GetTransform(&oldXf);
+                if (a.textAngle != 0.0f)
+                    rt->SetTransform(D2D1::Matrix3x2F::Rotation(a.textAngle, c) * oldXf);
+                rt->DrawRectangle(lr, selBrush.Get(), 1.5f, dashStyle.Get());
+                D2D1_ELLIPSE szHdl = D2D1::Ellipse(D2D1::Point2F(lr.right, lr.bottom), 5.0f, 5.0f);
+                rt->FillEllipse(szHdl, whiteBr.Get());
+                rt->DrawEllipse(szHdl, selBrush.Get(), 1.8f);
+                D2D1_POINT_2F rotHdl = D2D1::Point2F((lr.left + lr.right) * 0.5f, lr.top - 18.0f);
+                rt->DrawLine(D2D1::Point2F((lr.left + lr.right) * 0.5f, lr.top), rotHdl, selBrush.Get(), 1.5f);
+                D2D1_ELLIPSE rh = D2D1::Ellipse(rotHdl, 5.0f, 5.0f);
+                rt->FillEllipse(rh, whiteBr.Get());
+                rt->DrawEllipse(rh, selBrush.Get(), 1.8f);
+                if (a.textAngle != 0.0f) rt->SetTransform(oldXf);
+            } else {
+                // 测量工具选中后不要蓝色虚线框，只保留两个端点手柄（老大明确要求）
+                if (a.type != ToolType::Distance)
+                    rt->DrawRectangle(b, selBrush.Get(), 1.5f, dashStyle.Get());
+                // 测量：起终点两个端点手柄（明确无中间点、无整体缩放圆点）
+                if (a.type == ToolType::Distance) {
+                    for (D2D1_POINT_2F hp : { P(a.start), P(a.end) }) {
+                        D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f, 5.0f);
+                        rt->FillEllipse(hdl, whiteBr.Get());
+                        rt->DrawEllipse(hdl, selBrush.Get(), 1.8f);
+                    }
+                }
+                // 三角形：所有顶点空心圆 + 每段中点实心蓝拖出柄（可无限细分出多角形）
+                if (a.type == ToolType::Triangle) {
+                    std::vector<D2D1_POINT_2F> v = triangleVertices(a.start, a.end, a.points);
+                    for (auto& q : v) q = P(q);
+                    for (const auto& hp : v) {
+                        D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f, 5.0f);
+                        rt->FillEllipse(hdl, whiteBr.Get());
+                        rt->DrawEllipse(hdl, selBrush.Get(), 1.8f);
+                    }
+                    for (const auto& hp : polygonMidHandles(v))
+                        rt->FillEllipse(D2D1::Ellipse(hp, 4.0f, 4.0f), selBrush.Get());
+                }
+                // 右下角整体缩放圆点（序号/放大镜/遮挡/画笔）：与文字同款白底蓝边，仅选中时显示
+                if (hasCornerResize(a.type)) {
+                    D2D1_ELLIPSE hdl = D2D1::Ellipse(D2D1::Point2F(b.right, b.bottom), 5.0f, 5.0f);
+                    rt->FillEllipse(hdl, whiteBr.Get());
+                    rt->DrawEllipse(hdl, selBrush.Get(), 1.8f);
+                }
             }
         }
     }

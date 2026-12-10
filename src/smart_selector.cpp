@@ -6,20 +6,20 @@ namespace yg {
 
 namespace {
 
-constexpr double kQueryBudgetMs = 14.0;
-constexpr int    kMaxUiaDepth   = 14;
-constexpr int    kMaxChildrenExpand = 128;
-
-inline double nowMs() {
-    static LARGE_INTEGER freq = []() {
-        LARGE_INTEGER f{};
-        QueryPerformanceFrequency(&f);
-        return f;
-    }();
-    LARGE_INTEGER t{};
-    QueryPerformanceCounter(&t);
-    return static_cast<double>(t.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
-}
+// 参考 snow-shot：kScreenshotSelectionMinimumSize = 1.0
+constexpr int kMinRegionSize = 1;
+// 链头小到不可用的装饰/隐藏节点直接丢弃（kMinRegionSize=1 的必要保护）
+constexpr int kMinUsableSize = 8;
+// 单窗口节点数上限（正常 200~600，防异常窗口撑爆内存）
+constexpr UINT kMaxNodes = 12000;
+// 建树队列长度上限（鼠标快速划过多个窗口时只保留最近几个）
+constexpr size_t kMaxBuildQueue = 6;
+// 预热窗口数：Z 序最前几个（鼠标最可能先碰到的）
+constexpr int kPrebuildWindows = 3;
+// 目标窗口无响应时跳过 UIA（跨进程调用会把后台线程一起拖死），直接退化为窗口级
+constexpr UINT kHungProbeMs = 100;
+// 上溯层数保护
+constexpr int kMaxAncestors = 64;
 
 inline int64_t rectArea(const RECT& r) {
     int64_t w = std::max<int64_t>(0, static_cast<int64_t>(r.right) - r.left);
@@ -32,22 +32,17 @@ inline bool clampRectTo(RECT& r, const RECT& bounds) {
     r.top    = std::clamp(r.top,    bounds.top,  bounds.bottom);
     r.right  = std::clamp(r.right,  bounds.left, bounds.right);
     r.bottom = std::clamp(r.bottom, bounds.top,  bounds.bottom);
-    return (r.right - r.left >= 10) && (r.bottom - r.top >= 10);
+    return (r.right - r.left >= kMinRegionSize) && (r.bottom - r.top >= kMinRegionSize);
 }
 
-inline bool rectNearlySame(const RECT& a, const RECT& b) {
-    if (std::abs(a.left - b.left) <= 4 && std::abs(a.top - b.top) <= 4 &&
-        std::abs(a.right - b.right) <= 4 && std::abs(a.bottom - b.bottom) <= 4) {
-        return true;
-    }
-    int il = std::max(a.left, b.left);
-    int it = std::max(a.top, b.top);
-    int ir = std::min(a.right, b.right);
-    int ib = std::min(a.bottom, b.bottom);
-    if (ir <= il || ib <= it) return false;
-    double inter = static_cast<double>(ir - il) * static_cast<double>(ib - it);
-    double uni = static_cast<double>(rectArea(a) + rectArea(b)) - inter;
-    return uni > 0.0 && (inter / uni) > 0.93;
+inline bool rectSame(const RECT& a, const RECT& b) {
+    return std::abs(a.left - b.left) <= 1 && std::abs(a.top - b.top) <= 1 &&
+           std::abs(a.right - b.right) <= 1 && std::abs(a.bottom - b.bottom) <= 1;
+}
+
+inline bool rectContains(const RECT& outer, const RECT& inner) {
+    return outer.left <= inner.left + 1 && outer.top <= inner.top + 1 &&
+           outer.right >= inner.right - 1 && outer.bottom >= inner.bottom - 1;
 }
 
 RECT getMonitorLocalRect(POINT screenPt, const RECT& virtualBounds) {
@@ -61,42 +56,59 @@ RECT getMonitorLocalRect(POINT screenPt, const RECT& virtualBounds) {
     return RECT{ 0, 0, rectW(virtualBounds), rectH(virtualBounds) };
 }
 
-// 规范化候选层级链：全部包含 localPt、裁剪至 fullBounds、按面积从小到大排序并去重
-std::vector<RECT> normalizeChain(std::vector<RECT> raw, POINT localPt, const RECT& fullBounds, const RECT& monRect) {
-    std::vector<RECT> valid;
-    valid.reserve(raw.size() + 1);
+// UIA 树节点（扁平存放，parent 为数组下标）
+struct ElemNode {
+    RECT rect{};
+    int parent = -1;
+};
+
+// 规范化候选层级链（snow-shot 的 hit path 语义：从最深元素到最外层窗口的祖先路径）
+std::vector<RECT> normalizeChain(std::vector<RECT> raw, POINT localPt, const RECT& fullBounds,
+                                 const RECT& monRect, const RECT& deskRect) {
+    std::vector<RECT> uniq;
+    uniq.reserve(raw.size() + 2);
     for (RECT r : raw) {
         if (!clampRectTo(r, fullBounds)) continue;
         if (!PtInRect(&r, localPt)) continue;
-        valid.push_back(r);
+        bool dup = false;
+        for (const RECT& kept : uniq) {
+            if (rectSame(kept, r)) { dup = true; break; }
+        }
+        if (!dup) uniq.push_back(r);
     }
-    RECT mon = monRect;
-    if (clampRectTo(mon, fullBounds) && PtInRect(&mon, localPt)) {
-        valid.push_back(mon);
+    for (RECT r : { monRect, deskRect }) {
+        if (!clampRectTo(r, fullBounds) || !PtInRect(&r, localPt)) continue;
+        bool dup = false;
+        for (const RECT& kept : uniq) {
+            if (rectSame(kept, r)) { dup = true; break; }
+        }
+        if (!dup) uniq.push_back(r);
     }
+    if (uniq.empty()) uniq.push_back(monRect);
 
-    std::stable_sort(valid.begin(), valid.end(), [](const RECT& a, const RECT& b) {
+    std::stable_sort(uniq.begin(), uniq.end(), [](const RECT& a, const RECT& b) {
         return rectArea(a) < rectArea(b);
     });
 
     std::vector<RECT> out;
-    out.reserve(valid.size());
-    for (const RECT& r : valid) {
-        bool dup = false;
-        for (const RECT& kept : out) {
-            if (rectNearlySame(r, kept)) { dup = true; break; }
-        }
-        if (!dup) out.push_back(r);
+    out.reserve(uniq.size());
+    out.push_back(uniq[0]);
+    for (size_t i = 1; i < uniq.size(); ++i) {
+        const RECT& cur = out.back();
+        const RECT& cand = uniq[i];
+        if (!rectContains(cand, cur)) continue;
+        if (rectArea(cand) <= rectArea(cur)) continue;  // 只往前推进，不过滤小幅增长
+        out.push_back(cand);
     }
-    if (out.empty()) {
-        out.push_back(mon);
+    while (out.size() > 1 &&
+           (rectW(out.front()) < kMinUsableSize || rectH(out.front()) < kMinUsableSize)) {
+        out.erase(out.begin());
     }
     return out;
 }
 
-// 第 1 层补充：枚举指定顶层窗口下可见且包含 screenPt 的子 HWND 矩形（轻量无跨进程 COM 开销）
+// 窗口内可见子 HWND 矩形（同进程枚举，无跨进程 COM 开销；补 UIA 可能漏掉的子窗口）
 struct ChildHwndCtx {
-    POINT screenPt{};
     RECT virtualBounds{};
     RECT winLocalRect{};
     std::vector<RECT> out;
@@ -107,254 +119,54 @@ BOOL CALLBACK enumChildProc(HWND hwnd, LPARAM lp) {
     if (!IsWindowVisible(hwnd)) return TRUE;
     RECT rc{};
     if (!GetWindowRect(hwnd, &rc)) return TRUE;
-    if (!PtInRect(&rc, ctx->screenPt)) return TRUE;
     OffsetRect(&rc, -ctx->virtualBounds.left, -ctx->virtualBounds.top);
-    if (clampRectTo(rc, ctx->winLocalRect)) {
-        ctx->out.push_back(rc);
+    RECT clipped{};
+    if (IntersectRect(&clipped, &rc, &ctx->winLocalRect)) {
+        if (clampRectTo(clipped, ctx->winLocalRect)) ctx->out.push_back(clipped);
     }
     return TRUE;
 }
 
-inline int colorDistL1(uint32_t p1, uint32_t p2) {
-    int db = std::abs(static_cast<int>(p1 & 255u) - static_cast<int>(p2 & 255u));
-    int dg = std::abs(static_cast<int>((p1 >> 8) & 255u) - static_cast<int>((p2 >> 8) & 255u));
-    int dr = std::abs(static_cast<int>((p1 >> 16) & 255u) - static_cast<int>((p2 >> 16) & 255u));
-    return dr + dg + db;
-}
-
-// 第 3 层：纯 C++ 轻量视觉矩形补盲（耗时 < 3ms，零 OpenCV）
-// 针对无 UIA 细粒度子元素的画面（图片查看器、游戏、远程桌面、未开放无障碍的界面）自动吸附卡片/面板/图片矩形
-void detectVisualRegionsAt(const ImageBuffer& img, const RECT& winRect, POINT pt, std::vector<RECT>& out) {
-    if (img.empty()) return;
-    RECT wb = winRect;
-    RECT imgBounds{ 0, 0, img.width, img.height };
-    if (!clampRectTo(wb, imgBounds) || !PtInRect(&wb, pt)) return;
-
-    const int ww = rectW(wb);
-    const int wh = rectH(wb);
-    if (ww < 60 || wh < 60) return;
-
-    // 限制视觉扫描半径（最大以鼠标为中心 1100x800），兼顾大屏卡片吸附与 3ms 极速
-    const int rx0 = std::max<int>(wb.left, pt.x - 550);
-    const int rx1 = std::min<int>(wb.right - 1, pt.x + 550);
-    const int ry0 = std::max<int>(wb.top, pt.y - 400);
-    const int ry1 = std::min<int>(wb.bottom - 1, pt.y + 400);
-    const int64_t winArea = rectArea(wb);
-
-    // 路 A：强直线边围合盒探测（优先吸附网页卡片、图片边框、对话框、面板、表格格）
-    // 以 2px 步长从鼠标点向外分别扫描左/右垂直强边与上/下水平强边
-    auto findVerticalEdge = [&](int startX, int dir) -> int {
-        int bestX = -1;
-        const int limitX = (dir < 0) ? rx0 : rx1;
-        const int spanY = std::min<int>(96, std::min<int>(pt.y - ry0, ry1 - pt.y) + 48);
-        const int yLo = std::max<int>(ry0 + 1, pt.y - spanY);
-        const int yHi = std::min<int>(ry1 - 1, pt.y + spanY);
-        const int samples = std::max(1, (yHi - yLo) / 3 + 1);
-
-        for (int x = startX + dir * 6; (dir < 0 ? x > limitX + 1 : x < limitX - 1); x += dir * 2) {
-            int strong = 0;
-            for (int y = yLo; y <= yHi; y += 3) {
-                int d = colorDistL1(img.pixelAt(x - 1, y), img.pixelAt(x + 1, y));
-                if (d >= 36) ++strong;
-            }
-            if (strong * 100 >= samples * 58) {
-                // 精调 1px 到梯度峰值
-                int xBest = x, peak = strong;
-                for (int dx : { -1, 1 }) {
-                    int cx = x + dx;
-                    if (cx <= rx0 || cx >= rx1) continue;
-                    int s = 0;
-                    for (int y = yLo; y <= yHi; y += 3) {
-                        if (colorDistL1(img.pixelAt(cx - 1, y), img.pixelAt(cx + 1, y)) >= 36) ++s;
-                    }
-                    if (s > peak) { peak = s; xBest = cx; }
-                }
-                bestX = xBest;
-                break;
-            }
-        }
-        return bestX;
-    };
-
-    auto findHorizontalEdge = [&](int startY, int dir, int xLo, int xHi) -> int {
-        int bestY = -1;
-        const int limitY = (dir < 0) ? ry0 : ry1;
-        const int samples = std::max(1, (xHi - xLo) / 3 + 1);
-        for (int y = startY + dir * 6; (dir < 0 ? y > limitY + 1 : y < limitY - 1); y += dir * 2) {
-            int strong = 0;
-            for (int x = xLo; x <= xHi; x += 3) {
-                int d = colorDistL1(img.pixelAt(x, y - 1), img.pixelAt(x, y + 1));
-                if (d >= 36) ++strong;
-            }
-            if (strong * 100 >= samples * 55) {
-                int yBest = y, peak = strong;
-                for (int dy : { -1, 1 }) {
-                    int cy = y + dy;
-                    if (cy <= ry0 || cy >= ry1) continue;
-                    int s = 0;
-                    for (int x = xLo; x <= xHi; x += 3) {
-                        if (colorDistL1(img.pixelAt(x, cy - 1), img.pixelAt(x, cy + 1)) >= 36) ++s;
-                    }
-                    if (s > peak) { peak = s; yBest = cy; }
-                }
-                bestY = yBest;
-                break;
-            }
-        }
-        return bestY;
-    };
-
-    int lx = findVerticalEdge(pt.x, -1);
-    int rx = findVerticalEdge(pt.x,  1);
-    if (lx >= 0 && rx >= 0 && rx - lx >= 24) {
-        int ty = findHorizontalEdge(pt.y, -1, lx + 2, rx - 2);
-        int by = findHorizontalEdge(pt.y,  1, lx + 2, rx - 2);
-        if (ty >= 0 && by >= 0 && by - ty >= 24) {
-            // 二次校验：沿最终 [ty, by] 精炼左右垂直边闭合度，防止误吸半截线
-            int vSamples = std::max(1, (by - ty) / 3);
-            int lHits = 0, rHits = 0;
-            for (int y = ty + 2; y <= by - 2; y += 3) {
-                if (colorDistL1(img.pixelAt(lx - 1, y), img.pixelAt(lx + 1, y)) >= 32) ++lHits;
-                if (colorDistL1(img.pixelAt(rx - 1, y), img.pixelAt(rx + 1, y)) >= 32) ++rHits;
-            }
-            if (lHits * 100 >= vSamples * 48 && rHits * 100 >= vSamples * 48) {
-                RECT cand{ lx, ty, rx, by };
-                int64_t ca = rectArea(cand);
-                if (ca >= 576 && ca * 100 <= winArea * 88) {
-                    out.push_back(cand);
-                }
-            }
-        }
-    }
-
-    // 路 B：均匀底色块（按钮/提示框/卡片）快速四向同色边界扩展
-    const uint32_t seed = img.pixelAt(pt.x, pt.y);
-    int seedVar = 0;
-    for (int dy = -2; dy <= 2; dy += 2) {
-        for (int dx = -2; dx <= 2; dx += 2) {
-            seedVar = std::max(seedVar, colorDistL1(seed, img.pixelAt(pt.x + dx, pt.y + dy)));
-        }
-    }
-    if (seedVar <= 18) {
-        constexpr int kTol = 22;
-        auto scanSame = [&](int dx, int dy, int maxSteps) -> int {
-            int lastGood = 0;
-            int miss = 0;
-            for (int s = 1; s <= maxSteps; ++s) {
-                int nx = pt.x + dx * s;
-                int ny = pt.y + dy * s;
-                if (nx < rx0 || nx > rx1 || ny < ry0 || ny > ry1) break;
-                if (colorDistL1(seed, img.pixelAt(nx, ny)) <= kTol) {
-                    lastGood = s;
-                    miss = 0;
-                } else if (++miss >= 3) {
-                    break;
-                }
-            }
-            return lastGood;
-        };
-        int dL = scanSame(-1, 0, static_cast<int>(pt.x) - rx0);
-        int dR = scanSame( 1, 0, rx1 - static_cast<int>(pt.x));
-        int dT = scanSame( 0, -1, static_cast<int>(pt.y) - ry0);
-        int dB = scanSame( 0,  1, ry1 - static_cast<int>(pt.y));
-        RECT card{ pt.x - dL, pt.y - dT, pt.x + dR + 1, pt.y + dB + 1 };
-        int cw = rectW(card), ch = rectH(card);
-        int64_t ca = rectArea(card);
-        if (cw >= 24 && ch >= 18 && ca * 100 <= winArea * 78) {
-            // 验证卡片四边外侧 2px 确实与种子色存在明显色差边界（避免在纯白空白大背景乱框一块）
-            int diffSides = 0;
-            auto sideDiff = [&](int x1, int y1, int x2, int y2, int ox, int oy) -> bool {
-                int hits = 0, total = 0;
-                for (int i = 1; i <= 9; ++i) {
-                    int x = x1 + ((x2 - x1) * i) / 10 + ox;
-                    int y = y1 + ((y2 - y1) * i) / 10 + oy;
-                    if (x < 0 || x >= img.width || y < 0 || y >= img.height) continue;
-                    ++total;
-                    if (colorDistL1(seed, img.pixelAt(x, y)) >= 28) ++hits;
-                }
-                return total >= 4 && hits * 10 >= total * 6;
-            };
-            if (sideDiff(card.left, card.top, card.right, card.top, 0, -2)) ++diffSides;
-            if (sideDiff(card.left, card.bottom, card.right, card.bottom, 0, 2)) ++diffSides;
-            if (sideDiff(card.left, card.top, card.left, card.bottom, -2, 0)) ++diffSides;
-            if (sideDiff(card.right, card.top, card.right, card.bottom, 2, 0)) ++diffSides;
-            if (diffSides >= 3) {
-                out.push_back(card);
-            }
-        }
-    }
-}
-
-// UIA 懒加载树节点（仅在后台 MTA 线程访问，确保 100% COM 线程安全）
-struct UiaNode {
-    ComPtr<IUIAutomationElement> elem;
-    RECT localRect{};
-    int controlType = 0;
-    bool childrenLoaded = false;
-    std::vector<std::unique_ptr<UiaNode>> children;
-};
-
-struct WindowUiaCache {
-    HWND hwnd = nullptr;
-    RECT winLocalRect{};
-    bool rootTried = false;
-    std::unique_ptr<UiaNode> root;
-    bool childHwndsLoaded = false;
-    std::vector<RECT> childHwndRects;
-};
-
 } // namespace
 
 struct SmartSelector::Impl {
-    // 共享配置与状态（mutex_ 保护）
-    std::mutex mutex_;
-    std::mutex imgReadMu_; // 保护 screenImg_ 只读访问与 endSession 销毁同步，杜绝悬空指针竞态
+    // ---- 会话与建树队列（mu_ 保护）----
+    std::mutex mu_;
     std::condition_variable cv_;
-    bool stopThread_ = false;
-    bool sessionActive_ = false;
-    uint32_t sessionId_ = 0;
-    bool clearCachePending_ = false;
+    bool stop_ = false;
+    bool active_ = false;
+    uint32_t sid_ = 0;
+    RECT vBounds_{};
+    std::vector<WindowCandidate> wins_;
+    HWND notify_ = nullptr;
+    UINT msg_ = 0;
+    std::vector<HWND> buildQueue_;
 
-    RECT virtualBounds_{};
-    const ImageBuffer* screenImg_ = nullptr;
-    std::vector<WindowCandidate> topWindows_;
-    HWND notifyHwnd_ = nullptr;
-    UINT notifyMsg_ = 0;
+    // ---- 每个窗口的元素树（treeMu_ 保护，主线程读、后台写）----
+    std::mutex treeMu_;
+    struct WinTree {
+        bool ready = false;
+        bool queued = false;  // 已在建树队列里
+        int attempts = 0;     // 失败次数（provider 首次常失败，允许重试一次）
+        std::vector<ElemNode> nodes;
+    };
+    std::unordered_map<HWND, WinTree> trees_;
 
-    // 异步查询槽位（只保留最新一次请求，老请求自动覆盖丢弃，零积压）
-    bool hasPendingQuery_ = false;
-    POINT pendingPt_{};
-    uint32_t pendingSeq_ = 0;
-    uint32_t pendingSessionId_ = 0;
+    enum class BuildResult { Ok, Empty, Failed };
 
-    // 最新完成的异步结果
-    uint32_t resultSeq_ = 0;
-    uint32_t resultSessionId_ = 0;
-    std::vector<RECT> resultChain_;
+    std::thread th_;
 
-    // 纯数据快速缓存（供主线程 0ms 同步查询命中已探测过的元素矩形）
-    std::unordered_map<HWND, std::vector<RECT>> fastRectsByWin_;
-
-    std::thread worker_;
-
-    // 以下成员仅由后台 MTA 线程独占读写
+    // ---- 仅 worker 线程访问 ----
     ComPtr<IUIAutomation> uia_;
     ComPtr<IUIAutomationCacheRequest> cacheReq_;
-    std::unordered_map<HWND, WindowUiaCache> winCaches_;
+    ComPtr<IUIAutomationCondition> trueCond_;
+    bool uiaTried_ = false;
 
-    void startThreadIfNeeded() {
-        if (worker_.joinable()) return;
-        {
-            std::lock_guard<std::mutex> lk(mutex_);
-            stopThread_ = false;
-            clearCachePending_ = false;
-            hasPendingQuery_ = false;
-        }
-        worker_ = std::thread([this]() { workerMain(); });
-    }
-
-    bool initUiaOnWorker() {
+    bool ensureUia() {
         if (uia_) return true;
+        if (uiaTried_) return false;  // 失败不重试，避免每次建树白付 COM 冷启动
+        uiaTried_ = true;
+
         ComPtr<IUIAutomation> inst;
         HRESULT hr = CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER,
                                       IID_PPV_ARGS(&inst));
@@ -364,289 +176,228 @@ struct SmartSelector::Impl {
         }
         if (FAILED(hr) || !inst) return false;
 
-        // 限制跨进程 COM 超时，防止无响应/僵尸窗口拖死智能选区
+        // 跨进程 provider 卡死保护
         ComPtr<IUIAutomation2> uia2;
         if (SUCCEEDED(inst.As(&uia2)) && uia2) {
             uia2->put_ConnectionTimeout(150);
             uia2->put_TransactionTimeout(200);
         }
 
-        ComPtr<IUIAutomationCacheRequest> req;
-        if (FAILED(inst->CreateCacheRequest(&req)) || !req) return false;
-        req->AddProperty(UIA_BoundingRectanglePropertyId);
-        req->AddProperty(UIA_ControlTypePropertyId);
-        req->AddProperty(UIA_IsOffscreenPropertyId);
-        req->put_TreeScope(static_cast<TreeScope>(TreeScope_Element | TreeScope_Children));
-        req->put_AutomationElementMode(AutomationElementMode_Full);
+        if (FAILED(inst->CreateCacheRequest(&cacheReq_)) || !cacheReq_) return false;
+        cacheReq_->AddProperty(UIA_BoundingRectanglePropertyId);
+        cacheReq_->AddProperty(UIA_IsOffscreenPropertyId);
+        cacheReq_->put_AutomationElementMode(AutomationElementMode_Full);
+
+        if (FAILED(inst->CreateTrueCondition(&trueCond_)) || !trueCond_) return false;
 
         uia_ = std::move(inst);
-        cacheReq_ = std::move(req);
         return true;
     }
 
-    static bool extractNodeRect(IUIAutomationElement* el, const RECT& vBounds,
-                                const RECT& clipRect, RECT& outLocal, int& outCtrlType) {
-        if (!el) return false;
-        BOOL offscreen = FALSE;
-        if (SUCCEEDED(el->get_CachedIsOffscreen(&offscreen)) && offscreen) {
-            return false;
-        }
-        RECT rc{};
-        if (FAILED(el->get_CachedBoundingRectangle(&rc))) return false;
-        if (rc.right <= rc.left || rc.bottom <= rc.top) return false;
-        OffsetRect(&rc, -vBounds.left, -vBounds.top);
-        if (!clampRectTo(rc, clipRect)) return false;
+    // 后台线程：把一个窗口的整棵 UIA 树取成纯数据（矩形 + 父子关系）
+    BuildResult buildTree(HWND hwnd, const RECT& vBounds, const RECT& winLocal,
+                          std::vector<ElemNode>& out) {
+        out.clear();
+        if (!ensureUia()) return BuildResult::Failed;
 
-        CONTROLTYPEID ct = 0;
-        if (SUCCEEDED(el->get_CachedControlType(&ct))) {
-            outCtrlType = static_cast<int>(ct);
-        } else {
-            outCtrlType = 0;
-        }
-        outLocal = rc;
-        return true;
-    }
-
-    void expandNodeChildren(UiaNode& node, const RECT& vBounds, const RECT& winRect,
-                            double deadlineMs, uint32_t reqSeq) {
-        if (node.childrenLoaded || !node.elem || !uia_ || !cacheReq_) return;
-        if (nowMs() >= deadlineMs) return;
-        {
-            std::lock_guard<std::mutex> lk(mutex_);
-            if (pendingSeq_ != reqSeq || !sessionActive_) return;
+        // 目标窗口无响应时不做 UIA，直接退化为窗口级
+        DWORD_PTR alive = 0;
+        if (!SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, kHungProbeMs,
+                                 &alive)) {
+            return BuildResult::Failed;
         }
 
-        // 用 UpdatedCache 一次性批量拉取子元素及三项核心属性（单次 RPC，极大减少跨进程开销）
-        ComPtr<IUIAutomationElement> updated;
-        if (FAILED(node.elem->BuildUpdatedCache(cacheReq_.Get(), &updated)) || !updated) {
-            node.childrenLoaded = true;
-            return;
-        }
-        node.elem = updated;
+        ComPtr<IUIAutomationElement> root;
+        if (FAILED(uia_->ElementFromHandle(hwnd, &root)) || !root) return BuildResult::Failed;
+
         ComPtr<IUIAutomationElementArray> arr;
-        if (FAILED(updated->GetCachedChildren(&arr)) || !arr) {
-            node.childrenLoaded = true;
-            return;
+        if (FAILED(root->FindAllBuildCache(TreeScope_Subtree, trueCond_.Get(), cacheReq_.Get(),
+                                           &arr)) ||
+            !arr) {
+            return BuildResult::Failed;
         }
-        int len = 0;
-        if (FAILED(arr->get_Length(&len)) || len <= 0) {
-            node.childrenLoaded = true;
-            return;
-        }
-        const int cap = std::min(len, kMaxChildrenExpand);
-        node.children.reserve(static_cast<size_t>(cap));
-        for (int i = 0; i < cap; ++i) {
-            ComPtr<IUIAutomationElement> ch;
-            if (FAILED(arr->GetElement(i, &ch)) || !ch) continue;
-            RECT lrc{};
-            int ct = 0;
-            if (!extractNodeRect(ch.Get(), vBounds, winRect, lrc, ct)) continue;
-            auto child = std::make_unique<UiaNode>();
-            child->elem = std::move(ch);
-            child->localRect = lrc;
-            child->controlType = ct;
-            node.children.push_back(std::move(child));
-        }
-        node.childrenLoaded = true;
-    }
 
-    void drillUiaNode(UiaNode& node, POINT localPt, const RECT& vBounds, const RECT& winRect,
-                      int depth, double deadlineMs, uint32_t reqSeq,
-                      std::vector<RECT>& outChain, std::vector<RECT>& newlyDiscovered) {
-        if (!PtInRect(&node.localRect, localPt)) return;
-        outChain.push_back(node.localRect);
-        if (depth >= kMaxUiaDepth || nowMs() >= deadlineMs) return;
+        int count = 0;
+        arr->get_Length(&count);
+        if (count <= 0) return BuildResult::Empty;
+        const int n = std::min<int>(count, static_cast<int>(kMaxNodes));
 
-        if (!node.childrenLoaded) {
-            expandNodeChildren(node, vBounds, winRect, deadlineMs, reqSeq);
-            for (const auto& ch : node.children) {
-                newlyDiscovered.push_back(ch->localRect);
+        // 第一遍：逐节点读缓存矩形（本地缓存，不跨进程），转成虚拟桌面局部坐标
+        struct RawNode {
+            RECT rect{};
+            bool hasRect = false;
+        };
+        std::vector<RawNode> raw;
+        raw.resize(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            ComPtr<IUIAutomationElement> e;
+            if (FAILED(arr->GetElement(i, &e)) || !e) continue;
+
+            RECT rc{};
+            if (FAILED(e->get_CachedBoundingRectangle(&rc))) continue;
+            if (rc.right <= rc.left || rc.bottom <= rc.top) continue;
+
+            BOOL offscreen = FALSE;
+            bool visible = true;
+            if (SUCCEEDED(e->get_CachedIsOffscreen(&offscreen))) visible = (offscreen == FALSE);
+            if (!visible) continue;
+
+            OffsetRect(&rc, -vBounds.left, -vBounds.top);
+            RECT clipped{};
+            if (!IntersectRect(&clipped, &rc, &winLocal)) continue;
+            if (!clampRectTo(clipped, winLocal)) continue;
+
+            raw[static_cast<size_t>(i)].rect = clipped;
+            raw[static_cast<size_t>(i)].hasRect = true;
+        }
+
+        // 第二遍：用 FindAll 的前序顺序 + 矩形包含关系还原父子（geometry.rs 的
+        // "父先子后" 语义：父一定排在子之前，所以用栈就能重建）
+        out.resize(static_cast<size_t>(n));
+        std::vector<int> stack;
+        stack.reserve(32);
+        for (int i = 0; i < n; ++i) {
+            out[static_cast<size_t>(i)].parent = stack.empty() ? -1 : stack.back();
+            if (!raw[static_cast<size_t>(i)].hasRect) continue;  // 无矩形的容器节点：不参与几何回溯
+            const RECT& rc = raw[static_cast<size_t>(i)].rect;
+            while (!stack.empty()) {
+                const RECT& top = raw[static_cast<size_t>(stack.back())].rect;
+                if (rectContains(top, rc)) break;
+                stack.pop_back();
             }
+            out[static_cast<size_t>(i)].rect = rc;
+            stack.push_back(i);
         }
-        if (node.children.empty()) return;
 
-        // 筛选包含 localPt 的子节点，按面积从小到大择优深入（最多探 2 个重叠候选，防止兄妹遮挡漏命中）
-        std::vector<UiaNode*> hits;
-        for (const auto& ch : node.children) {
-            if (PtInRect(&ch->localRect, localPt)) {
-                hits.push_back(ch.get());
+        // 去掉没有矩形的占位节点（保留索引会让后续 parent 失效，这里统一重映射）
+        std::vector<int> remap(static_cast<size_t>(n), -1);
+        std::vector<ElemNode> compact;
+        compact.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            if (!raw[static_cast<size_t>(i)].hasRect) continue;
+            remap[static_cast<size_t>(i)] = static_cast<int>(compact.size());
+            ElemNode node;
+            node.rect = out[static_cast<size_t>(i)].rect;
+            node.parent = out[static_cast<size_t>(i)].parent;
+            compact.push_back(node);
+        }
+        for (ElemNode& node : compact) {
+            int p = node.parent;
+            while (p >= 0 && remap[static_cast<size_t>(p)] < 0) {
+                p = out[static_cast<size_t>(p)].parent;
             }
+            node.parent = (p >= 0) ? remap[static_cast<size_t>(p)] : -1;
         }
-        if (hits.empty()) return;
-        std::stable_sort(hits.begin(), hits.end(), [](const UiaNode* a, const UiaNode* b) {
-            return rectArea(a->localRect) < rectArea(b->localRect);
-        });
+        out = std::move(compact);
 
-        const size_t maxBranch = std::min<size_t>(2, hits.size());
-        for (size_t i = 0; i < maxBranch; ++i) {
-            if (nowMs() >= deadlineMs) break;
-            drillUiaNode(*hits[i], localPt, vBounds, winRect, depth + 1,
-                         deadlineMs, reqSeq, outChain, newlyDiscovered);
+        // 子 HWND 补进树（作为窗口的直接子级；UIA 树有时不含这些中间层）
+        ChildHwndCtx ctx{ vBounds, winLocal, {} };
+        EnumChildWindows(hwnd, enumChildProc, reinterpret_cast<LPARAM>(&ctx));
+        for (const RECT& r : ctx.out) {
+            ElemNode node;
+            node.rect = r;
+            node.parent = -1;
+            out.push_back(node);
         }
+        return out.empty() ? BuildResult::Empty : BuildResult::Ok;
     }
 
     void workerMain() {
-        HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        uiaTried_ = false;  // 线程是新的（releaseIdle 后重建），必须允许重新尝试 COM
         for (;;) {
-            POINT pt{};
-            uint32_t seq = 0;
-            uint32_t sessId = 0;
-            RECT vBounds{};
-            const ImageBuffer* imgPtr = nullptr;
-            std::vector<WindowCandidate> wins;
-            HWND notifyHwnd = nullptr;
-            UINT notifyMsg = 0;
+            HWND target = nullptr;
+            RECT vBounds{}, winLocal{};
+            HWND notify = nullptr;
+            UINT msg = 0;
+            uint32_t sid = 0;
+            bool found = false;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stop_ || (active_ && !buildQueue_.empty()); });
+                if (stop_) break;
+                target = buildQueue_.front();
+                buildQueue_.erase(buildQueue_.begin());
+                vBounds = vBounds_;
+                notify = notify_;
+                msg = msg_;
+                sid = sid_;
+                for (const auto& w : wins_) {
+                    if (w.hwnd == target) { winLocal = w.rect; found = true; break; }
+                }
+            }
+
+            std::vector<ElemNode> nodes;
+            BuildResult res = BuildResult::Failed;
+            if (found && target) res = buildTree(target, vBounds, winLocal, nodes);
 
             {
-                std::unique_lock<std::mutex> lk(mutex_);
-                cv_.wait(lk, [&]() {
-                    return stopThread_ || clearCachePending_ || hasPendingQuery_;
-                });
-                if (clearCachePending_) {
-                    clearCachePending_ = false;
-                    lk.unlock();
-                    winCaches_.clear();
-                    continue;
+                std::lock_guard<std::mutex> lk(treeMu_);
+                WinTree& slot = trees_[target];
+                slot.queued = false;
+                if (res == BuildResult::Failed) {
+                    // provider 首次常失败（无障碍树刚被唤醒），允许重试一次再放弃
+                    slot.attempts++;
+                    slot.ready = (slot.attempts >= 2);
+                } else {
+                    slot.ready = true;  // Empty 也算就绪：自绘窗口本来就没有子元素几何
                 }
-                if (stopThread_) break;
-                if (!hasPendingQuery_ || !sessionActive_) {
-                    hasPendingQuery_ = false;
-                    continue;
-                }
-                hasPendingQuery_ = false;
-                pt = pendingPt_;
-                seq = pendingSeq_;
-                sessId = pendingSessionId_;
-                vBounds = virtualBounds_;
-                imgPtr = screenImg_;
-                wins = topWindows_;
-                notifyHwnd = notifyHwnd_;
-                notifyMsg = notifyMsg_;
+                slot.nodes = std::move(nodes);
             }
 
-            const RECT fullBounds{ 0, 0, rectW(vBounds), rectH(vBounds) };
-            const POINT screenPt{ pt.x + vBounds.left, pt.y + vBounds.top };
-            const RECT monRect = getMonitorLocalRect(screenPt, vBounds);
-
-            // 找到鼠标下最顶层窗口
-            const WindowCandidate* hitWin = nullptr;
-            for (const auto& w : wins) {
-                if (PtInRect(&w.rect, pt)) {
-                    hitWin = &w;
-                    break;
-                }
-            }
-
-            std::vector<RECT> raw;
-            if (hitWin) {
-                raw.push_back(hitWin->rect);
-                auto& wc = winCaches_[hitWin->hwnd];
-                wc.hwnd = hitWin->hwnd;
-                wc.winLocalRect = hitWin->rect;
-
-                // 第 1 层：子 HWND 树
-                ChildHwndCtx cctx{ screenPt, vBounds, hitWin->rect, {} };
-                EnumChildWindows(hitWin->hwnd, enumChildProc, reinterpret_cast<LPARAM>(&cctx));
-                for (const RECT& cr : cctx.out) raw.push_back(cr);
-
-                // 第 2 层：UIA 惰性分层探测（≤ 14ms 时间预算）
-                std::vector<RECT> newlyDiscovered;
-                if (initUiaOnWorker()) {
-                    const double deadline = nowMs() + kQueryBudgetMs;
-                    if (!wc.rootTried) {
-                        wc.rootTried = true;
-                        ComPtr<IUIAutomationElement> rootEl;
-                        if (SUCCEEDED(uia_->ElementFromHandleBuildCache(hitWin->hwnd, cacheReq_.Get(), &rootEl)) && rootEl) {
-                            auto rootNode = std::make_unique<UiaNode>();
-                            rootNode->elem = rootEl;
-                            rootNode->localRect = hitWin->rect;
-                            // 趁着初次 BuildCache 已经带回第 1 层孩子，直接填进缓存
-                            ComPtr<IUIAutomationElementArray> arr;
-                            if (SUCCEEDED(rootEl->GetCachedChildren(&arr)) && arr) {
-                                int len = 0;
-                                if (SUCCEEDED(arr->get_Length(&len)) && len > 0) {
-                                    int cap = std::min(len, kMaxChildrenExpand);
-                                    rootNode->children.reserve(static_cast<size_t>(cap));
-                                    for (int i = 0; i < cap; ++i) {
-                                        ComPtr<IUIAutomationElement> ch;
-                                        if (FAILED(arr->GetElement(i, &ch)) || !ch) continue;
-                                        RECT lrc{};
-                                        int ct = 0;
-                                        if (!extractNodeRect(ch.Get(), vBounds, hitWin->rect, lrc, ct)) continue;
-                                        auto child = std::make_unique<UiaNode>();
-                                        child->elem = std::move(ch);
-                                        child->localRect = lrc;
-                                        child->controlType = ct;
-                                        newlyDiscovered.push_back(lrc);
-                                        rootNode->children.push_back(std::move(child));
-                                    }
-                                    rootNode->childrenLoaded = true;
-                                }
-                            }
-                            wc.root = std::move(rootNode);
-                        }
-                    }
-                    if (wc.root) {
-                        drillUiaNode(*wc.root, pt, vBounds, hitWin->rect, 0,
-                                     deadline, seq, raw, newlyDiscovered);
-                    }
-                }
-
-                // 检查是否已找到明显细于顶层窗口的子元素；若没有则启动第 3 层纯 C++ 视觉矩形补盲
-                const int64_t winArea = std::max<int64_t>(1, rectArea(hitWin->rect));
-                bool hasFineSubElem = false;
-                for (const RECT& r : raw) {
-                    int64_t a = rectArea(r);
-                    if (a >= 400 && a * 100 < winArea * 82) {
-                        hasFineSubElem = true;
-                        break;
-                    }
-                }
-                if (!hasFineSubElem && imgPtr) {
-                    std::lock_guard<std::mutex> imgLk(imgReadMu_);
-                    bool stillValid = false;
-                    {
-                        std::lock_guard<std::mutex> lk(mutex_);
-                        stillValid = (sessionActive_ && sessionId_ == sessId && screenImg_ == imgPtr);
-                    }
-                    if (stillValid && !imgPtr->empty()) {
-                        detectVisualRegionsAt(*imgPtr, hitWin->rect, pt, raw);
-                    }
-                }
-
-                // 把新发现的纯 RECT 同步回主线程快查表（供后续鼠标划过同一区域 0ms 即时命中）
-                if (!newlyDiscovered.empty()) {
-                    std::lock_guard<std::mutex> lk(mutex_);
-                    if (sessionActive_ && sessionId_ == sessId) {
-                        auto& dst = fastRectsByWin_[hitWin->hwnd];
-                        if (dst.size() < 2048) {
-                            dst.insert(dst.end(), newlyDiscovered.begin(), newlyDiscovered.end());
-                        }
-                    }
-                }
-            }
-
-            std::vector<RECT> chain = normalizeChain(std::move(raw), pt, fullBounds, monRect);
-
-            bool shouldPost = false;
+            bool alive = false;
             {
-                std::lock_guard<std::mutex> lk(mutex_);
-                if (sessionActive_ && sessionId_ == sessId && seq == pendingSeq_) {
-                    resultSeq_ = seq;
-                    resultSessionId_ = sessId;
-                    resultChain_ = std::move(chain);
-                    shouldPost = (notifyHwnd != nullptr && notifyMsg != 0);
-                }
+                std::lock_guard<std::mutex> lk(mu_);
+                alive = active_ && (sid_ == sid);
             }
-            if (shouldPost) {
-                PostMessageW(notifyHwnd, notifyMsg, static_cast<WPARAM>(seq), 0);
-            }
+            if (alive && notify && msg) PostMessageW(notify, msg, 0, 0);
         }
-
-        winCaches_.clear();
+        {
+            std::lock_guard<std::mutex> lk(treeMu_);
+            trees_.clear();
+        }
         cacheReq_.Reset();
+        trueCond_.Reset();
         uia_.Reset();
         if (SUCCEEDED(comHr)) CoUninitialize();
+    }
+
+    // 请求建树（非阻塞）。已就绪或在队列里的窗口直接忽略，避免每帧重复排队。
+    void requestBuild(HWND hwnd) {
+        if (!hwnd) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!active_) return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(treeMu_);
+            auto it = trees_.find(hwnd);
+            if (it != trees_.end()) {
+                if (it->second.ready || it->second.queued) return;
+                it->second.queued = true;
+            } else {
+                WinTree slot;
+                slot.queued = true;
+                trees_.emplace(hwnd, std::move(slot));
+            }
+        }
+        HWND victim = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!active_) return;
+            if (buildQueue_.size() >= kMaxBuildQueue) {
+                victim = buildQueue_.back();
+                buildQueue_.pop_back();
+            }
+            buildQueue_.insert(buildQueue_.begin(), hwnd);  // 鼠标当前窗口优先
+        }
+        if (victim && victim != hwnd) {
+            // 被挤出队列的窗口要清 queued，否则以后再也排不进来
+            std::lock_guard<std::mutex> lk(treeMu_);
+            auto it = trees_.find(victim);
+            if (it != trees_.end() && !it->second.ready) it->second.queued = false;
+        }
+        cv_.notify_one();
     }
 };
 
@@ -655,53 +406,73 @@ SmartSelector::SmartSelector() : impl_(std::make_unique<Impl>()) {}
 SmartSelector::~SmartSelector() {
     if (!impl_) return;
     {
-        std::lock_guard<std::mutex> lk(impl_->mutex_);
-        impl_->sessionActive_ = false;
-        impl_->stopThread_ = true;
-        impl_->hasPendingQuery_ = false;
+        std::lock_guard<std::mutex> lk(impl_->mu_);
+        impl_->active_ = false;
+        impl_->stop_ = true;
+        impl_->buildQueue_.clear();
     }
     impl_->cv_.notify_all();
-    if (impl_->worker_.joinable()) {
-        impl_->worker_.join();
-    }
+    if (impl_->th_.joinable()) impl_->th_.join();
 }
 
 void SmartSelector::beginSession(const RECT& virtualBounds,
-                                 const ImageBuffer* screenImg,
                                  const std::vector<WindowCandidate>& topWindows,
                                  HWND notifyHwnd,
                                  UINT notifyMsg) {
-    impl_->startThreadIfNeeded();
-    {
-        std::lock_guard<std::mutex> lk(impl_->mutex_);
-        impl_->sessionActive_ = true;
-        impl_->sessionId_++;
-        impl_->clearCachePending_ = true;
-        impl_->virtualBounds_ = virtualBounds;
-        impl_->screenImg_ = screenImg;
-        impl_->topWindows_ = topWindows;
-        impl_->notifyHwnd_ = notifyHwnd;
-        impl_->notifyMsg_ = notifyMsg;
-        impl_->hasPendingQuery_ = false;
-        impl_->pendingSeq_++;
-        impl_->resultChain_.clear();
-        impl_->fastRectsByWin_.clear();
+    if (!impl_->th_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu_);
+            impl_->stop_ = false;
+        }
+        impl_->th_ = std::thread([impl = impl_.get()]() { impl->workerMain(); });
     }
-    impl_->cv_.notify_one();
+
+    std::vector<WindowCandidate> wins;
+    wins.reserve(topWindows.size());
+    for (const auto& w : topWindows) {
+        if (w.hwnd && w.hwnd != notifyHwnd) wins.push_back(w);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(impl_->treeMu_);
+        impl_->trees_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu_);
+        impl_->active_ = true;
+        impl_->sid_++;
+        impl_->vBounds_ = virtualBounds;
+        impl_->wins_ = std::move(wins);
+        impl_->notify_ = notifyHwnd;
+        impl_->msg_ = notifyMsg;
+        impl_->buildQueue_.clear();
+    }
+
+    // 预热：Z 序最前几个「像样的」窗口（跳过 tooltip / 阴影 / IME 状态窗这类小浮层，
+    // 否则它们会白占预热名额，真正要框的窗口要等好几轮才轮到）
+    std::vector<HWND> pre;
+    pre.reserve(static_cast<size_t>(kPrebuildWindows));
+    for (const auto& w : impl_->wins_) {
+        if (static_cast<int>(pre.size()) >= kPrebuildWindows) break;
+        if (rectW(w.rect) < 64 || rectH(w.rect) < 64) continue;
+        pre.push_back(w.hwnd);
+    }
+    for (auto it = pre.rbegin(); it != pre.rend(); ++it) {
+        impl_->requestBuild(*it);  // 逆序入队，队首仍是最顶层的窗口
+    }
 }
 
 void SmartSelector::endSession() {
-    std::lock_guard<std::mutex> imgLk(impl_->imgReadMu_);
     {
-        std::lock_guard<std::mutex> lk(impl_->mutex_);
-        impl_->sessionActive_ = false;
-        impl_->sessionId_++;
-        impl_->screenImg_ = nullptr;
-        impl_->topWindows_.clear();
-        impl_->hasPendingQuery_ = false;
-        impl_->clearCachePending_ = true;
-        impl_->resultChain_.clear();
-        impl_->fastRectsByWin_.clear();
+        std::lock_guard<std::mutex> lk(impl_->mu_);
+        impl_->active_ = false;
+        impl_->sid_++;
+        impl_->buildQueue_.clear();
+        impl_->wins_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->treeMu_);
+        impl_->trees_.clear();
     }
     impl_->cv_.notify_one();
 }
@@ -709,70 +480,72 @@ void SmartSelector::endSession() {
 void SmartSelector::releaseIdle() {
     if (!impl_) return;
     {
-        std::lock_guard<std::mutex> imgLk(impl_->imgReadMu_);
-        std::lock_guard<std::mutex> lk(impl_->mutex_);
-        if (impl_->sessionActive_) return;
-        impl_->stopThread_ = true;
-        impl_->hasPendingQuery_ = false;
-        impl_->clearCachePending_ = false;
-        impl_->screenImg_ = nullptr;
-        impl_->topWindows_.clear();
-        impl_->topWindows_.shrink_to_fit();
-        impl_->resultChain_.clear();
-        impl_->resultChain_.shrink_to_fit();
-        impl_->fastRectsByWin_.clear();
+        std::lock_guard<std::mutex> lk(impl_->mu_);
+        if (impl_->active_) return;
+        impl_->stop_ = true;
+        impl_->buildQueue_.clear();
+        impl_->wins_.clear();
+        impl_->wins_.shrink_to_fit();
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->treeMu_);
+        impl_->trees_.clear();
     }
     impl_->cv_.notify_all();
-    if (impl_->worker_.joinable()) {
-        impl_->worker_.join();
-    }
+    if (impl_->th_.joinable()) impl_->th_.join();
 }
 
-std::vector<RECT> SmartSelector::queryAsync(POINT localPt, uint32_t& outSeq) {
-    std::vector<RECT> raw;
+std::vector<RECT> SmartSelector::queryAsync(POINT localPt) {
     RECT vBounds{};
-    RECT monRect{};
-    RECT fullBounds{};
-
+    HWND hitHwnd = nullptr;
+    RECT hitRect{};
     {
-        std::lock_guard<std::mutex> lk(impl_->mutex_);
-        vBounds = impl_->virtualBounds_;
-        fullBounds = RECT{ 0, 0, rectW(vBounds), rectH(vBounds) };
-        POINT screenPt{ localPt.x + vBounds.left, localPt.y + vBounds.top };
-        monRect = getMonitorLocalRect(screenPt, vBounds);
+        std::lock_guard<std::mutex> lk(impl_->mu_);
+        if (!impl_->active_) return {};
+        vBounds = impl_->vBounds_;
+        for (const auto& w : impl_->wins_) {
+            if (PtInRect(&w.rect, localPt)) { hitHwnd = w.hwnd; hitRect = w.rect; break; }
+        }
+    }
 
-        // 0ms 同步快查：命中当前顶层窗口 + 已缓存的 UIA 矩形
-        for (const auto& w : impl_->topWindows_) {
-            if (PtInRect(&w.rect, localPt)) {
-                raw.push_back(w.rect);
-                auto it = impl_->fastRectsByWin_.find(w.hwnd);
-                if (it != impl_->fastRectsByWin_.end()) {
-                    for (const RECT& r : it->second) {
-                        if (PtInRect(&r, localPt)) raw.push_back(r);
-                    }
-                }
-                break;
+    const RECT fullBounds{ 0, 0, rectW(vBounds), rectH(vBounds) };
+    const POINT screenPt{ localPt.x + vBounds.left, localPt.y + vBounds.top };
+    const RECT monRect = getMonitorLocalRect(screenPt, vBounds);
+
+    std::vector<RECT> raw;
+    bool ready = false;
+
+    if (hitHwnd) {
+        raw.push_back(hitRect);
+
+        std::lock_guard<std::mutex> lk(impl_->treeMu_);
+        auto it = impl_->trees_.find(hitHwnd);
+        if (it != impl_->trees_.end() && it->second.ready) {
+            ready = true;
+            const std::vector<ElemNode>& nodes = it->second.nodes;
+
+            // 找包含该点、面积最小的元素（同面积时取下标更大者 = 前序更靠后 = 更深）
+            int best = -1;
+            int64_t bestArea = 0;
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                const RECT& r = nodes[i].rect;
+                if (!PtInRect(&r, localPt)) continue;
+                const int64_t a = rectArea(r);
+                if (best < 0 || a <= bestArea) { best = static_cast<int>(i); bestArea = a; }
+            }
+            // 沿 parent 上溯，构造内→外的链
+            int cur = best;
+            int guard = 0;
+            while (cur >= 0 && guard++ < kMaxAncestors) {
+                raw.push_back(nodes[static_cast<size_t>(cur)].rect);
+                cur = nodes[static_cast<size_t>(cur)].parent;
             }
         }
-
-        outSeq = ++impl_->pendingSeq_;
-        if (impl_->sessionActive_) {
-            impl_->pendingPt_ = localPt;
-            impl_->pendingSessionId_ = impl_->sessionId_;
-            impl_->hasPendingQuery_ = true;
-        }
     }
-    impl_->cv_.notify_one();
-    return normalizeChain(std::move(raw), localPt, fullBounds, monRect);
-}
 
-bool SmartSelector::fetchResult(uint32_t seq, std::vector<RECT>& outChain) {
-    std::lock_guard<std::mutex> lk(impl_->mutex_);
-    if (!impl_->sessionActive_ || impl_->resultSeq_ != seq || impl_->resultSessionId_ != impl_->sessionId_) {
-        return false;
-    }
-    outChain = impl_->resultChain_;
-    return !outChain.empty();
+    if (hitHwnd && !ready) impl_->requestBuild(hitHwnd);
+
+    return normalizeChain(std::move(raw), localPt, fullBounds, monRect, fullBounds);
 }
 
 } // namespace yg

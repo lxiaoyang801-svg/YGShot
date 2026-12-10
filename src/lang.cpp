@@ -41,7 +41,7 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     // TrayExit
     { L"退出", L"結束", L"Exit", L"終了", L"종료", L"Quitter", L"Beenden", L"Salir" },
     // TrayTipFmt
-    { L"YGShot (%s 截图 / %s 画布)", L"YGShot (%s 截圖 / %s 畫布)", L"YGShot (%s Capture / %s Canvas)", L"YGShot (%s キャプチャ / %s キャンバス)", L"YGShot (%s 캡처 / %s 캔버스)", L"YGShot (%s Capture / %s Tableau)", L"YGShot (%s Aufnahme / %s Leinwand)", L"YGShot (%s Captura / %s Lienzo)" },
+    { L"YGShot (%s 截图 / %s 画布 / %s 录屏)", L"YGShot (%s 截圖 / %s 畫布 / %s 錄影)", L"YGShot (%s Capture / %s Canvas / %s Record)", L"YGShot (%s 撮影 / %s 画布 / %s 録画)", L"YGShot (%s 캡처 / %s 캔버스 / %s 녹화)", L"YGShot (%s Capture / %s Tableau / %s Enreg.)", L"YGShot (%s Aufnahme / %s Leinwand / %s Video)", L"YGShot (%s Captura / %s Lienzo / %s Grabar)" },
     // HotkeyBusyCapture
     { L"截图快捷键 %s 已被其他程序占用，可在设置中修改或双击托盘截图", L"截圖快速鍵 %s 已被其他程式佔用，可在設定中修改或雙擊匣圖示截圖", L"Capture hotkey %s is already in use. Change it in Settings or double-click the tray icon.", L"キャプチャショートカット %s は使用中です。設定で変更できます。", L"캡처 단축키 %s 이(가) 이미 사용 중입니다. 설정에서 변경하세요.", L"Le raccourci %s est déjà utilisé. Modifiez-le dans les paramètres.", L"Tastenkürzel %s wird bereits verwendet. In Einstellungen ändern.", L"El atajo %s ya está en uso. Cámbielo en Ajustes." },
     // HotkeyBusyCanvas
@@ -261,7 +261,7 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     // SliderOutline
     { L"拖动调节描边粗细 (1-12)", L"拖曳調整描邊粗細 (1-12)", L"Drag to adjust outline width (1-12)", L"ドラッグで縁取り太さ調整 (1-12)", L"드래그하여 외곽선 굵기 조절 (1-12)", L"Glisser pour l'épaisseur du contour (1-12)", L"Ziehen für Umrissstärke (1-12)", L"Arrastrar para grosor de contorno (1-12)" },
     // SliderZoom
-    { L"拖动调节放大倍率 (1.5x-4.0x)", L"拖曳調整放大倍率 (1.5x-4.0x)", L"Drag to adjust zoom (1.5x-4.0x)", L"ドラッグで倍率調整 (1.5x-4.0x)", L"드래그하여 확대 배율 조절 (1.5x-4.0x)", L"Glisser pour ajuster le zoom (1.5x-4.0x)", L"Ziehen für Zoomfaktor (1.5x-4.0x)", L"Arrastrar para ajustar zoom (1.5x-4.0x)" },
+    { L"拖动调节放大倍率 (1.5x-8.0x)", L"拖曳調整放大倍率 (1.5x-8.0x)", L"Drag to adjust zoom (1.5x-8.0x)", L"ドラッグで倍率調整 (1.5x-8.0x)", L"드래그하여 확대 배율 조절 (1.5x-8.0x)", L"Glisser pour ajuster le zoom (1.5x-8.0x)", L"Ziehen für Zoomfaktor (1.5x-8.0x)", L"Arrastrar para ajustar zoom (1.5x-8.0x)" },
     // SliderSpot
     { L"拖动调节聚光灯光圈半径 (70-380)", L"拖曳調整聚光燈光圈半徑 (70-380)", L"Drag to adjust spotlight radius (70-380)", L"ドラッグでスポット半径調整 (70-380)", L"드래그하여 스포트라이트 반경 조절 (70-380)", L"Glisser pour le rayon du spot (70-380)", L"Ziehen für Spotlight-Radius (70-380)", L"Arrastrar para radio de foco (70-380)" },
     // SliderLaser
@@ -269,8 +269,8 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     // SliderStep
     { L"拖动调节序号标记大小 (1-20)", L"拖曳調整序號標記大小 (1-20)", L"Drag to adjust step size (1-20)", L"ドラッグで連番サイズ調整 (1-20)", L"드래그하여 번호 크기 조절 (1-20)", L"Glisser pour la taille des numéros (1-20)", L"Ziehen für Nummerngröße (1-20)", L"Arrastrar para tamaño de paso (1-20)" },
 
-    // GlyphOcr
-    { L"文", L"文", L"OCR", L"文", L"글", L"OCR", L"OCR", L"OCR" },
+    // GlyphOcr（图标文字：由「文」改「识/識」，避免误以为是文字输入；英/法/德/西 保留 OCR 缩写）
+    { L"识", L"識", L"OCR", L"識", L"인", L"OCR", L"OCR", L"OCR" },
     // GlyphTranslate
     { L"译", L"譯", L"Tr", L"訳", L"역", L"Tr", L"Üb", L"Tr" },
     // GlyphQr
@@ -525,7 +525,7 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     // ToolSmartErase
     { L"智能橡皮擦（抹除并填充背景）", L"智慧橡皮擦（抹除並填充背景）", L"Smart Eraser (Content-Aware Fill)", L"スマート消しゴム（背景補完消去）", L"스마트 지우개 (배경 채우기)", L"Gomme intelligente (Remplissage)", L"Smart-Radierer (Inhaltsbasiert)", L"Borrador inteligente (Relleno)" },
     // OptSmartSelection
-    { L"智能选区", L"智慧選區", L"Smart Selection", L"スマート選択", L"스마트 영역 선택", L"Sélection intelligente", L"Intelligente Auswahl", L"Selección inteligente" },
+    { L"智能选区（截图）", L"智慧選區（截圖）", L"Smart Selection (Screenshot)", L"スマート選択（スクリーンショット）", L"스마트 영역 선택 (스크린샷)", L"Sélection intelligente (capture d'écran)", L"Intelligente Auswahl (Screenshot)", L"Selección inteligente (captura de pantalla)" },
     // OptSmartSelectionDesc
     { L"悬停自动吸附窗口与 UI 控件，支持滚轮 / Tab 切换父子层级（默认关闭）", L"懸停自動吸附視窗與 UI 控制項，支援滾輪 / Tab 切換父子層級（預設關閉）", L"Auto-detect UI controls on hover with wheel / Tab level switching (off by default)", L"ホバーでUI要素を自動検出し、ホイール/Tabで階層切替（既定オフ）", L"호버 시 UI 요소 자동 감지 및 휠/Tab 계층 전환 (기본 꺼짐)", L"Détection automatique des contrôles UI au survol avec molette / Tab (désactivé par défaut)", L"UI-Elemente beim Zeigen automatisch erkennen, Ebenen per Mausrad / Tab wechseln (standardmäßig aus)", L"Detecta controles UI al pasar el cursor y cambia niveles con rueda / Tab (desactivado por defecto)" },
     // ToolAddRegion
@@ -534,6 +534,296 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     { L"拖动框选添加新区域 · 选中区域按 Del 删除 · Esc 取消", L"拖曳框選新增區域 · 選取區域按 Del 刪除 · Esc 取消", L"Drag to add a new region · Del removes selected · Esc cancels", L"ドラッグで新領域を追加 · Delで削除 · Escで取消", L"드래그하여 영역 추가 · Del로 삭제 · Esc로 취소", L"Glisser pour ajouter une zone · Suppr retire · Échap annule", L"Ziehen zum Hinzufügen · Entf löscht · Esc bricht ab", L"Arrastra para añadir área · Supr quita · Esc cancela" },
     // ToastScrollMultiUnsupported
     { L"当前模式下该功能无法使用", L"目前模式下無法使用此功能", L"This feature is unavailable in current mode", L"現在のモードではこの機能は使用できません", L"현재 모드에서는 이 기능을 사용할 수 없습니다", L"Cette fonction est indisponible dans ce mode", L"Diese Funktion ist im aktuellen Modus nicht verfügbar", L"Esta función no está disponible en el modo actual" },
+    // TrayRecord
+    { L"屏幕录制", L"螢幕錄製", L"Screen Record", L"画面録画", L"화면 녹화", L"Enregistrer l'écran", L"Bildschirmaufnahme", L"Grabar pantalla" },
+    // OptHkRecord
+    { L"屏幕录制", L"螢幕錄製", L"Screen Record", L"画面録画", L"화면 녹화", L"Enregistrer l'écran", L"Bildschirmaufnahme", L"Grabar pantalla" },
+    // OptHkRecordDesc
+    { L"框选区域录制 MP4 / GIF 并自动进入剪辑（录屏时可照常截图与画布）", L"框選區域錄製 MP4 / GIF 並自動進入剪輯（錄影時可照常截圖與畫布）", L"Record MP4 / GIF & open editor (capture/canvas remain usable)", L"MP4/GIF録画して編集画面へ（録画中も撮影・キャンバス利用可）", L"MP4/GIF 녹화 후 편집기 열기 (녹화 중 캡처/캔버스 사용 가능)", L"Enregistrer MP4/GIF et éditer (capture/canevas actifs)", L"MP4/GIF aufnehmen & bearbeiten (Aufnahme/Leinwand nutzbar)", L"Grabar MP4/GIF y editar (captura y lienzo disponibles)" },
+    // HotkeyBusyRecord
+    { L"录屏热键 %s 已被占用，请在设置中更换。", L"錄影熱鍵 %s 已被佔用，請在設定中更換。", L"Record hotkey %s is already in use.", L"録画ホットキー %s は使用中です。", L"녹화 단축키 %s 이(가) 이미 사용 중입니다.", L"Le raccourci %s est déjà utilisé.", L"Aufnahme-Tastenkürzel %s ist belegt.", L"El atajo de grabación %s ya está en uso." },
+    // RecSettingsTitle
+    { L"屏幕录制设置", L"螢幕錄製設定", L"Screen Recording Settings", L"画面録画設定", L"화면 녹화 설정", L"Paramètres d'enregistrement", L"Aufnahmeeinstellungen", L"Ajustes de grabación" },
+    // RecResolution
+    { L"屏幕录制清晰度", L"螢幕錄製清晰度", L"Recording Resolution", L"録画解像度", L"녹화 해상도", L"Résolution", L"Auflösung", L"Resolución" },
+    // RecFps
+    { L"帧率", L"幀率", L"Frame Rate", L"フレームレート", L"프레임레이트", L"Fréquence (FPS)", L"Bildrate", L"Fotogramas" },
+    // RecEncoder
+    { L"编码器", L"編碼器", L"Encoder", L"エンコーダー", L"인코더", L"Encodeur", L"Encoder", L"Codificador" },
+    // RecQuality
+    { L"视频画质", L"視訊畫質", L"Video Quality", L"動画品質", L"비디오 품질", L"Qualité vidéo", L"Videoqualität", L"Calidad de vídeo" },
+    // RecCaptureApi
+    { L"录制捕获 API", L"錄製擷取 API", L"Capture API", L"キャプチャ API", L"캡처 API", L"API de capture", L"Aufnahme-API", L"API de captura" },
+    // RecGifResolution
+    { L"动图清晰度", L"動圖清晰度", L"GIF Resolution", L"GIF 解像度", L"GIF 해상도", L"Résolution GIF", L"GIF-Auflösung", L"Resolución GIF" },
+    // RecGifFps
+    { L"动图帧率", L"動圖幀率", L"GIF Frame Rate", L"GIF フレームレート", L"GIF 프레임레이트", L"FPS GIF", L"GIF-Bildrate", L"FPS de GIF" },
+    // RecMicDevice
+    { L"麦克风设备", L"麥克風裝置", L"Microphone", L"マイクデバイス", L"마이크 장치", L"Microphone", L"Mikrofon", L"Micrófono" },
+    // RecCamDevice
+    { L"摄像头设备", L"攝影機裝置", L"Camera", L"カメラデバイス", L"카메라 장치", L"Caméra", L"Kamera", L"Cámara" },
+    // RecCamStyle
+    { L"摄像头风格", L"攝影機風格", L"Camera Style", L"カメラスタイル", L"카메라 스타일", L"Style caméra", L"Kamerastil", L"Estilo cámara" },
+    // RecCamRect
+    { L"矩形", L"矩形", L"Rect", L"長方形", L"직사각형", L"Rect.", L"Rechteck", L"Rect." },
+    // RecCamCircle
+    { L"圆形", L"圓形", L"Circle", L"円形", L"원형", L"Cercle", L"Kreis", L"Círculo" },
+    // RecCamSquare
+    { L"方形", L"方形", L"Square", L"正方形", L"정사각형", L"Carré", L"Quadrat", L"Cuadro" },
+    // RecSaveDir
+    { L"保存目录", L"儲存目錄", L"Save Folder", L"保存フォルダ", L"저장 폴더", L"Dossier", L"Speicherort", L"Carpeta" },
+    // RecChangeDir
+    { L"更改", L"變更", L"Change", L"変更", L"변경", L"Modifier", L"Ändern", L"Cambiar" },
+    // RecOpenDir
+    { L"打开", L"開啟", L"Open", L"開く", L"열기", L"Ouvrir", L"Öffnen", L"Abrir" },
+    // RecOrigSize
+    { L"原始尺寸", L"原始尺寸", L"Original", L"元のサイズ", L"원본 크기", L"Original", L"Original", L"Original" },
+    // RecEncHw
+    { L"H.264（硬件）", L"H.264（硬體）", L"H.264 (Hardware)", L"H.264 (ハードウェア)", L"H.264 (하드웨어)", L"H.264 (Matériel)", L"H.264 (Hardware)", L"H.264 (Hardware)" },
+    // RecEncSw
+    { L"H.264（软件）", L"H.264（軟體）", L"H.264 (Software)", L"H.264 (ソフトウェア)", L"H.264 (소프트웨어)", L"H.264 (Logiciel)", L"H.264 (Software)", L"H.264 (Software)" },
+    // RecApiDxgi
+    { L"DXGI（推荐）", L"DXGI（推薦）", L"DXGI (Recommended)", L"DXGI (推奨)", L"DXGI (권장)", L"DXGI (Recommandé)", L"DXGI (Empfohlen)", L"DXGI (Recomendado)" },
+    // RecApiWgc
+    { L"WGC（Win10+）", L"WGC（Win10+）", L"WGC (Win10+)", L"WGC (Win10+)", L"WGC (Win10+)", L"WGC (Win10+)", L"WGC (Win10+)", L"WGC (Win10+)" },
+    // RecApiGdi
+    { L"GDI（兼容）", L"GDI（相容）", L"GDI (Compatible)", L"GDI (互換)", L"GDI (호환)", L"GDI (Compatible)", L"GDI (Kompatibel)", L"GDI (Compatible)" },
+    // RecSysDefault
+    { L"系统默认", L"系統預設", L"System Default", L"システム既定", L"시스템 기본값", L"Par défaut", L"Systemstandard", L"Predeterminado" },
+    // RecNoCamera
+    { L"未检测到摄像头", L"未偵測到攝影機", L"No camera detected", L"カメラが見つかりません", L"카메라를 찾을 수 없음", L"Aucune caméra", L"Keine Kamera", L"Sin cámara" },
+    // RecSelectAreaHint
+    { L"拖动调整录制区域 · 双击全屏 · 点击红点开始录制", L"拖曳調整錄製區域 · 雙擊全螢幕 · 點擊紅點開始錄製", L"Drag to resize · Double-click fullscreen · Click red dot to record", L"ドラッグで領域調整・ダブルクリックで全画面・赤ボタンで録画開始", L"드래그하여 영역 조정 · 더블클릭 전체화면 · 빨간 버튼으로 녹화", L"Ajuster la zone · Double-clic plein écran · Point rouge pour enregistrer", L"Bereich anpassen · Doppelklick Vollbild · Roter Punkt startet Aufnahme", L"Ajusta el área · Doble clic pantalla completa · Punto rojo para grabar" },
+    // EditorTitleMp4
+    { L"制作MP4", L"製作MP4", L"Create MP4", L"MP4作成", L"MP4 만들기", L"Créer MP4", L"MP4 erstellen", L"Crear MP4" },
+    // EditorTitleGif
+    { L"制作GIF", L"製作GIF", L"Create GIF", L"GIF作成", L"GIF 만들기", L"Créer GIF", L"GIF erstellen", L"Crear GIF" },
+    // EditorCrop
+    { L"裁剪画面", L"裁剪畫面", L"Crop", L"切り抜き", L"화면 자르기", L"Recadrer", L"Zuschneiden", L"Recortar" },
+    // EditorSpeed
+    { L"变速", L"變速", L"Speed", L"速度", L"배속", L"Vitesse", L"Tempo", L"Velocidad" },
+    // EditorAutoZoom
+    { L"自动运镜", L"自動運鏡", L"Auto Motion", L"自動カメラ", L"자동 카메라", L"Caméra auto", L"Auto-Kamera", L"Cámara auto" },
+    // EditorAddZoom
+    { L"添加运镜", L"新增運鏡", L"Add Motion", L"カメラ追加", L"카메라 추가", L"Ajouter caméra", L"Kamera +", L"Añadir cámara" },
+    // EditorAddCut
+    { L"删减段", L"刪減段", L"Cut", L"カット", L"구간 삭제", L"Couper", L"Schnitt", L"Cortar" },
+    // EditorExporting
+    { L"正在导出...", L"正在匯出...", L"Exporting...", L"エクスポート中...", L"내보내는 중...", L"Exportation...", L"Exportiere...", L"Exportando..." },
+    // EditorExportDone
+    { L"已导出：%s", L"已匯出：%s", L"Exported: %s", L"エクスポート完了: %s", L"내보내기 완료: %s", L"Exporté : %s", L"Exportiert: %s", L"Exportado: %s" },
+    // EditorCopiedFile
+    { L"已复制到剪贴板：%s", L"已複製到剪貼簿：%s", L"Copied to clipboard: %s", L"クリップボードにコピー: %s", L"클립보드에 복사됨: %s", L"Copié : %s", L"Kopiert: %s", L"Copiado: %s" },
+    // EditorZoomHint
+    { L"运镜", L"運鏡", L"Motion", L"運鏡", L"카메라", L"Mouvement", L"Kamera", L"Cámara" },
+    // EditorNoAutoZoom
+    { L"未检测到明显的光标点击或停留活动", L"未偵測到明顯的游標點擊或停留活動", L"No significant cursor clicks or dwells detected", L"明確なクリックや静止カーソルが検出されませんでした", L"뚜렷한 커서 클릭이나 머무름이 감지되지 않았습니다", L"Aucun clic ou arrêt notable détecté", L"Keine auffälligen Klicks oder Pausen erkannt", L"No se detectaron clics ni pausas notables" },
+    // EditorScaleLbl
+    { L"倍率", L"倍率", L"Scale", L"倍率", L"배율", L"Zoom", L"Faktor", L"Escala" },
+    // EditorFollowCursor
+    { L"跟随鼠标", L"跟隨滑鼠", L"Follow Cursor", L"カーソル追従", L"커서 따라가기", L"Suivre curseur", L"Maus folgen", L"Seguir cursor" },
+    // EditorZoomSettingsTip
+    { L"运镜曲线与跟随参数设置", L"運鏡曲線與跟隨參數設定", L"Motion curve & follow settings", L"カメラ曲線・追従設定", L"카메라 곡선 및 추적 설정", L"Paramètres de caméra", L"Kamera-Einstellungen", L"Ajustes de cámara" },
+    // EditorSmoothConnect
+    { L"平滑衔接", L"平滑銜接", L"Smooth Connect", L"シームレス接続", L"부드러운 연결", L"Transition fluide", L"Weicher Übergang", L"Conexión suave" },
+    // EditorSmoothConnectDesc
+    { L"相邻镜头直连平移", L"相鄰鏡頭直連平移", L"Direct pan between adjacent zooms", L"隣接ズーム間を直接移動", L"인접 줌 직접 이동", L"Panoramique direct entre zooms", L"Direkter Schwenk zwischen Zooms", L"Paneo directo entre zooms" },
+    // EditorFollowSmooth
+    { L"跟随平滑", L"跟隨平滑", L"Follow Smooth", L"追従スムージング", L"추적 부드러움", L"Lissage suivi", L"Folge-Glättung", L"Suavizado" },
+    // EditorMotionBlur
+    { L"运动模糊", L"運動模糊", L"Motion Blur", L"モーションブラー", L"모션 블러", L"Flou de mouvement", L"Bewegungsunschärfe", L"Desenfoque" },
+    // EditorZoomBoxTag
+    { L"放大选区", L"放大選區", L"Zoom Area", L"拡大領域", L"확대 영역", L"Zone de zoom", L"Zoom-Bereich", L"Zona de zoom" },
+    // EditorZoomBoxFollowTag
+    { L"放大选区 · 跟随鼠标", L"放大選區 · 跟隨滑鼠", L"Zoom Area · Follow Cursor", L"拡大領域・カーソル追従", L"확대 영역 · 커서 추적", L"Zone de zoom · Suivi curseur", L"Zoom-Bereich · Maus folgen", L"Zona de zoom · Seguir cursor" },
+    // EditorCurveLbl
+    { L"缓动曲线", L"緩動曲線", L"Easing", L"イージング", L"이징 곡선", L"Courbe", L"Kurve", L"Curva" },
+    // EditorCurveCubic
+    { L"三次平滑", L"三次平滑", L"Cubic", L"3次滑らか", L"3차 부드러움", L"Cubique", L"Kubisch", L"Cúbica" },
+    // EditorCurveQuintic
+    { L"五次电影", L"五次電影", L"Quintic", L"5次映画", L"5차 시네마", L"Quintique", L"Quintisch", L"Quíntica" },
+    // EditorCurveSpring
+    { L"弹簧", L"彈簧", L"Spring", L"スプリング", L"스프링", L"Ressort", L"Feder", L"Resorte" },
+    // EditorOverlapHint
+    { L"当前位置已有区间，请移至空白处添加", L"目前位置已有區間，請移至空白處新增", L"Range already exists here, move playhead to an empty slot", L"この位置には既に区間があります。空き位置に移動してください", L"현재 위치에 이미 구간이 있습니다. 빈 위치로 이동하세요", L"Un bloc existe déjà ici, déplacez le curseur", L"Hier existiert bereits ein Bereich", L"Ya existe un bloque aquí, mueve el cabezal" },
+    // TipRecDrag
+    { L"拖动移动工具条", L"拖曳移動工具列", L"Drag toolbar", L"ツールバーを移動", L"도구 모음 이동", L"Déplacer la barre", L"Leiste ziehen", L"Arrastrar barra" },
+    // TipRecStart
+    { L"开始录制", L"開始錄製", L"Start recording", L"録画を開始", L"녹화 시작", L"Démarrer", L"Aufnahme starten", L"Iniciar grabación" },
+    // TipRecStop
+    { L"停止录制并进入剪辑", L"停止錄製並進入剪輯", L"Stop & open editor", L"録画を停止して編集", L"녹화 중지 및 편집", L"Arrêter et éditer", L"Stoppen & bearbeiten", L"Detener y editar" },
+    // TipRecPause
+    { L"暂停录制", L"暫停錄製", L"Pause recording", L"一時停止", L"일시정지", L"Pause", L"Pausieren", L"Pausar" },
+    // TipRecResume
+    { L"继续录制", L"繼續錄製", L"Resume recording", L"録画を再開", L"녹화 재개", L"Reprendre", L"Fortsetzen", L"Reanudar" },
+    // TipRecFormat
+    { L"切换导出格式 (MP4 / GIF)", L"切換匯出格式 (MP4 / GIF)", L"Switch format (MP4 / GIF)", L"出力形式を切替 (MP4 / GIF)", L"형식 전환 (MP4 / GIF)", L"Format (MP4 / GIF)", L"Format (MP4 / GIF)", L"Formato (MP4 / GIF)" },
+    // TipRecSysAudio
+    { L"开关系统声音录制", L"開關系統聲音錄製", L"Toggle system audio", L"システム音声を切替", L"시스템 오디오 전환", L"Son système", L"Systemaudio", L"Audio del sistema" },
+    // TipRecMicAudio
+    { L"开关麦克风录制", L"開關麥克風錄製", L"Toggle microphone", L"マイクを切替", L"마이크 전환", L"Microphone", L"Mikrofon", L"Micrófono" },
+    // TipRecCamera
+    { L"开关摄像头画中画", L"開關攝影機畫中畫", L"Toggle webcam overlay", L"カメラを切替", L"웹캠 전환", L"Caméra", L"Kamera", L"Cámara" },
+    // TipRecSettings
+    { L"屏幕录制设置", L"螢幕錄製設定", L"Recording settings", L"録画設定", L"녹화 설정", L"Paramètres", L"Aufnahmeeinstellungen", L"Ajustes de grabación" },
+    // TipRecClose
+    { L"关闭录制条", L"關閉錄製列", L"Close recorder", L"録画を閉じる", L"녹화 닫기", L"Fermer", L"Schließen", L"Cerrar" },
+    // TipEdPlay
+    { L"播放 (Space)", L"播放 (Space)", L"Play (Space)", L"再生 (Space)", L"재생 (Space)", L"Lecture (Espace)", L"Wiedergabe (Leertaste)", L"Reproducir (Espacio)" },
+    // TipEdPause
+    { L"暂停 (Space)", L"暫停 (Space)", L"Pause (Space)", L"一時停止 (Space)", L"일시정지 (Space)", L"Pause (Espace)", L"Pause (Leertaste)", L"Pausar (Espacio)" },
+    // TipEdCut
+    { L"在当前位置添加中间删减段", L"在目前位置新增中間刪減段", L"Add cut segment at playhead", L"現在位置にカット区間を追加", L"현재 위치에 삭제 구간 추가", L"Ajouter une coupe", L"Schnitt hinzufügen", L"Añadir corte" },
+    // TipEdCrop
+    { L"裁剪录制画面区域", L"裁剪錄製畫面區域", L"Crop video frame", L"画面を切り抜き", L"화면 자르기", L"Recadrer la vidéo", L"Bild zuschneiden", L"Recortar cuadro" },
+    // TipEdSpeed
+    { L"在当前位置添加加速 / 减速区域", L"在目前位置新增加速 / 減速區域", L"Add speed up / slow down region", L"速度変更区間を追加", L"배속 구간 추가", L"Ajouter vitesse", L"Tempo-Bereich", L"Añadir velocidad" },
+    // TipEdAutoZoom
+    { L"根据光标点击与活动自动生成非重叠运镜", L"根據游標點擊與活動自動產生非重疊運鏡", L"Auto-generate motion zooms from cursor clicks & activity", L"カーソルのクリックと動きから自動カメラ運鏡を生成", L"커서 클릭과 움직임 기반 자동 카메라 생성", L"Générer des mouvements auto selon le curseur", L"Auto-Kamerafahrt aus Mausklicks erzeugen", L"Generar cámara automática por clics y actividad" },
+    // TipEdAddZoom
+    { L"在当前位置添加手动运镜放大区域", L"在目前位置新增手動運鏡放大區域", L"Add manual zoom motion region", L"現在位置に手動運鏡を追加", L"현재 위치에 수동 카메라 확대 추가", L"Ajouter un zoom manuel", L"Manuelle Kamerafahrt hinzufügen", L"Añadir cámara manual" },
+    // TipEdOpenDir
+    { L"打开录制保存目录", L"開啟錄製儲存目錄", L"Open output folder", L"保存フォルダを開く", L"저장 폴더 열기", L"Ouvrir le dossier", L"Ordner öffnen", L"Abrir carpeta" },
+    // TipEdSaveAs
+    { L"另存为...", L"另存新檔...", L"Save as...", L"名前を付けて保存...", L"다른 이름으로 저장...", L"Enregistrer sous...", L"Speichern unter...", L"Guardar como..." },
+    // TipEdExport
+    { L"快捷保存到默认目录", L"快速儲存至預設目錄", L"Quick save to default folder", L"既定フォルダへ素早く保存", L"기본 폴더에 빠른 저장", L"Enregistrement rapide", L"Schnell speichern", L"Guardado rápido" },
+    // TipEdCopyFile
+    { L"保存并复制文件到剪贴板", L"儲存並複製檔案至剪貼簿", L"Save & copy file to clipboard", L"保存してクリップボードへコピー", L"저장 후 클립보드에 복사", L"Enregistrer et copier", L"Speichern & kopieren", L"Guardar y copiar" },
+    // RecSelectOverlayHint
+    { L"单击选择窗口 · 拖动自由框选区域 · 滚轮 / Tab 切换窗口与全屏 · Esc / 右键取消", L"單擊選擇視窗 · 拖曳自由框選區域 · 滾輪 / Tab 切換視窗與全螢幕 · Esc / 右鍵取消", L"Click window · Drag to select · Wheel / Tab to switch window & fullscreen · Esc / Right-click to cancel", L"クリックでウィンドウ選択・ドラッグで範囲選択・ホイール/Tab でウィンドウと全画面を切替・Esc/右クリック取消", L"창 클릭 · 드래그 영역 선택 · 휠/Tab 으로 창과 전체화면 전환 · Esc / 우클릭 취소", L"Cliquer une fenêtre · Glisser pour choisir · Molette / Tab pour fenêtre & plein écran · Échap annuler", L"Fenster klicken · Bereich ziehen · Mausrad / Tab für Fenster & Vollbild · Esc / Rechtsklick Abbruch", L"Clic en ventana · Arrastra para elegir · Rueda / Tab para ventana y pantalla completa · Esc cancelar" },
+    // RecStartFail
+    { L"启动录屏失败", L"啟動錄影失敗", L"Failed to start recording", L"録画の開始に失敗しました", L"녹화를 시작하지 못했습니다", L"Échec du démarrage de l'enregistrement", L"Aufnahme konnte nicht gestartet werden", L"No se pudo iniciar la grabación" },
+    // RecNoValidVideo
+    { L"录制未生成有效视频", L"錄影未產生有效影片", L"No valid video was recorded", L"有効な動画が生成されませんでした", L"유효한 동영상이 생성되지 않았습니다", L"Aucune vidéo valide enregistrée", L"Kein gültiges Video aufgenommen", L"No se generó ningún vídeo válido" },
+    // EditorZoomAutoFmt
+    { L"自动 %.1f×", L"自動 %.1f×", L"Auto %.1f×", L"自動 %.1f×", L"자동 %.1f×", L"Auto %.1f×", L"Auto %.1f×", L"Auto %.1f×" },
+    // EditorZoomFollowFmt
+    { L"跟随 %.1f×", L"跟隨 %.1f×", L"Follow %.1f×", L"追従 %.1f×", L"추적 %.1f×", L"Suivi %.1f×", L"Folgen %.1f×", L"Seguir %.1f×" },
+    // EditorSpeedSlowFmt
+    { L"%s 减速", L"%s 減速", L"%s Slow", L"%s スロー", L"%s 느리게", L"%s Ralenti", L"%s Langsamer", L"%s Lento" },
+    // EditorSpeedFastFmt
+    { L"%s 加速", L"%s 加速", L"%s Fast", L"%s 倍速", L"%s 빠르게", L"%s Accéléré", L"%s Schneller", L"%s Rápido" },
+    // EditorExportCancelled
+    { L"已取消导出", L"已取消匯出", L"Export cancelled", L"エクスポートをキャンセルしました", L"내보내기가 취소되었습니다", L"Exportation annulée", L"Export abgebrochen", L"Exportación cancelada" },
+    // EditorExportFailed
+    { L"导出失败", L"匯出失敗", L"Export failed", L"エクスポートに失敗しました", L"내보내기 실패", L"Échec de l'exportation", L"Export fehlgeschlagen", L"Error al exportar" },
+    // EditorExportingBusy
+    { L"正在导出，请稍候...", L"正在匯出，請稍候...", L"Exporting, please wait...", L"エクスポート中です。お待ちください...", L"내보내는 중입니다. 잠시 기다려 주세요...", L"Exportation en cours...", L"Export läuft, bitte warten...", L"Exportando, espera..." },
+    // TipRecWindowFollow
+    { L"窗口跟随 (WGC 单窗口纯净录制，遮挡不入镜)", L"視窗跟隨 (WGC 單視窗純淨錄製，遮擋不入鏡)", L"Window Follow (WGC single-window capture, hides overlays)", L"ウィンドウ追従 (WGC 単一ウィンドウ純粋録画)", L"창 추적 (WGC 단일 창 순수 녹화)", L"Suivi de fenêtre (capture WGC pure)", L"Fenster folgen (reine WGC-Fensteraufnahme)", L"Seguir ventana (captura limpia WGC)" },
+    // RecWinFollowOn
+    { L"已开启窗口跟随：仅录制目标窗口，弹窗遮挡不入镜", L"已開啟視窗跟隨：僅錄製目標視窗，彈窗遮擋不入鏡", L"Window Follow ON: captures target window only", L"ウィンドウ追従 ON：対象ウィンドウのみ録画", L"창 추적 켜짐: 대상 창만 녹화합니다", L"Suivi de fenêtre activé", L"Fenster folgen EIN: nur Zielfenster", L"Seguimiento de ventana activado" },
+    // RecWinFollowOff
+    { L"已关闭窗口跟随：按桌面区域录制", L"已關閉視窗跟隨：按桌面區域錄製", L"Window Follow OFF: region capture mode", L"ウィンドウ追従 OFF：範囲録画モード", L"창 추적 꺼짐: 영역 녹화 모드", L"Suivi de fenêtre désactivé", L"Fenster folgen AUS: Bereichsaufnahme", L"Seguimiento de ventana desactivado" },
+    // RecWinFollowNoWgc
+    { L"窗口跟随需要 Windows 10 1903 及以上系统支持 (WGC 不可用)", L"視窗跟隨需要 Windows 10 1903 及以上系統支援 (WGC 不可用)", L"Window Follow requires Windows 10 1903+ (WGC unavailable)", L"ウィンドウ追従には Windows 10 1903 以降が必要です (WGC 非対応)", L"창 추적은 Windows 10 1903 이상이 필요합니다 (WGC 불가)", L"Suivi de fenêtre requiert Windows 10 1903+ (WGC indisponible)", L"Fenster folgen erfordert Windows 10 1903+ (WGC nicht verfügbar)", L"Seguir ventana requiere Windows 10 1903+ (WGC no disponible)" },
+    // RecWinFollowNoWin
+    { L"请先单击选中一个应用窗口，再开启窗口跟随", L"請先單擊選中一個應用視窗，再開啟視窗跟隨", L"Please click a target window before enabling Window Follow", L"対象ウィンドウを選択してからウィンドウ追従を有効にしてください", L"먼저 대상 창을 선택한 후 창 추적을 켜세요", L"Sélectionnez d'abord une fenêtre avant d'activer le suivi", L"Bitte zuerst ein Zielfenster auswählen", L"Selecciona una ventana antes de activar el seguimiento" },
+    // RecWinFollowInitFail
+    { L"WGC 单窗口捕获开启失败，已自动回退区域录制", L"WGC 單視窗捕獲開啟失敗，已自動回退區域錄製", L"WGC window capture failed, fell back to region capture", L"WGC ウィンドウキャプチャに失敗し範囲録画へ切替ました", L"WGC 창 캡처 실패, 영역 녹화로 전환됨", L"Échec WGC, repli sur capture de zone", L"WGC-Aufnahme fehlgeschlagen, Wechsel zu Bereichsaufnahme", L"Fallo en WGC, cambiando a captura de región" },
+    // RecZoomMarkHk
+    { L"运镜标记快捷键", L"運鏡標記快速鍵", L"Zoom Mark Hotkey", L"運鏡マーク ショートカット", L"카메라 마크 단축키", L"Raccourci repère zoom", L"Zoom-Markierung Taste", L"Atajo marca de zoom" },
+    // RecZoomMarkPress
+    { L"请按下组合键... (Esc取消)", L"請按下組合鍵... (Esc取消)", L"Press shortcut... (Esc)", L"キーを押してください... (Esc)", L"단축키 입력... (Esc)", L"Appuyez sur une touche... (Échap)", L"Taste drücken... (Esc)", L"Pulsa un atajo... (Esc)" },
+    // RecZoomMarkedToast
+    { L"已标记运镜焦点", L"已標記運鏡焦點", L"Zoom point marked", L"運鏡ポイントをマークしました", L"카메라 초점 마크됨", L"Point de zoom marqué", L"Zoompunkt markiert", L"Punto de zoom marcado" },
+    // RecCamMirror
+    { L"左右镜像", L"左右鏡像", L"Mirror", L"左右反転", L"좌우 반전", L"Miroir", L"Spiegeln", L"Espejo" },
+    // EditorOverlayBtn
+    { L"叠加", L"疊加", L"Overlay", L"重ね表示", L"오버레이", L"Calques", L"Overlay", L"Capas" },
+    // TipEdOverlay
+    { L"点击波纹、按键提示与摄像头画中画叠加设置", L"點擊波紋、按鍵提示與攝影機畫中畫疊加設定", L"Click ripples, keystroke HUD & webcam overlay settings", L"クリック波紋・キー表示・カメラ画中画の設定", L"클릭 물결, 키 입력 표시 및 웹캠 오버레이 설정", L"Ondes de clic, touches et webcam", L"Klickwellen, Tasten-HUD & Kamera-Overlay", L"Ondas de clic, teclas y cámara PiP" },
+    // EditorClickRipples
+    { L"点击波纹", L"點擊波紋", L"Click Ripples", L"クリック波紋", L"클릭 물결", L"Ondes de clic", L"Klickwellen", L"Ondas de clic" },
+    // EditorKeyOsd
+    { L"按键提示", L"按鍵提示", L"Keystroke HUD", L"キー表示", L"키 입력 표시", L"Touches", L"Tasten-HUD", L"Teclas OSD" },
+    // EditorCamShow
+    { L"显示摄像头", L"顯示攝影機", L"Show Webcam", L"カメラ表示", L"웹캠 표시", L"Afficher caméra", L"Kamera zeigen", L"Mostrar cámara" },
+    // EditorCamMirror
+    { L"左右镜像", L"左右鏡像", L"Mirror Flip", L"左右反転", L"좌우 반전", L"Miroir", L"Spiegeln", L"Espejo" },
+    // EditorCamAutoAvoid
+    { L"运镜避让", L"運鏡避讓", L"Zoom Shrink", L"運鏡時縮小", L"확대 시 축소", L"Réduire au zoom", L"Bei Zoom klein", L"Reducir en zoom" },
+    // EditorCamPosLbl
+    { L"吸附位置", L"吸附位置", L"Snap Pos", L"吸着位置", L"스냅 위치", L"Position", L"Position", L"Posición" },
+    // EditorCamSizeLbl
+    { L"画面大小", L"畫面大小", L"Cam Size", L"カメラサイズ", L"웹캠 크기", L"Taille", L"Größe", L"Tamaño" },
+    // EditorUndone
+    { L"已撤销", L"已復原", L"Undone", L"元に戻しました", L"실행 취소됨", L"Annulé", L"Rückgängig", L"Deshecho" },
+    // EditorRedone
+    { L"已重做", L"已重做", L"Redone", L"やり直しました", L"다시 실행됨", L"Rétabli", L"Wiederhergestellt", L"Rehecho" },
+    // EditorSpeedLbl
+    { L"倍速", L"倍速", L"Speed", L"速度", L"배속", L"Vitesse", L"Tempo", L"Velocidad" },
+    // EditorSpeedFmt
+    { L"变速 %.2g×", L"變速 %.2g×", L"Speed %.2g×", L"速度 %.2g×", L"배속 %.2g×", L"Vitesse %.2g×", L"Tempo %.2g×", L"Velocidad %.2g×" },
+    // RecAudioOff
+    { L"关闭声音", L"關閉聲音", L"Mute / Off", L"オフ", L"끄기", L"Désactiver", L"Aus", L"Desactivar" },
+    // RecSysAudioOff
+    { L"关闭系统声音", L"關閉系統聲音", L"Mute System Audio", L"システム音声をオフ", L"시스템 오디오 끄기", L"Couper le son système", L"Systemaudio aus", L"Silenciar audio del sistema" },
+    // RecMicAudioOff
+    { L"关闭麦克风", L"關閉麥克風", L"Mute Microphone", L"マイクをオフ", L"마이크 끄기", L"Couper le micro", L"Mikrofon aus", L"Silenciar micrófono" },
+    // EditorCamStreamFailed
+    { L"独立摄像头视频流编码失败，本次成片将仅包含屏幕画面", L"獨立攝影機視訊流編碼失敗，本次成片將僅包含螢幕畫面", L"Webcam stream encoding failed; this recording contains only the screen video.", L"カメラ映像の録画に失敗したため、画面映像のみ保存されました。", L"웹캠 스트림 인코딩에 실패하여 화면 영상만 포함됩니다.", L"L'encodage de la webcam a échoué ; seul l'écran a été enregistré.", L"Webcam-Aufnahme fehlgeschlagen; nur der Bildschirm wurde aufgenommen.", L"Error al codificar la cámara; esta grabación solo incluye la pantalla." },
+    // EditorErrDirReadOnlyFmt
+    { L"保存目录没有写入权限：\n%s\n\n请点击「另存为」或在录屏设置中更换可写目录。", L"儲存目錄沒有寫入權限：\n%s\n\n請點擊「另存新檔」或在錄影設定中更換可寫目錄。", L"No write permission for save folder:\n%s\n\nUse \"Save As\" or pick a writable folder in Recording Settings.", L"保存先フォルダへの書き込み権限がありません：\n%s\n\n「名前を付けて保存」か録画設定で変更してください。", L"저장 폴더에 쓰기 권한이 없습니다:\n%s\n\n'다른 이름으로 저장'을 사용하거나 녹화 설정에서 변경하세요.", L"Impossible d'écrire dans le dossier :\n%s\n\nUtilisez « Enregistrer sous » ou changez de dossier.", L"Keine Schreibrechte für den Zielordner:\n%s\n\nNutzen Sie „Speichern unter“ oder ändern Sie den Ordner.", L"Sin permisos de escritura en la carpeta:\n%s\n\nUse «Guardar como» o cambie la carpeta en Ajustes." },
+    // EditorErrCopyFailFmt
+    { L"复制视频文件失败（错误码 %lu），请检查磁盘空间或目录权限。", L"複製視訊檔案失敗（錯誤碼 %lu），請檢查磁碟空間或目錄權限。", L"Failed to copy video file (error %lu). Check disk space or folder permissions.", L"動画ファイルのコピーに失敗しました（エラー %lu）。空き容量や権限を確認してください。", L"비디오 파일 복사에 실패했습니다(오류 %lu). 디스크 공간과 권한을 확인하세요.", L"Échec de la copie vidéo (erreur %lu). Vérifiez l'espace disque et les droits.", L"Videodatei konnte nicht kopiert werden (Fehler %lu). Speicherplatz/Rechte prüfen.", L"Error al copiar el vídeo (código %lu). Compruebe el espacio o permisos." },
+    // EditorErrMfInit
+    { L"Media Foundation 初始化失败，无法导出视频。", L"Media Foundation 初始化失敗，無法匯出視訊。", L"Failed to initialize Media Foundation; cannot export video.", L"Media Foundation の初期化に失敗しました。", L"Media Foundation 초기화에 실패하여 내보낼 수 없습니다.", L"Échec de l'initialisation de Media Foundation.", L"Media Foundation konnte nicht initialisiert werden.", L"Error al inicializar Media Foundation." },
+    // EditorErrOpenSrc
+    { L"无法打开源录像文件进行解码，请确认原片未被占用或移除。", L"無法開啟來源錄影檔案進行解碼，請確認原片未被佔用或移除。", L"Cannot open source recording for decoding. Ensure the file is not in use or removed.", L"元の録画ファイルを開けません。他のアプリで使用中か削除されていないか確認してください。", L"원본 녹화 파일을 열 수 없습니다. 파일이 사용 중이거나 삭제되지 않았는지 확인하세요.", L"Impossible d'ouvrir la vidéo source pour le décodage.", L"Quellaufnahme konnte zum Dekodieren nicht geöffnet werden.", L"No se puede abrir la grabación original para decodificar." },
+    // EditorErrGifWrite
+    { L"写入目标 GIF 文件失败（可能被占用或无写权限）。", L"寫入目標 GIF 檔案失敗（可能被佔用或無寫入權限）。", L"Failed to write target GIF file (file may be locked or read-only).", L"GIF ファイルの書き込みに失敗しました（使用中または権限不足）。", L"대상 GIF 파일 쓰기에 실패했습니다(사용 중이거나 권한 없음).", L"Échec de l'écriture du fichier GIF cible.", L"Ziel-GIF-Datei konnte nicht geschrieben werden.", L"Error al escribir el archivo GIF de destino." },
+    // EditorErrGifEncode
+    { L"GIF 编码失败，请检查磁盘空间后重试。", L"GIF 編碼失敗，請檢查磁碟空間後重試。", L"GIF encoding failed. Check available disk space and try again.", L"GIF エンコードに失敗しました。空き容量を確認してください。", L"GIF 인코딩에 실패했습니다. 디스크 공간을 확인한 후 다시 시도하세요.", L"Échec de l'encodage GIF. Vérifiez l'espace disque.", L"GIF-Codierung fehlgeschlagen. Bitte Speicherplatz prüfen.", L"Error al codificar el GIF. Compruebe el espacio en disco." },
+    // EditorErrGifCreate
+    { L"无法创建 GIF 输出文件，请检查目标目录权限。", L"無法建立 GIF 輸出檔案，請檢查目標目錄權限。", L"Cannot create output GIF file. Check folder permissions.", L"GIF 出力ファイルを作成できません。フォルダ権限を確認してください。", L"GIF 출력 파일을 만들 수 없습니다. 폴더 권한을 확인하세요.", L"Impossible de créer le fichier GIF de sortie.", L"GIF-Ausgabedatei konnte nicht erstellt werden.", L"No se puede crear el archivo GIF de salida." },
+    // EditorErrMp4Create
+    { L"无法创建 MP4 编码器或写入目标文件，请检查目录写权限与磁盘空间。", L"無法建立 MP4 編碼器或寫入目標檔案，請檢查目錄寫入權限與磁碟空間。", L"Failed to create MP4 encoder or output file. Check folder permissions and disk space.", L"MP4 エンコーダまたは出力ファイルの作成に失敗しました。", L"MP4 인코더 또는 출력 파일을 만들 수 없습니다. 권한과 디스크 공간을 확인하세요.", L"Impossible de créer l'encodeur ou le fichier MP4.", L"MP4-Encoder oder Ausgabedatei konnte nicht erstellt werden.", L"No se pudo crear el codificador o archivo MP4." },
+    // EditorErrMp4Save
+    { L"保存最终 MP4 文件失败（目标文件可能被占用或无写权限）。", L"儲存最終 MP4 檔案失敗（目標檔案可能被佔用或無寫入權限）。", L"Failed to save final MP4 file (target may be locked or read-only).", L"最終 MP4 ファイルの保存に失敗しました（使用中または権限不足）。", L"최종 MP4 파일 저장에 실패했습니다(파일이 사용 중이거나 쓰기 권한 없음).", L"Échec de l'enregistrement du fichier MP4 final.", L"Endgültige MP4-Datei konnte nicht gespeichert werden.", L"Error al guardar el archivo MP4 final." },
+    // EditorErrMp4Write
+    { L"MP4 视频帧编码写入失败，请尝试在录制设置中切换软硬件编码器或检查磁盘空间。", L"MP4 視訊幀編碼寫入失敗，請嘗試在錄製設定中切換軟硬體編碼器或檢查磁碟空間。", L"Failed to encode MP4 frame. Try switching HW/SW encoder in Settings or check disk space.", L"MP4 フレームの書き込みに失敗しました。設定でエンコーダを切り替えるか容量を確認してください。", L"MP4 프레임 인코딩에 실패했습니다. 설정에서 인코더를 전환하거나 디스크 공간을 확인하세요.", L"Échec d'encodage d'image MP4. Essayez de changer d'encodeur ou vérifiez l'espace disque.", L"MP4-Frame konnte nicht codiert werden. Encoder in Einstellungen wechseln oder Speicher prüfen.", L"Error al codificar fotogramas MP4. Pruebe a cambiar el codificador o revise el espacio." },
+    // EditorErrMp4Finalize
+    { L"MP4 封装收尾失败，请检查磁盘空间是否充足。", L"MP4 封裝收尾失敗，請檢查磁碟空間是否充足。", L"Failed to finalize MP4 container. Check available disk space.", L"MP4 の仕上げ処理に失敗しました。空き容量を確認してください。", L"MP4 마무리 작업에 실패했습니다. 디스크 공간을 확인하세요.", L"Échec de la finalisation du fichier MP4.", L"MP4-Finalisierung fehlgeschlagen. Speicherplatz prüfen.", L"Error al finalizar el archivo MP4." },
+    // EditorCloseExporting
+    { L"视频正在导出中，确定要取消导出并关闭窗口吗？", L"視訊正在匯出中，確定要取消匯出並關閉視窗嗎？", L"Export is in progress. Cancel export and close the editor?", L"書き出し処理中です。中止してウィンドウを閉じますか？", L"비디오를 내보내는 중입니다. 취소하고 창을 닫으시겠습니까?", L"Exportation en cours. Annuler et fermer la fenêtre ?", L"Export läuft noch. Abbrechen und Fenster schließen?", L"Exportación en curso. ¿Cancelar y cerrar la ventana?" },
+    // EditorCloseUnsaved
+    { L"本次录像尚未导出保存，直接关闭将会丢弃这段录像。\n\n• 点击「是」：将原始录像保存到 Recordings 目录后关闭\n• 点击「否」：放弃这段未保存录像并关闭\n• 点击「取消」：留在剪辑窗口继续编辑", L"本次錄影尚未匯出儲存，直接關閉將會丟棄這段錄影。\n\n• 點擊「是」：將原始錄影儲存到 Recordings 目錄後關閉\n• 點擊「否」：放棄這段未儲存錄影並關閉\n• 點擊「取消」：留在剪輯視窗繼續編輯", L"This recording has not been exported yet. Closing now will discard it.\n\n• Yes: Save the raw recording to the Recordings folder and close\n• No: Discard this unsaved recording and close\n• Cancel: Stay in the editor", L"この録画はまだ保存されていません。このまま閉じると破棄されます。\n\n• はい：元の録画を Recordings フォルダに保存して閉じる\n• いいえ：破棄して閉じる\n• キャンセル：編集画面に戻る", L"이 녹화는 아직 내보내지 않았습니다. 지금 닫으면 삭제됩니다.\n\n• 예: 원본 녹화를 Recordings 폴더에 저장 후 닫기\n• 아니요: 저장하지 않고 닫기\n• 취소: 편집 창에 머무르기", L"Cet enregistrement n'a pas encore été exporté et sera perdu.\n\n• Oui : enregistrer la vidéo brute dans Recordings et fermer\n• Non : ignorer et fermer\n• Annuler : rester dans l'éditeur", L"Diese Aufnahme wurde noch nicht exportiert und geht verloren.\n\n• Ja: Rohaufnahme im Ordner Recordings speichern und schließen\n• Nein: Verwerfen und schließen\n• Abbrechen: Im Editor bleiben", L"Esta grabación aún no se ha exportado y se perderá al cerrar.\n\n• Sí: guardar la grabación original en Recordings y cerrar\n• No: descartar y cerrar\n• Cancelar: seguir editando" },
+    // EditorKeptRawFmt
+    { L"已为您保留原始录像：%s", L"已為您保留原始錄影：%s", L"Raw recording saved: %s", L"元の録画を保存しました：%s", L"원본 녹화가 저장되었습니다: %s", L"Vidéo brute enregistrée : %s", L"Rohaufnahme gespeichert: %s", L"Grabación original guardada: %s" },
+    // EditorKeepRawFailFmt
+    { L"保存到目标目录失败，原始录像已安全保留在：\n%s", L"儲存到目標目錄失敗，原始錄影已安全保留在：\n%s", L"Failed to save to destination folder. The raw recording is kept safely at:\n%s", L"保存先へのコピーに失敗しました。元の録画は次の場所に保持されています：\n%s", L"대상 폴더 저장에 실패했습니다. 원본 녹화는 다음 위치에 안전하게 보관됩니다:\n%s", L"Échec de l'enregistrement. La vidéo brute reste conservée ici :\n%s", L"Speichern fehlgeschlagen. Die Rohaufnahme bleibt sicher unter:\n%s", L"Error al guardar. La grabación original se conserva en:\n%s" },
+    // EditorOpenFailRecoveredFmt
+    { L"视频剪辑窗口未能正常打开（可能是解码器或视频格式异常），\n但您的原始录像已安全保留，未丢失：\n\n%s", L"視訊剪輯視窗未能正常開啟（可能是解碼器或視訊格式異常），\n但您的原始錄影已安全保留，未遺失：\n\n%s", L"The video editor failed to open (decoder or format error),\nbut your raw recording was safely preserved at:\n\n%s", L"動画編集ウィンドウを開けませんでした（デコーダまたは形式エラー）。\n元の録画ファイルは安全に保持されています：\n\n%s", L"비디오 편집 창을 열지 못했습니다(디코더 또는 형식 오류).\n원본 녹화 파일은 안전하게 보관되었습니다:\n\n%s", L"L'éditeur vidéo n'a pas pu s'ouvrir (erreur de décodeur ou de format),\nmais votre enregistrement brut a été conservé ici :\n\n%s", L"Der Videoeditor konnte nicht geöffnet werden (Decoder-/Formatfehler),\nIhre Rohaufnahme wurde jedoch sicher gespeichert unter:\n\n%s", L"No se pudo abrir el editor de vídeo (error de decodificador o formato),\npero su grabación original se ha guardado en:\n\n%s" },
+    // TrayRecordDir
+    { L"录屏文件夹", L"錄影資料夾", L"Recording Folder", L"録画フォルダー", L"녹화 폴더", L"Dossier d'enregistrement", L"Aufnahmeordner", L"Carpeta de grabaciones" },
+    // EditorExportCancelling
+    { L"正在取消…", L"正在取消…", L"Cancelling…", L"キャンセル中…", L"취소 중…", L"Annulation…", L"Wird abgebrochen…", L"Cancelando…" },
+    // RecStarting
+    { L"启动中…", L"啟動中…", L"Starting…", L"起動中…", L"시작 중…", L"Démarrage…", L"Start…", L"Iniciando…" },
+    // RecHkBadSelf
+    { L"冲突", L"衝突", L"Conflict", L"競合", L"충돌", L"Conflit", L"Konflikt", L"Conflicto" },
+    // RecHkBadOther
+    { L"已占用", L"已佔用", L"Taken", L"使用中", L"사용 중", L"Occupé", L"Belegt", L"Ocupado" },
+    // RecHkBadSingle
+    { L"单键风险", L"單鍵風險", L"Single key", L"単キー", L"단일 키", L"Touche seule", L"Einzeltaste", L"Tecla única" },
+    // EditorCloseSaveQuit
+    { L"保存并关闭", L"儲存並關閉", L"Save & Close", L"保存して閉じる", L"저장 후 닫기", L"Enregistrer et fermer", L"Speichern und schließen", L"Guardar y cerrar" },
+    // EditorCloseDiscard
+    { L"放弃", L"放棄", L"Discard", L"破棄", L"버리기", L"Abandonner", L"Verwerfen", L"Descartar" },
+    // EditorCloseCancelExportQuit
+    { L"取消导出并关闭", L"取消匯出並關閉", L"Cancel export & close", L"書き出しを中止して閉じる", L"내보내기 취소 후 닫기", L"Annuler l'export et fermer", L"Export abbrechen und schließen", L"Cancelar y cerrar" },
+    // EditorCloseKeepEditing
+    { L"继续编辑", L"繼續編輯", L"Keep editing", L"編集を続ける", L"계속 편집", L"Continuer l'édition", L"Weiter bearbeiten", L"Seguir editando" },
+    // TipRecBarCapture
+    { L"显示工具条", L"顯示工具列", L"Show toolbar", L"ツールバーを表示", L"도구 모음 표시", L"Afficher la barre d'outils", L"Symbolleiste anzeigen", L"Mostrar barra de herramientas" },
+    // HkCommonWarn
+    { L"常用快捷键，可能与其他程序冲突", L"常用快速鍵，可能與其他程式衝突", L"Common shortcut, may conflict with other apps", L"一般的なショートカット、他のアプリと競合する可能性があります", L"일반 단축키, 다른 프로그램과 충돌할 수 있습니다", L"Raccourci courant, risque de conflit avec d'autres applications", L"Häufiges Kürzel, Konflikt mit anderen Apps möglich", L"Atajo común, puede entrar en conflicto con otras aplicaciones" },
+    // HkReserved
+    { L"系统保留快捷键，无法使用", L"系統保留快速鍵，無法使用", L"System-reserved shortcut, cannot be used", L"システム予約済みのショートカット、使用できません", L"시스템 예약 단축키, 사용할 수 없습니다", L"Raccourci réservé au système, impossible à utiliser", L"Systemreserviertes Kürzel, nicht verwendbar", L"Atajo reservado por el sistema, no se puede usar" },
+    // SettingsSaveFail
+    { L"设置无法保存：程序所在目录不可写。请把 YGShot.exe 移到桌面、文档等可写目录后再修改设置。", L"設定無法儲存：程式所在目錄不可寫入。請將 YGShot.exe 移至桌面、文件等可寫入目錄後再修改設定。", L"Settings could not be saved: the folder containing YGShot.exe is not writable. Move it to Desktop/Documents and try again.", L"設定を保存できません：YGShot.exe のあるフォルダーに書き込み権限がありません。デスクトップなど書き込み可能な場所へ移動してください。", L"설정을 저장할 수 없습니다: YGShot.exe가 있는 폴더에 쓰기 권한이 없습니다. 바탕 화면 등 쓰기 가능한 위치로 옮기세요.", L"Impossible d'enregistrer : le dossier de YGShot.exe n'est pas accessible en écriture. Déplacez-le vers le Bureau ou Documents.", L"Einstellungen konnten nicht gespeichert werden: Der Ordner von YGShot.exe ist nicht beschreibbar. Verschieben Sie die EXE z. B. auf den Desktop.", L"No se pudo guardar la configuración: la carpeta de YGShot.exe no permite escritura. Muévalo al Escritorio o Documentos." },
 };
 
 static_assert(std::size(kStrings) == static_cast<size_t>(StrId::Count), "kStrings must match StrId::Count");

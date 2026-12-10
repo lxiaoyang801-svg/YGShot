@@ -12,8 +12,8 @@ enum class SettingsPage : int {
 };
 
 struct SettingsWindowCallbacks {
-    // 配置变更（语言或快捷键）后立即生效：返回两个热键的实时注册状态（true=已生效/未设置，false=冲突）
-    std::function<void(const AppSettings& s, bool& outCapOk, bool& outCanOk)> onApplySettings;
+    // 配置变更（语言或快捷键）后立即生效：返回全局热键的实时注册状态（true=已生效/未设置，false=冲突）
+    std::function<void(const AppSettings& s, bool& outCapOk, bool& outCanOk, bool& outRecOk)> onApplySettings;
     // 录制快捷键期间临时暂停/恢复全局热键
     std::function<void(bool suspend)> onSuspendHotkeys;
     // 收藏夹卡片点击「贴图」
@@ -26,7 +26,7 @@ struct SettingsWindowCallbacks {
 
 // 打开或前置设置中心窗口并切换到指定页面
 void showSettingsWindow(HINSTANCE hInst, HWND owner, SettingsPage initialPage,
-                        const AppSettings& currentSettings, bool capHkOk, bool canHkOk,
+                        const AppSettings& currentSettings, bool capHkOk, bool canHkOk, bool recHkOk,
                         SettingsWindowCallbacks cb);
 
 // 查询设置中心窗口当前是否处于打开状态

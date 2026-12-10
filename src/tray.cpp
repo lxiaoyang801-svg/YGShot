@@ -119,11 +119,12 @@ bool TrayManager::readd() {
     return added_;
 }
 
-void TrayManager::updateTip(const std::wstring& capHk, const std::wstring& canHk) {
+void TrayManager::updateTip(const std::wstring& capHk, const std::wstring& canHk, const std::wstring& recHk) {
     wchar_t buf[128]{};
     const wchar_t* s1 = capHk.empty() ? L"-" : capHk.c_str();
     const wchar_t* s2 = canHk.empty() ? L"-" : canHk.c_str();
-    swprintf_s(buf, tr(StrId::TrayTipFmt), s1, s2);
+    const wchar_t* s3 = recHk.empty() ? L"-" : recHk.c_str();
+    swprintf_s(buf, tr(StrId::TrayTipFmt), s1, s2, s3);
     lastTip_ = buf;
 
     if (!added_ || !hwnd_) return;
@@ -165,7 +166,7 @@ void TrayManager::showBalloon(const wchar_t* title, const wchar_t* body) {
 }
 
 void TrayManager::showContextMenu(HWND msgHwnd, bool hasPins, bool pinsHidden, bool hasClickThrough,
-                                  const std::wstring& capHk, const std::wstring& canHk) {
+                                  const std::wstring& capHk, const std::wstring& canHk, const std::wstring& recHk) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
@@ -173,9 +174,12 @@ void TrayManager::showContextMenu(HWND msgHwnd, bool hasPins, bool pinsHidden, b
     if (!capHk.empty()) capLbl += L"\t" + capHk;
     std::wstring canLbl = tr(StrId::TrayCanvas);
     if (!canHk.empty()) canLbl += L"\t" + canHk;
+    std::wstring recLbl = tr(StrId::TrayRecord);
+    if (!recHk.empty()) recLbl += L"\t" + recHk;
 
     AppendMenuW(menu, MF_STRING, IDM_TRAY_CAPTURE, capLbl.c_str());
     AppendMenuW(menu, MF_STRING, IDM_TRAY_PRESENTER, canLbl.c_str());
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_RECORD, recLbl.c_str());
     AppendMenuW(menu, MF_STRING, IDM_TRAY_PIN_CLIPBOARD, tr(StrId::TrayPinClipboard));
     AppendMenuW(menu, MF_STRING, IDM_TRAY_HISTORY, tr(StrId::TrayCollection));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -189,6 +193,7 @@ void TrayManager::showContextMenu(HWND msgHwnd, bool hasPins, bool pinsHidden, b
     AppendMenuW(menu, toggleFlags, IDM_TRAY_CLOSE_ALL_PINS, tr(StrId::TrayCloseAllPins));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_RECORD_DIR, tr(StrId::TrayRecordDir));
     AppendMenuW(menu, MF_STRING, IDM_TRAY_SETTINGS, tr(StrId::TraySettings));
     AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT, tr(StrId::TrayExit));
 

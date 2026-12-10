@@ -1,18 +1,19 @@
 #pragma once
 #include "common.h"
 #include "capture.h"
-#include <atomic>
 #include <condition_variable>
-#include <mutex>
 #include <thread>
 
 namespace yg {
 
-// 三层融合智能选区引擎（参考 SnowAir / Snow Shot）：
-// 1. 顶层窗口 + 子 HWND 树（0ms 即时响应）
-// 2. Windows UI Automation 异步惰性元素树（CUIAutomation8 + CacheRequest，≤14ms 时间预算）
-// 3. 纯 C++ 轻量视觉矩形补盲（针对图片查看器/远程桌面/游戏/无 UIA 面板）
-// 全部 UIA / 视觉计算均在独立 MTA 后台线程执行，主渲染线程 0 阻塞。
+// 智能选区引擎（对齐 snow-shot selector service 的 refresh / query 两段式）。
+//
+// 命中来源：UI Automation 的元素树（Chromium / Electron 的 DOM 盒也在其中）。
+// 关键：UIA 的 ElementFromPoint 在 Electron 上只返回顶层控件，必须走
+// 「ElementFromHandle + FindAllBuildCache」把整棵树的矩形一次性缓存成纯数据，
+// 之后鼠标移动全部在内存里查（实测建树 ~400ms/窗口，建成后单次查询 < 0.1ms）。
+//
+// 线程模型：后台线程只负责建树；主线程 queryAsync 直接读内存树，永不阻塞。
 class SmartSelector {
 public:
     SmartSelector();
@@ -21,26 +22,23 @@ public:
     SmartSelector(const SmartSelector&) = delete;
     SmartSelector& operator=(const SmartSelector&) = delete;
 
-    // 截图开始时绑定当前虚拟桌面、屏幕快照与顶层窗口列表
+    // 截图开始时绑定虚拟桌面与顶层窗口列表，并把 Z 序最前几个窗口排入预热队列
     void beginSession(const RECT& virtualBounds,
-                      const ImageBuffer* screenImg,
                       const std::vector<WindowCandidate>& topWindows,
                       HWND notifyHwnd,
                       UINT notifyMsg);
 
-    // 截图结束时立即取消未完成查询并释放全部 UIA/窗口缓存
+    // 截图结束时立刻作废未完成的建树
     void endSession();
 
-    // 空闲深度回收：安全停止后台 UIA 线程并彻底释放 COM/线程资源（下次 beginSession 自动重建）
+    // 空闲深度回收：安全停止后台线程并释放 COM 资源（下次 beginSession 自动重建）
     void releaseIdle();
 
     // 鼠标移动时调用（非阻塞）：
-    // - 立即返回基于内存缓存/顶层窗口的同步候选链（从最细子元素到显示器全屏）
-    // - 同时投递异步精细探测请求，完成后通过 PostMessage(notifyHwnd, notifyMsg, seq, 0) 通知
-    std::vector<RECT> queryAsync(POINT localPt, uint32_t& outSeq);
-
-    // 收到 notifyMsg 后取回最新异步结果
-    bool fetchResult(uint32_t seq, std::vector<RECT>& outChain);
+    // - 命中窗口的树已就绪 → 内存查链（微秒级）
+    // - 未就绪 → 返回窗口级链，同时把该窗口插队建树；
+    //   建好后 PostMessage(notifyHwnd, notifyMsg, 0, 0) 让上层重取
+    std::vector<RECT> queryAsync(POINT localPt);
 
 private:
     struct Impl;

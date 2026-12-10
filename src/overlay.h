@@ -5,6 +5,8 @@
 #include "ocr_engine.h"
 #include "ocr_overlay_layer.h"
 
+#include <array>
+
 namespace yg {
 
 struct OverlayCallbacks {
@@ -40,7 +42,18 @@ private:
         PendingSelect,
         MoveAnnotation,
         ResizeTextAnnotation,
+        RotateTextAnnotation,
         DragAngleHandle,
+        DragDistHandle,      // 测量：拖动起/终端点改距离（无中间点、无整体缩放）
+        DragTriAnchor,       // 三角形：拖动已有顶点改位置
+        DragTriMidHandle,    // 三角形：拖段中点柄，该段一分为二（顶点 +1，可无限细分）
+        DragArrowHead,
+        DragArrowTail,
+        DragArrowMid,
+        DragLineAnchor,      // 直线：拖动已有锚点（含起终点），只改位置不新增
+        DragLineMidHandle,   // 直线：拖段中点柄，松手后该段一分为二（锚点 +1，可无限细分）
+        DragCornerRadius,    // 方形：拖四角内部控制点改该角圆角半径（Shift 四角联动）
+        ResizeItem,          // 右下角圆点整体等比缩放（序号/放大镜/遮挡/画笔/角度/三角形/矩形/椭圆）
     };
 
     enum class ActionId {
@@ -90,6 +103,7 @@ private:
     void applyHoverTarget(const RECT& target, bool instant = false);
     void stepHoverAnim();
     void cycleHoverLevel(int step);
+    void requestRepaint();          // 16ms 节流合并重绘（鼠标事件 125Hz → 最高 60fps）
     void clampSelection();
     void syncSelectionBounds();
     bool pointInSelection(POINT pt) const;
@@ -137,6 +151,10 @@ private:
     bool deleteActiveTextSelection();
     void insertActiveText(const std::wstring& s);
     void drawActiveTextEdit(float dpi);
+    // 编辑态旋转：局部矩形中心 / 世界→局部 / 局部→世界（与已提交文字共用 annotation.h 通用几何）
+    D2D1_RECT_F activeTextLocalRect() const;
+    D2D1_POINT_2F activeTextLocalPoint(D2D1_POINT_2F worldPt) const;
+    D2D1_POINT_2F activeTextWorldPoint(D2D1_POINT_2F localPt) const;
 
     void beginDistEdit(int itemIdx, bool inBar);
     void commitDistEdit(bool apply);
@@ -157,6 +175,32 @@ private:
 
     ComPtr<ID2D1HwndRenderTarget> rt_;
     ComPtr<ID2D1Bitmap> screenBmp_;
+
+    // 按颜色复用的纯色画刷：工具条/配色圆点/图标每帧都会重画同一批颜色，
+    // 原先每帧都新建几十个 ID2D1SolidColorBrush。缓存随渲染目标重建而清空。
+    struct BrushEntry {
+        D2D1_COLOR_F color{};
+        ComPtr<ID2D1SolidColorBrush> brush;
+    };
+    std::vector<BrushEntry> brushCache_;
+    ComPtr<ID2D1SolidColorBrush> brushFor(const D2D1_COLOR_F& color);
+
+    // 按「字体+字重+字形+字号+语言+对齐」复用的文字格式。DWrite 文字格式与设备无关，
+    // 缓存后无需随渲染目标重建而清空；对齐方式纳入键值，避免不同调用点互相覆盖。
+    struct TextFormatEntry {
+        std::wstring family;
+        std::wstring locale;
+        float size = 0.0f;
+        DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+        DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL;
+        DWRITE_TEXT_ALIGNMENT alignH = DWRITE_TEXT_ALIGNMENT_LEADING;
+        DWRITE_PARAGRAPH_ALIGNMENT alignV = DWRITE_PARAGRAPH_ALIGNMENT_NEAR;
+        ComPtr<IDWriteTextFormat> format;
+    };
+    std::vector<TextFormatEntry> textFormatCache_;
+    ComPtr<IDWriteTextFormat> textFormatFor(const wchar_t* family, DWRITE_FONT_WEIGHT weight,
+                                            DWRITE_FONT_STYLE style, float size, const wchar_t* locale,
+                                            DWRITE_TEXT_ALIGNMENT alignH, DWRITE_PARAGRAPH_ALIGNMENT alignV);
 
     bool hasSelection_ = false;
     RECT selRect_{};
@@ -182,10 +226,13 @@ private:
     SmartSelector smartSelector_;
     std::vector<RECT> hoverChain_;
     int hoverChainIdx_ = 0;
-    uint32_t smartQuerySeq_ = 0;
-    bool hoverLevelManual_ = false;
     D2D1_RECT_F animHoverRect_{};
+    D2D1_RECT_F animFromRect_{};        // 本次缓动的起点（时间驱动 ease-out，参考 snow-shot 67ms）
+    ULONGLONG animStartTick_ = 0;
     bool hasAnimHover_ = false;
+    // 鼠标移动/缓动时的重绘节流，避免 125Hz 鼠标事件每条都整屏重绘
+    ULONGLONG lastRepaintTick_ = 0;
+    bool repaintPending_ = false;
 
     DragMode dragMode_ = DragMode::None;
     int resizeHandle_ = -1;
@@ -207,11 +254,19 @@ private:
     int hoverItem_ = -1;
     int pendingSelectIdx_ = -1;
     bool movedAnnotation_ = false;
+    float rotateLastPointer_ = 0.0f;
     bool shiftLineActive_ = false;
     size_t shiftAnchorIdx_ = 0;
 
     uint32_t activeColor_ = 0xEF4444;
-    float activeStrokeWidth_ = 4.0f;
+    // 每个标注工具各自记住自己的粗细默认值（索引 = ToolType 枚举序号，None..Watermark 共 17 项）。
+    // 替换原先所有工具共用的 activeStrokeWidth_，避免序号调到 40 后切到别的工具也被带到 40。
+    std::array<float, 17> toolStrokeW_ = [] {
+        std::array<float, 17> a{};
+        a.fill(4.0f);
+        return a;
+    }();
+    float& strokeWFor(ToolType t) { return toolStrokeW_[static_cast<int>(t)]; }
     float activeZoom_ = 2.0f;
     DistanceUnit activeDistUnit_ = DistanceUnit::Mm;
     int activeDistDecimals_ = 2;
@@ -222,6 +277,17 @@ private:
     int activeAngleDecimals_ = 0;
     bool angleWaitingSecondArm_ = false;
     int angleDragHandle_ = -1;
+    int distDragHandle_ = -1;      // 测量端点拖拽：0=start 1=end；-1=无
+    int triAnchorIdx_ = -1;         // 三角形：正在拖的顶点索引（0..n-1）；-1=无
+    int triSegIdx_ = -1;            // 三角形：正在拖的中点柄所在段（0..n-1，含闭合段）
+    bool triSegPendingAdd_ = false; // 中点柄首次移动才插入新顶点，避免按下未动就多点
+    int lineAnchorIdx_ = -1;       // 直线：正在拖的锚点索引（0=start, 1..n=中间锚点, n+1=end）
+    int lineSegIdx_ = -1;          // 直线：正在拖的中点柄所在段索引（0..n）
+    bool lineSegPendingAdd_ = false; // 中点柄首次移动时才插入新锚点，避免按下未动就多点
+    int cornerDragIdx_ = -1;               // 方形：正在拖的圆角柄（0..3 = TL,TR,BR,BL）；-1=无
+    bool cornerDragShift_ = false;         // 按下时 Shift：true=四角加同一增量
+    std::array<float, 4> cornerDragStartR_{}; // 按下时四角半径快照（相对增量从这个基准重算）
+    float cornerDragStartProj_ = 0.0f;     // 按下时鼠标在该角对角线上的投影
     float activeFontSize_ = 24.0f;
     std::wstring activeFontFamily_ = L"Microsoft YaHei UI";
     bool activeBold_ = true;
@@ -275,6 +341,10 @@ private:
     bool textResizingBox_ = false;
     float resizeStartFontSize_ = 24.0f;
     float resizeStartBaseH_ = 32.0f;
+    // 右下角圆点整体等比缩放：固定中心 + 初始距离 + 按下时快照，每次移动从快照重算（不累积误差）
+    D2D1_POINT_2F resizeItemCenter_{};
+    float resizeItemBaseDist_ = 1.0f;
+    Annotation resizeItemSnapshot_;
     D2D1_POINT_2F textPos_{};
     float textFontSize_ = 24.0f;
     std::wstring textFontFamily_ = L"Microsoft YaHei UI";
@@ -285,6 +355,7 @@ private:
     uint32_t textOutlineColor_ = 0xFFFFFF;
     float textOutlineWidth_ = 3.0f;
     int editingTextIdx_ = -1;
+    float textEditAngle_ = 0.0f;   // 当前编辑文字的旋转角（双击已有文字时带入，提交时写回）
     bool caretVisible_ = true;
     HIMC savedImc_ = nullptr;
 

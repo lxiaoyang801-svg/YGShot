@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(YGShot VERSION 1.2.0 LANGUAGES C CXX)
+project(YGShot VERSION 1.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -41,16 +41,31 @@ add_executable(YGShot WIN32
     src/translate_engine.cpp
     src/translate_worker.cpp
     src/scroll_capture.cpp
+    src/scroll_simd.cpp
     src/history.cpp
     src/lang.cpp
     src/settings.cpp
     src/settings_window.cpp
     src/qr_scanner.cpp
     src/presenter.cpp
+    src/gif_encoder.cpp
+    src/wgc_capture.cpp
+    src/wgc_monitor_capture.cpp
+    src/gpu_compositor.cpp
+    src/video_timeline.cpp
+    src/screen_recorder.cpp
+    src/recorder_ui.cpp
+    src/video_editor.cpp
+    src/export_bench.cpp
+    src/mp4_remux.cpp
     res/app.rc
 )
 
 target_include_directories(YGShot PRIVATE src)
+
+# 开发期性能探针开关（默认关闭，产品包不包含任何探针代码）：
+#   cmake -DYGSHOT_ENABLE_BENCH=ON  → 编译出 --rec-bench= 启动耗时基准
+option(YGSHOT_ENABLE_BENCH "Build dev-only benchmark CLIs (--rec-bench)" OFF)
 
 target_compile_definitions(YGShot PRIVATE
     UNICODE
@@ -61,7 +76,14 @@ target_compile_definitions(YGShot PRIVATE
     WINVER=0x0A00
 )
 
+if(YGSHOT_ENABLE_BENCH)
+    target_compile_definitions(YGShot PRIVATE YGSHOT_ENABLE_BENCH=1)
+endif()
+
 if(MSVC)
+    # AVX2 加速单元单独开 /arch:AVX2；该 TU 的入口只在运行期确认 CPU 支持后才被调用，
+    # 其余文件保持默认指令集，老机器不会踩到非法指令。
+    set_source_files_properties(src/scroll_simd.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     target_compile_options(YGShot PRIVATE
         /utf-8
         /W4
@@ -78,6 +100,9 @@ if(MSVC)
         /DELAYLOAD:OLEAUT32.dll
         /DELAYLOAD:dwmapi.dll
         /DELAYLOAD:COMDLG32.dll
+        /DELAYLOAD:MFPlat.DLL
+        /DELAYLOAD:MFReadWrite.dll
+        /DELAYLOAD:MF.dll
         $<$<CONFIG:Release>:/OPT:REF /OPT:ICF /LTCG>
     )
 endif()
@@ -98,8 +123,17 @@ target_link_libraries(YGShot PRIVATE
     comdlg32
     ole32
     oleaut32
+    oleacc
     uuid
     shlwapi
     imm32
     uxtheme
+    psapi
+    mfplat
+    mfreadwrite
+    mf
+    mfuuid
+    propsys
+    avrt
+    winmm
 )

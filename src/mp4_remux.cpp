@@ -1,0 +1,388 @@
+#include "mp4_remux.h"
+
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+#include <propvarutil.h>
+
+#include <cstdio>
+#include <cstring>
+
+namespace yg {
+
+namespace {
+
+constexpr DWORD kNoStream = 0xFFFFFFFFu;
+constexpr int64_t kNsPerMs = 10000LL; // 1ms = 10000 个 100ns 单位
+
+struct KeepRange {
+    int64_t srcStartMs = 0;
+    int64_t srcEndMs = 0;
+};
+
+// 把工程时间轴编译成"保留的源区间"列表；任何需要重编码的编辑（变速 / 画面裁剪 / 运镜 / 摄像头 /
+// 点击波纹 / 按键 OSD / GIF）一律判定为不可直拷，交由调用方回退到逐帧重编码。
+bool buildKeepRanges(const VideoEditProject& proj, std::vector<KeepRange>& out) {
+    if (proj.exportAsGif) return false;
+    if (!proj.crop.isFull()) return false;
+    if (!proj.zooms.empty()) return false;
+    if (!proj.speeds.empty()) return false;
+    if (proj.camOverlay.enabled && !proj.camMp4Path.empty()) return false;
+    if (proj.showKeyOsd && !proj.keyEvents.empty()) return false;
+    if (proj.showClickRipples) {
+        for (const auto& s : proj.cursorSamples) {
+            if (s.eventType != CursorEventType::Move) return false;
+        }
+    }
+
+    const auto segs = buildTimelineSegments(proj);
+    if (segs.empty()) return false;
+    out.clear();
+    for (const auto& s : segs) {
+        if (s.speed < 0.999f || s.speed > 1.001f) return false; // 变速必须重编码
+        if (s.srcEndMs <= s.srcStartMs) continue;
+        if (!out.empty() && out.back().srcEndMs == s.srcStartMs) out.back().srcEndMs = s.srcEndMs; // 相邻合并
+        else out.push_back(KeepRange{ s.srcStartMs, s.srcEndMs });
+    }
+    return !out.empty();
+}
+
+bool seekToMs(IMFSourceReader* reader, int64_t ms) {
+    PROPVARIANT pv{};
+    pv.vt = VT_I8;
+    pv.hVal.QuadPart = ms * kNsPerMs;
+    const HRESULT hr = reader->SetCurrentPosition(GUID_NULL, pv);
+    PropVariantClear(&pv);
+    return SUCCEEDED(hr);
+}
+
+// 定位"该时刻之前最近的关键帧"：MP4 源读取器 seek 后必然落在前一个关键帧上，
+// 因此 seek 后读到的第一个视频样本时间戳就是我们要的起点。
+bool findKeyframeAtOrBefore(IMFSourceReader* reader, DWORD videoStream, int64_t targetMs, int64_t& outKeyMs) {
+    if (!seekToMs(reader, targetMs)) return false;
+    for (int guard = 0; guard < 2000; ++guard) {
+        DWORD flags = 0;
+        LONGLONG ts = 0;
+        DWORD got = 0;
+        ComPtr<IMFSample> sample;
+        const HRESULT hr = reader->ReadSample(videoStream, 0, &got, &flags, &ts, sample.GetAddressOf());
+        if (FAILED(hr)) return false;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) return false;
+        if (!sample) continue; // STREAMTICK / 媒体类型变更
+        if (got != videoStream) continue;
+        if (ts < 0) continue;
+        outKeyMs = ts / kNsPerMs;
+        return true;
+    }
+    return false;
+}
+
+// 判断一个压缩视频样本是否为 IDR 关键帧：直接看 H.264 NAL 类型，不依赖
+// MFSampleExtension_CleanPoint（部分 MP4 源读取器不填该属性）。
+// MP4 里是 AVCC 长度前缀格式（4 字节大端长度 + NAL，一串多个 NAL），也兼容 Annex-B 起始码。
+bool sampleIsIdr(IMFSample* sample) {
+    ComPtr<IMFMediaBuffer> buffer;
+    if (FAILED(sample->GetBufferByIndex(0, buffer.GetAddressOf())) || !buffer) return false;
+
+    const BYTE* p = nullptr;
+    DWORD len = 0;
+    ComPtr<IMF2DBuffer> buf2d;
+    LONG pitch2d = 0;
+    bool locked2d = false;
+    if (FAILED(buffer->Lock(const_cast<BYTE**>(&p), nullptr, &len)) || !p) {
+        p = nullptr;
+        if (SUCCEEDED(buffer->QueryInterface(IID_PPV_ARGS(buf2d.GetAddressOf()))) && buf2d &&
+            SUCCEEDED(buf2d->Lock2D(const_cast<BYTE**>(&p), &pitch2d)) && p) {
+            locked2d = true;
+            DWORD curLen = 0;
+            if (SUCCEEDED(buffer->GetCurrentLength(&curLen))) len = curLen;
+        }
+    }
+    if (!p || len < 5) {
+        if (locked2d) buf2d->Unlock2D();
+        else if (p) buffer->Unlock();
+        return false;
+    }
+
+    bool idr = false;
+    if (p[0] == 0 && p[1] == 0 && (p[2] == 1 || (p[2] == 0 && p[3] == 1))) {
+        // Annex-B：扫起始码，找到第一个真正的切片 NAL（跳过 SPS/PPS/SEI/AUD）
+        for (DWORD i = 0; i + 4 < len && i < 8192; ++i) {
+            if (p[i] != 0 || p[i + 1] != 0) continue;
+            if (p[i + 2] != 1 && !(p[i + 2] == 0 && p[i + 3] == 1)) continue;
+            const DWORD off = (p[i + 2] == 1) ? i + 3 : i + 4;
+            if (off >= len) break;
+            const int t = p[off] & 0x1F;
+            if (t == 5) { idr = true; break; }
+            if (t == 1) break; // 已到非 IDR 切片，说明本样本不是关键帧
+        }
+    } else {
+        // AVCC：顺着长度前缀逐个 NAL 往后看
+        size_t off = 0;
+        for (int i = 0; i < 12 && off + 5 <= len; ++i) {
+            const uint32_t nalLen = (static_cast<uint32_t>(p[off]) << 24) | (static_cast<uint32_t>(p[off + 1]) << 16) |
+                                    (static_cast<uint32_t>(p[off + 2]) << 8) | static_cast<uint32_t>(p[off + 3]);
+            if (nalLen == 0 || off + 4 + nalLen > len) break;
+            const int t = p[off + 4] & 0x1F;
+            if (t == 5) { idr = true; break; }
+            if (t == 1) break; // 非 IDR 切片
+            off += 4 + nalLen;
+        }
+    }
+
+    if (locked2d) buf2d->Unlock2D();
+    else buffer->Unlock();
+    return idr;
+}
+
+// 顺序前扫，找 targetMs 之后的第一个真正关键帧。
+// 优先用源读取器给出的 MFSampleExtension_CleanPoint，缺失时退回解析 H.264 NAL。
+bool findNextKeyframeAfter(IMFSourceReader* reader, DWORD videoStream, int64_t targetMs, int64_t& outKeyMs) {
+    bool cleanPointSupported = true;
+    for (int guard = 0; guard < 600; ++guard) {
+        DWORD flags = 0;
+        LONGLONG ts = 0;
+        DWORD got = 0;
+        ComPtr<IMFSample> sample;
+        const HRESULT hr = reader->ReadSample(videoStream, 0, &got, &flags, &ts, sample.GetAddressOf());
+        if (FAILED(hr)) return false;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) return false;
+        if (!sample || got != videoStream) continue;
+        UINT32 cleanPoint = 0;
+        if (cleanPointSupported && FAILED(sample->GetUINT32(MFSampleExtension_CleanPoint, &cleanPoint))) {
+            cleanPointSupported = false;
+        }
+        const bool isKey = cleanPointSupported ? (cleanPoint != 0) : sampleIsIdr(sample.Get());
+        if (!isKey) continue;
+        if (ts / kNsPerMs <= targetMs) continue;
+        outKeyMs = ts / kNsPerMs;
+        return true;
+    }
+    return false;
+}
+
+// 取"距离目标时刻最近"的关键帧：先拿前一个（必然 ≤ target），再顺序前扫拿后一个，
+// 二者取更近者（距离相同时优先取前一个，宁可多留一点画面也不丢用户保留的内容）。
+// 这把关键帧对齐误差从 1 个 GOP（实测录制端约 1 秒）压到半个 GOP。
+bool findNearestKeyframe(IMFSourceReader* reader, DWORD videoStream, int64_t targetMs, int64_t& outKeyMs) {
+    int64_t prev = -1;
+    if (!findKeyframeAtOrBefore(reader, videoStream, targetMs, prev)) return false;
+    outKeyMs = prev;
+    int64_t next = -1;
+    if (findNextKeyframeAfter(reader, videoStream, targetMs, next) && next > targetMs) {
+        if ((next - targetMs) < (targetMs - prev)) outKeyMs = next;
+    }
+    return true;
+}
+
+} // namespace
+
+bool tryRemuxTrimOnly(const VideoEditProject& proj,
+                      const std::wstring& srcPath,
+                      const std::wstring& dstPath,
+                      std::atomic<bool>& cancel,
+                      const std::function<void(int)>& onProgress) {
+    std::vector<KeepRange> ranges;
+    if (!buildKeepRanges(proj, ranges)) return false;
+    if (srcPath.empty() || dstPath.empty()) return false;
+
+    ComPtr<IMFSourceReader> reader;
+    if (FAILED(MFCreateSourceReaderFromURL(srcPath.c_str(), nullptr, reader.GetAddressOf())) || !reader) {
+        return false;
+    }
+
+    // 1) 探测真实流索引与原生压缩类型（后续全部使用真实索引，避免 pseudo-index 混淆）
+    DWORD videoStream = kNoStream;
+    DWORD audioStream = kNoStream;
+    ComPtr<IMFMediaType> videoNative;
+    ComPtr<IMFMediaType> audioNative;
+    for (DWORD i = 0; i < 16; ++i) {
+        ComPtr<IMFMediaType> mt;
+        const HRESULT hr = reader->GetNativeMediaType(i, 0, mt.GetAddressOf());
+        if (FAILED(hr)) {
+            if (hr == MF_E_INVALIDSTREAMNUMBER) break;
+            continue;
+        }
+        if (!mt) continue;
+        GUID major{};
+        if (FAILED(mt->GetGUID(MF_MT_MAJOR_TYPE, &major))) continue;
+        if (major == MFMediaType_Video && videoStream == kNoStream) {
+            videoStream = i;
+            videoNative = mt;
+        } else if (major == MFMediaType_Audio && audioStream == kNoStream) {
+            audioStream = i;
+            audioNative = mt;
+        }
+    }
+    if (videoStream == kNoStream || !videoNative) return false;
+
+    // 只支持 H.264 直拷（HEVC/AV1 等本工具录制端不会产出，也没有回退必要）
+    GUID vSub{};
+    if (FAILED(videoNative->GetGUID(MF_MT_SUBTYPE, &vSub)) || vSub != MFVideoFormat_H264) return false;
+    UINT32 vW = 0, vH = 0;
+    if (FAILED(MFGetAttributeSize(videoNative.Get(), MF_MT_FRAME_SIZE, &vW, &vH)) || vW == 0 || vH == 0) return false;
+    if (static_cast<int>(vW) != proj.sourceWidth || static_cast<int>(vH) != proj.sourceHeight) return false;
+
+    reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+    reader->SetStreamSelection(videoStream, TRUE);
+    // pMediaType 传 nullptr = "只输出原生压缩样本，不做任何解码/转换"
+    if (FAILED(reader->SetCurrentMediaType(videoStream, nullptr, nullptr))) {
+        if (FAILED(reader->SetCurrentMediaType(videoStream, nullptr, videoNative.Get()))) return false;
+    }
+
+    bool useAudio = false;
+    if (audioStream != kNoStream && audioNative) {
+        GUID aSub{};
+        if (SUCCEEDED(audioNative->GetGUID(MF_MT_SUBTYPE, &aSub)) && aSub == MFAudioFormat_AAC) {
+            reader->SetStreamSelection(audioStream, TRUE);
+            if (FAILED(reader->SetCurrentMediaType(audioStream, nullptr, nullptr))) {
+                reader->SetCurrentMediaType(audioStream, nullptr, audioNative.Get());
+            }
+            ComPtr<IMFMediaType> cur;
+            GUID curSub{};
+            if (SUCCEEDED(reader->GetCurrentMediaType(audioStream, cur.GetAddressOf())) && cur &&
+                SUCCEEDED(cur->GetGUID(MF_MT_SUBTYPE, &curSub)) && curSub == MFAudioFormat_AAC) {
+                useAudio = true;
+            } else {
+                reader->SetStreamSelection(audioStream, FALSE);
+            }
+        }
+    }
+
+    // 2) 逐段定位关键帧（每段起点对齐到最近关键帧，段尾精确不越界）
+    std::vector<int64_t> keyMs(ranges.size(), -1);
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        if (cancel.load()) return false;
+        if (!findNearestKeyframe(reader.Get(), videoStream, ranges[i].srcStartMs, keyMs[i])) return false;
+        if (keyMs[i] >= ranges[i].srcEndMs) return false; // 该段短于对齐误差，交给重编码保证精度
+        // 相邻两段在源时间轴上不得重叠，否则前一段丢弃的样本正是后一段需要的
+        if (i > 0 && keyMs[i] <= ranges[i - 1].srcEndMs) return false;
+    }
+
+    int64_t totalOutNs = 0;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        const int64_t endNs = ranges[i].srcEndMs * kNsPerMs;
+        const int64_t startNs = keyMs[i] * kNsPerMs;
+        if (endNs > startNs) totalOutNs += endNs - startNs;
+    }
+    if (totalOutNs <= 0) return false;
+
+    // 3) 建立纯直拷 SinkWriter（输出类型 = 输入类型 = 原生 H.264/AAC）
+    ComPtr<IMFAttributes> wattrs;
+    MFCreateAttributes(wattrs.GetAddressOf(), 1);
+    if (wattrs) wattrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+    ComPtr<IMFSinkWriter> writer;
+    if (FAILED(MFCreateSinkWriterFromURL(dstPath.c_str(), nullptr, wattrs.Get(), writer.GetAddressOf())) || !writer) {
+        return false;
+    }
+
+    auto cloneType = [](IMFMediaType* src, ComPtr<IMFMediaType>& dst) -> bool {
+        if (!src) return false;
+        if (FAILED(MFCreateMediaType(dst.GetAddressOf())) || !dst) return false;
+        return SUCCEEDED(src->CopyAllItems(dst.Get()));
+    };
+
+    DWORD vOut = kNoStream;
+    DWORD aOut = kNoStream;
+    ComPtr<IMFMediaType> vOutType;
+    ComPtr<IMFMediaType> vInType;
+    if (!cloneType(videoNative.Get(), vOutType) || !cloneType(videoNative.Get(), vInType)) return false;
+    if (FAILED(writer->AddStream(vOutType.Get(), &vOut))) return false;
+    if (FAILED(writer->SetInputMediaType(vOut, vInType.Get(), nullptr))) return false;
+
+    if (useAudio) {
+        ComPtr<IMFMediaType> aOutType;
+        ComPtr<IMFMediaType> aInType;
+        if (!cloneType(audioNative.Get(), aOutType) || !cloneType(audioNative.Get(), aInType)) return false;
+        // 声音直拷不支持时必须整体回退，绝不产出无声视频
+        if (FAILED(writer->AddStream(aOutType.Get(), &aOut))) return false;
+        if (FAILED(writer->SetInputMediaType(aOut, aInType.Get(), nullptr))) return false;
+    }
+    if (FAILED(writer->BeginWriting())) return false;
+
+    // 4) 回到文件头开始顺序直拷
+    if (!seekToMs(reader.Get(), 0)) return false;
+
+    size_t ri = 0;
+    int64_t outBaseNs = 0;
+    int64_t videoWritten = 0;
+    bool failed = false;
+    bool hitEos = false;
+    int lastPct = -1;
+
+    while (ri < ranges.size() && !cancel.load()) {
+        const int64_t startNs = keyMs[ri] * kNsPerMs;
+        const int64_t endNs = ranges[ri].srcEndMs * kNsPerMs;
+        if (endNs <= startNs) {
+            ++ri;
+            continue;
+        }
+        bool rangeDone = false;
+        bool eos = false;
+        while (!rangeDone && !cancel.load()) {
+            DWORD flags = 0;
+            LONGLONG ts = 0;
+            DWORD got = 0;
+            ComPtr<IMFSample> sample;
+            const HRESULT hr = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_ANY_STREAM), 0,
+                                                 &got, &flags, &ts, sample.GetAddressOf());
+            if (FAILED(hr)) {
+                failed = true;
+                break;
+            }
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                eos = true;
+                break;
+            }
+            if (!sample) continue; // STREAMTICK / 媒体类型变更
+            if (ts < startNs) continue;  // 段起点之前的预滚或被删内容
+            if (ts >= endNs) {
+                rangeDone = true; // 越过本段末尾，本样本丢弃
+                break;
+            }
+
+            DWORD target = kNoStream;
+            if (got == videoStream) target = vOut;
+            else if (useAudio && got == audioStream) target = aOut;
+            if (target == kNoStream) continue;
+
+            const LONGLONG outTs = outBaseNs + (ts - startNs);
+            sample->SetSampleTime(outTs);
+            if (FAILED(writer->WriteSample(target, sample.Get()))) {
+                failed = true;
+                break;
+            }
+            if (got == videoStream) ++videoWritten;
+
+            if (onProgress) {
+                const int pct = static_cast<int>((outTs * 100LL) / totalOutNs);
+                if (pct != lastPct) {
+                    lastPct = pct;
+                    onProgress(std::clamp(pct, 0, 99));
+                }
+            }
+        }
+        if (failed) break;
+        if (eos) {
+            // 源文件在最后一段自然结束（mp4 实际时长常比元数据少一帧）：属正常结束而非失败
+            hitEos = true;
+            break;
+        }
+        outBaseNs += (endNs - startNs);
+        ++ri;
+    }
+
+    bool ok = false;
+    const bool allRangesDone = (ri == ranges.size()) || (hitEos && ri + 1 == ranges.size());
+    if (!failed && !cancel.load() && allRangesDone && videoWritten > 0) {
+        ok = SUCCEEDED(writer->Finalize());
+    }
+    writer.Reset();
+    reader.Reset();
+    if (!ok) DeleteFileW(dstPath.c_str());
+    else if (onProgress) onProgress(100);
+    return ok;
+}
+
+} // namespace yg

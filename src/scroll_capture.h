@@ -1,12 +1,27 @@
 #pragma once
 #include "common.h"
+#include "wgc_monitor_capture.h"
+
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <map>
+#include <thread>
 
 namespace yg {
 
-// 工业级双阶段长截图拼接内核（抗平滑滚动 / 抗悬浮按钮 / 抗底部渐变遮罩 / 固定顶底栏自动识别）：
-// 阶段 1：灰度抽样 + 变化像素掩码 + 剔除最差 10% 异常行，精准估计帧间滚动位移；
-// 阶段 2：基于已拼画布多屏上下文做落点唯一性仲裁，并采用“深度覆盖式追加”用中上部清晰区域
-//         自动洗净此前留在底部的悬浮按钮（如 ↓）与半透明渐变遮罩，避免重影与发灰。
+// 长截图拼接内核：按 snow-shot (snow-stitch-images) 的决策逻辑复刻。
+//
+// 五条核心机制：
+//  1) 三态 MotionOutcome：Motion{offset} / NoMotion / Indeterminate；判不准时画布一个像素不动，
+//     且合成参考帧保持不变，下一帧仍与同一参考比对（累积位移不丢，不漏段）。
+//  2) 全局位移估计：分块均衡的局部特征 + 双向 mutual 匹配 + Lowe ratio + 分块 inlier 投票 +
+//     残差增益 + 置信度。固定吸附块只投 offset=0 的少数票，自动成为 outlier，无需识别它。
+//  3) 合成参考帧 synthetic_reference + ReferenceMode{Synthetic, CanvasWindow}。
+//  4) 只追加当前帧尾部 band（band_height + tail_matches_rows 校验 + truncate_end 回退重绘），
+//     而不是整帧覆盖；顶部横幅 / 中部吸附块因此天然不会被重复复制。
+//  5) 视口状态机 ViewportState{position, maxPosition} + transition → Append/Prepend/Contained。
 class ScrollStitcher {
 public:
     ScrollStitcher() = default;
@@ -18,14 +33,15 @@ public:
     bool init(int width, int height);
     void reset();
 
-    // 喂入一帧自顶向下 32bpp BGRA 画面（宽 width、高 height），返回画布是否发生变化
-    // expectedDeltaPos 可选：由滚轮-像素 EMA 标定给出的期望画布坐标变化量（>0 向下滚，<0 向上滚，0 表示未知）
-    bool feedFrame(const uint32_t* bgraTopDown, int expectedDeltaPos = 0);
+    // 喂入一帧自顶向下 32bpp BGRA 画面，返回画布是否发生变化。
+    // 位移完全由图像估计，不使用滚轮 hint。scrolling 仅表示「用户此刻仍在滚动」，
+    // 用于判定「画布不再增长却还在滚」= 真漏拼（见 feedFrame 内 stuckSinceMs_）。
+    bool feedFrame(const uint32_t* bgraTopDown, bool scrolling = false);
 
-    // 停稳后用当前清晰静止帧刷新画布尾部，消除快速滚动运动模糊
+    // 停稳后用清晰静止帧刷新画布尾部（消除快速滚动运动模糊）
     bool refreshTail(const uint32_t* bgraTopDown);
 
-    // 结束前将最后一帧底部暂扣的固定底栏补齐到画布末尾
+    // 结束前把最后一帧尚未追加的尾部补齐
     void finish();
 
     // 拷贝当前拼接结果为 ImageBuffer
@@ -34,12 +50,14 @@ public:
     int width() const { return w_; }
     int frameHeight() const { return h_; }
     int rows() const { return canvasH_; }
-    int pos() const { return pos_; }
+    int pos() const { return static_cast<int>(statePos_); }
     int maxRows() const { return maxRows_; }
-    int fixedLeft() const { return fixedLeft_; }
-    int fixedRight() const { return fixedRight_; }
+    int fixedLeft() const { return 0; }
+    int fixedRight() const { return 0; }
     bool isFirst() const { return first_; }
     bool isLost() const { return lost_; }
+    // 粘滞失配：一旦漏拼即置位，只在真正重新拼上后清除（用于"一直提示到回滚到位"）
+    bool isSyncLost() const { return syncLost_; }
     bool isFull() const { return full_; }
     int dirtyFromRow() const { return dirtyFromRow_; }
     void clearDirtyRow() { dirtyFromRow_ = canvasH_; }
@@ -47,156 +65,251 @@ public:
         return canvas_.empty() ? nullptr : reinterpret_cast<const uint32_t*>(canvas_.data());
     }
 
-    // 允许 OCR/保存取消前临时补齐底栏后回滚 rows
+    // 允许 OCR/保存取消前临时补齐尾部后回滚 rows
     void truncateRows(int targetRows) {
         if (targetRows >= 0 && targetRows < canvasH_) {
             canvasH_ = targetRows;
             canvas_.resize(static_cast<size_t>(canvasH_) * rowBytes_);
-            canvasLum_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(cols_));
-            canvasFeat_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(cols_));
-            canvasRowHash_.resize(static_cast<size_t>(canvasH_));
-            canvasStatic_.resize(static_cast<size_t>(canvasH_) * static_cast<size_t>(maskCols_));
+            maxPosition_ = std::max<int64_t>(0, static_cast<int64_t>(canvasH_) - h_);
+            statePos_ = std::min(statePos_, maxPosition_);
             full_ = (canvasH_ >= maxRows_);
-            if (fixedBottom_ > 0) bottomBarTrimmed_ = true;
             dirtyFromRow_ = std::min(dirtyFromRow_, canvasH_);
         }
     }
 
 private:
-    static constexpr int kBands = 8;
+    // ---- 三态决策 ----
+    enum class Outcome { Motion, NoMotion, Indeterminate };
+    struct Estimate {
+        Outcome outcome = Outcome::Indeterminate;
+        int offset = 0;
+        float confidence = 0.0f;
+        float directSimilarity = 0.0f;
+    };
+    enum class RefMode { Synthetic, CanvasWindow };
+    enum class Branch { Append, Prepend, Contained, Skip, NoMovement };
 
-    struct FrameProfile {
-        int w = 0;
-        int h = 0;
+    struct ViewportState { int64_t position = 0; int64_t maxPosition = 0; };
+    struct Transition {
+        ViewportState next;
+        Branch branch = Branch::NoMovement;
+        int growth = 0;
+    };
+
+    // ---- 分块布局 / 局部特征 ----
+    static constexpr int kTileSize = 32;
+    static constexpr int kMaxFeatures = 2500;
+    static constexpr int kMaxFeaturesPerTile = 8;
+    static constexpr int kMaxCandidates = 8;
+    static constexpr int kInlierTolerance = 2;
+    static constexpr int kMaxCrossAxisDelta = 4;
+    static constexpr int kMinInlierMatches = 8;
+    static constexpr int kMinInlierTiles = 4;
+
+    struct Feature {
+        int x = 0;
+        int y = 0;
+        int resp = 0;
+        uint64_t desc[4] = { 0, 0, 0, 0 };  // 256-bit BRIEF，与 Rust [u8;32] 容量一致
+        int tile = 0;
+    };
+    struct Observation {
+        float distance = 0.0f;
+        int refTile = 0;
+        int refX = 0, refY = 0;
+        int incX = 0, incY = 0;
+        int dx = 0;
+        int dy = 0;
+    };
+    struct TileSim {
+        float value = 0.0f;
+        float texture = 0.0f;
+        bool valid = false;
+    };
+    struct SimMap {
+        std::vector<TileSim> tiles;
         int cols = 0;
-        int colStepX = 1;
-        std::vector<uint8_t> lum;    // cols * h 抽样亮度
-        std::vector<uint8_t> feat;   // cols * h（1 = 前景文字/图标/边缘特征点）
-        std::vector<uint8_t> rowHasFeat; // h 该行是否包含足够前景特征
-        std::vector<int> rowChanged; // h 每行与上一帧变化点数
-        std::vector<uint64_t> bandHash;  // h * kBands（横向 8 条带 6-bit 量化 FNV-1a 哈希，0=无纹理）
-        std::vector<uint64_t> rowHash;   // h 全行有效列 6-bit 量化 FNV-1a 哈希（用于全画布 1ms 长距重定位）
-        bool isBlank = false;            // 整帧有效列是否为纯色空白页
-        int blankTopRun = 0;             // 顶部连续纯色空白行数
-        int blankBottomRun = 0;          // 底部连续纯色空白行数
-        uint8_t blankLumTop = 255;       // 顶部空白亮度
-        uint8_t blankLumBot = 255;       // 底部空白亮度
-        uint32_t blankColorBgra = 0xFFFFFFFFu; // 纯色空白帧背景色
-
-        int sampleX(int c) const {
-            return std::min(w - 1, c * colStepX + colStepX / 2);
-        }
-        void build(const uint8_t* bgra, int width, int height);
-        bool sameAs(const FrameProfile& o) const;
-        void markChanged(const FrameProfile& prev);
+        int rows = 0;
+        float mean() const;
+        float atTile(int tile) const;
+        float atPoint(int x, int y) const;
+        float textureAt(int tile) const;
+    };
+    // 1/4 降采样亮度图 + 水平梯度（对应 snow-shot 的 GrayImage）
+    struct GrayDown {
+        int w = 0, h = 0;
+        std::vector<float> lum;
+        std::vector<float> grad;
+    };
+    static GrayDown makeGrayDown(const uint8_t* bgra, int w, int h);
+    struct Candidate {
+        int offset = 0;
+        float score = 0.0f;
+        float weightedInlierShare = 0.0f;
+        float spatialCoverage = 0.0f;
+        float residualGain = 0.0f;
+        float alignmentError = 0.0f;
+        int rawInliers = 0;
+        int inlierTiles = 0;
     };
 
-    struct Step {
-        int shift = 0;          // 内容位移：负数 = 内容上移（页面向下滚）
-        int staticTop = 0;
-        int staticBottom = 0;
-        bool topIsBar = false;
-        bool bottomIsBar = false;
-        bool confident = false;
+    // ---- 估计 ----
+    int tileIndex(int x, int y) const;
+    int extractFeatures(const uint8_t* bgra, Feature* out, int maxOut) const;
+    std::vector<Observation> mutualObservations(const Feature* ref, int nRef,
+                                                 const Feature* inc, int nInc) const;
+    SimMap buildSimMap(const GrayDown& reference, const GrayDown& incoming, int offset) const;
+    std::vector<int> candidateOffsets(const std::vector<Observation>& obs, int maximumShift) const;
+    Candidate scoreCandidate(int offset, const std::vector<Observation>& obs,
+                             const SimMap& direct, const SimMap& zero,
+                             const SimMap& compensated) const;
+    Estimate estimateMotion(const uint8_t* reference, const uint8_t* previousRaw,
+                            const uint8_t* incoming);
+
+    // ---- 像素注册通道（1:1 对照 snow-shot registration.rs / search.rs / full_overlap.rs）----
+    // 与 ORB 特征通道平行、每帧都跑：它的 Verified 结论可以直接采纳，
+    // 不受 raw_inliers / inlier_tiles 门槛约束；Ambiguous 则整帧拒绝。
+    static constexpr int kRegColumns       = 64;   // PROPOSAL_COLUMNS
+    static constexpr int kRegLanes         = 8;    // LANES
+    static constexpr int kRegVerifyColumns = 128;  // VERIFICATION_COLUMNS
+    static constexpr int kRegVerifyRows    = 256;  // VERIFICATION_ROWS
+    static constexpr int kRegMinBands      = kRegLanes / 2;
+
+    struct RegView {
+        const uint8_t* pixels = nullptr;
+        int width = 0;
+        int height = 0;
+        int columns = 0;                 // 提案用的横向抽样列数（= min(64, width)）
+        std::vector<uint8_t> samples;    // height * columns * 3（BGR，原生像素抽样）
+    };
+    struct RegResidual {
+        uint32_t aligned = 0;
+        uint32_t change = 0;
+    };
+    struct RegOverlap {
+        std::vector<std::array<RegResidual, kRegLanes>> rows;
+        float loss = 1.0f;
+        float lowerLoss = 1.0f;
+        uint64_t absolute = 0;
+        uint64_t worstRow = 0;
+        float preference(const RegOverlap& other) const;
+        float separatePreference(const RegOverlap& other) const;
+        float compare(const RegOverlap& other, float threshold) const;
+    };
+    struct RegFit {
+        RegOverlap overlap;
+        float error = 1.0f;
+        int blocks = 0;
+        int supportedBands = 0;
+        bool dominant = false;
+    };
+    struct RegOffsetFit {
+        int offset = 0;
+        int16_t bias[3] = {0, 0, 0};
+        RegFit proposal;
+        bool gradientReady = false;
+        RegFit gradient;
+        bool fullReady = false;
+        RegOverlap full;
+        bool verifyReady = false;
+        float verifyConfidence = 0.0f;
+        float verifyError = 1.0f;
+        int verifyBlocks = 0;
+        bool verified = false;
+    };
+    enum class RegState { Unavailable, Ambiguous, Verified };
+    struct RegResult {
+        RegState state = RegState::Unavailable;
+        int offset = 0;
+        float confidence = 0.0f;
+        float error = 1.0f;
+        int blocks = 0;
+        std::vector<int> aliases;
     };
 
-    struct Placed {
-        bool ok = false;
-        int top = 0;
-    };
+    void buildRegView(const uint8_t* bgra, RegView& v) const;
+    void regNative(const RegView& v, int y, int x, int16_t out[3]) const;
+    void regSample(const RegView& v, int y, int idx, int16_t out[3]) const;
+    void regSignal(const RegView& v, int y, int x, bool native, bool gradient,
+                   int16_t out[3]) const;
+    uint64_t regSignature(const RegView& v, int y, int colBegin, int colEnd) const;
+    std::vector<int> regPixelProposals(const RegView& a, const RegView& b, int limit) const;
+    void regExposure(const RegView& a, const RegView& b, int d, int16_t bias[3]) const;
+    RegFit regFit(const RegView& ref, const RegView& raw, const RegView& inc, int d,
+                  const int16_t bias[3], bool gradient, bool native) const;
+    RegOverlap regFullOverlap(const RegView& ref, const RegView& raw, const RegView& inc, int d,
+                              const int16_t bias[3]) const;
+    bool regRepeatsAt(const RegView& v, int shift) const;
+    static uint32_t regDistance(const int16_t a[3], const int16_t b[3], const int16_t bias[3],
+                                bool gradient);
+    std::vector<int> regCandidateShifts(const std::vector<int>& pixels,
+                                        const std::vector<int>& features, int limit) const;
+    float regCompare(RegOffsetFit& a, RegOffsetFit& b, const RegView& ref, const RegView& raw,
+                     const RegView& inc, float threshold) const;
+    RegResult regRegister(const RegView& ref, const RegView& raw, const RegView& inc,
+                          const std::vector<int>& features, int limit, float threshold);
+    // 像素级 ±2 精修（对照 estimator.rs refine_motion_offset）
+    int refineMotionOffset(const uint8_t* reference, const uint8_t* incoming, int strongest,
+                           int maximumShift, const std::vector<Observation>& obs,
+                           float* precisionError) const;
+    mutable int regFullComparisons_ = 0;   // 本帧执行 full_overlap 的次数（诊断用）
+
+    // ---- 状态机与写入 ----
+    static int bandHeight(int viewportHeight, int shift);
+    Transition transitionOf(int offset) const;
+    void prepareComparisonReference();
+    bool visiblePixelsEqual(const uint8_t* a, const uint8_t* b) const;
+    bool identicalInterior(const uint8_t* reference, const uint8_t* incoming) const;
+    bool tailMatchesRows(const uint8_t* frame, int start, int end) const;
+    void truncateEnd(int newExtent);
+    void truncateStart(int span);
+    void appendBand(const uint8_t* frame, int start, int end);
+    void prependBand(const uint8_t* frame, int start, int end);
+    static void synthesizeAppend(std::vector<uint8_t>& ref, const uint8_t* incoming,
+                                 int w, int h, int shift);
+    static void synthesizePrepend(std::vector<uint8_t>& ref, const uint8_t* incoming,
+                                  int w, int h, int shift);
 
     static constexpr int kMaxRows = 32000;
-    static constexpr size_t kMaxBytes = 160ull << 20; // ~160MB 安全上限
-
-    int contentTop() const { return fixedTop_; }
-    int contentBottom() const { return std::max(fixedTop_ + 8, h_ - fixedBottom_); }
-    int activePixelX0() const { return fixedLeft_; }
-    int activePixelX1() const { return std::max(fixedLeft_ + 1, w_ - fixedRight_); }
-    void effectiveColRange(int cols, int colStepX, int& c0, int& c1) const;
-
-    static int identicalEdgeRun(const FrameProfile& prev, const FrameProfile& cur,
-                                bool fromBottom, int c0, int c1);
-    static bool edgeIsBar(const FrameProfile& cur, int run, bool fromBottom, int c0, int c1);
-    static int refineFixedEdge(const FrameProfile& cur, int run, bool fromBottom, int c0, int c1);
-
-    Step matchStep(const FrameProfile& prev, const FrameProfile& cur,
-                   int hint, bool haveHint) const;
-    int canvasBadAt(const FrameProfile& cur, int frameTop, int rowStep, int colStep) const;
-    Placed scanAround(const FrameProfile& cur, int predicted, int win) const;
-    Placed relocalizeFullCanvas(const FrameProfile& cur) const;
-    bool tryBridgeBlank(const uint8_t* frame, FrameProfile& cur, int expectedDeltaPos);
-    void syncCanvasCache(int dstStart, int srcStart, int rows, const FrameProfile& cur);
-    void detectStaticSideBars(const uint8_t* frame, int shift);
-    void sampleSideFillStyle(int x0, int x1, bool edgeOnRight, uint32_t& outFill, uint32_t& outEdge) const;
-    void fillStaticSideRow(int dy);
-    void sanitizeCanvasSideBars();
-    void detectStaticOverlay(const uint8_t* frame, int shift, int prevPos);
-    void cleanStaticCellsInCanvas(const uint8_t* frame, const FrameProfile& cur);
-    void growDown(const uint8_t* frame, const FrameProfile& cur);
-    void growUp(const uint8_t* frame, const FrameProfile& cur);
-    void updateBands(const Step& s);
-    void setBaseline(FrameProfile&& cur, const uint8_t* frame);
+    static constexpr size_t kMaxBytes = 160ull << 20;
+    static constexpr uint64_t kStuckMs = 500;    // 用户持续滚动却画布一直不增长满这么久就提示
 
     int w_ = 0;
     int h_ = 0;
-    int cols_ = 0;
-    int maskCols_ = 0;
+    int maskCols_ = 0;              // 仅用于 reset 兼容，无实际用途
     size_t rowBytes_ = 0;
     int maxRows_ = 0;
+    int canvasH_ = 0;
+    int tileCols_ = 0;
+    int tileRows_ = 0;
 
     bool first_ = true;
     bool lost_ = false;
+    bool syncLost_ = false;
     bool full_ = false;
     bool tailRefreshed_ = false;
-    bool bottomBarTrimmed_ = false;
-
-    std::vector<uint8_t> canvas_;
-    std::vector<uint8_t> canvasLum_;    // canvasH_ * cols_（高速缓存对齐查找表）
-    std::vector<uint8_t> canvasFeat_;   // canvasH_ * cols_
-    std::vector<uint64_t> canvasRowHash_; // canvasH_（每行 8 字节，支持 1ms 全画布长距重定位）
-    std::vector<uint8_t> canvasStatic_; // canvasH_ * maskCols_（1 = 该 8px 格曾被静态悬浮物遮挡，待纯净帧洗净）
-    std::vector<uint8_t> frameStatic_;  // h_ * maskCols_（当前帧检测到的屏幕固定悬浮物掩码）
-    std::vector<uint8_t> staticRaw_;    // 复用临时缓冲
-    int canvasH_ = 0;
-    int pos_ = 0;
-    int predicted_ = 0;
     int dirtyFromRow_ = 0;
-    // 跨整屏空白桥接状态（离开空白前暂不分配伪空白行，避免底部反复滚轮拉出假白边）
-    bool inBlankBridge_ = false;
-    int blankBridgeTravel_ = 0;
-    uint32_t blankBridgeColor_ = 0xFFFFFFFFu;
+    int sceneCutStreak_ = 0;
+    int noMotionStreak_ = 0;
+    int indeterminateStreak_ = 0;   // 有运动但估不出位移的连续次数（手动快滚漏拼的可见化依据）
+    uint64_t stuckSinceMs_ = 0;     // 「用户还在滚、画布却一直不增长」的起点时刻；0 表示未计时
 
-    FrameProfile prev_;
-    std::vector<uint8_t> prevPixels_;
-    std::vector<uint8_t> initFramePixels_; // 首帧副本：锁定静止侧栏时保留纯净首屏 [0, h_)
-    mutable std::vector<uint16_t> badScratch_; // 复用截尾均值缓冲，零循环堆分配
+    std::vector<uint8_t> canvas_;        // canvasH_ * rowBytes_
+    std::vector<uint8_t> previousRaw_;    // h_ * rowBytes_（上一帧原始）
+    std::vector<uint8_t> syntheticRef_;  // h_ * rowBytes_（合成参考帧）
+    RefMode refMode_ = RefMode::Synthetic;
+    int64_t loadedWindow_ = -1;           // 已载入 syntheticRef_ 的画布窗口 position
+    int64_t statePos_ = 0;
+    int64_t maxPosition_ = 0;
 
-    int fixedTop_ = 0;
-    int fixedBottom_ = 0;
-    int candTop_ = 0;
-    int candBottom_ = 0;
-    int topHits_ = 0;
-    int bottomHits_ = 0;
-    int topMiss_ = 0;
-    int bottomMiss_ = 0;
+    // 参考帧特征缓存：合成参考帧未变化时可复用
+    std::vector<Feature> cachedRefFeatures_;
+    bool refFeaturesValid_ = false;
 
-    // 左右静止侧栏自动隔离（解决单框“一边不动一边动”时静止侧栏被重复平铺的问题，下方纯色延展）
-    int fixedLeft_ = 0;
-    int fixedRight_ = 0;
-    int candLeft_ = 0;
-    int candRight_ = 0;
-    int leftHits_ = 0;
-    int rightHits_ = 0;
-    int leftMiss_ = 0;
-    int rightMiss_ = 0;
-    uint32_t leftFillColor_ = 0xFFFFFFFFu;
-    uint32_t rightFillColor_ = 0xFFFFFFFFu;
-    uint32_t leftEdgeColor_ = 0;
-    uint32_t rightEdgeColor_ = 0;
-
-    int lastShift_ = 0;
-    bool haveShift_ = false;
-    int lostMotion_ = 0;
+    // 分块特征复用缓冲
+    mutable std::vector<Feature> featA_;
+    mutable std::vector<Feature> featB_;
+    mutable std::vector<Observation> obsScratch_;
 };
 
 struct ScrollCallbacks {
@@ -235,6 +348,9 @@ private:
     void installWheelHook(bool enable);
     bool grabFrame();
     void updateThumb();
+    void updateHoverPreview();
+    void endHover();
+    int thumbVisibleFrom(int shown) const;
     void onTick();
     void onAutoScrollTick();
     void stopAutoScroll();
@@ -245,6 +361,24 @@ private:
     void handleButton(int idx);
     void triggerOcrOnLong();
     int px(float v) const { return static_cast<int>(std::lround(v * dpi_)); }
+
+    // ---- 拼接工作线程 ----
+    // feedFrame 单帧约 29ms，同步跑在 UI 线程会让每个 tick 都超出 16ms 节拍。
+    // 这里把拼接整体挪到独立线程，UI 线程只投帧（约 1ms）并读取状态快照。
+    struct StitchView {
+        int w = 0, fh = 0, rows = 0, pos = 0;
+        bool first = true, lost = false, syncLost = false, full = false;
+    };
+    bool startStitcher();
+    void stopStitcher();
+    bool pauseStitcher();
+    void resumeStitcher();
+    void postFrame(bool tailRefresh);
+    void stitchLoop();
+    void refreshViewLocked();
+    StitchView viewState() const;
+    uint64_t doneStamp() const;
+    bool stitchBehind() const;
 
     HINSTANCE hInst_ = nullptr;
     HWND ownerMsgHwnd_ = nullptr;
@@ -269,6 +403,10 @@ private:
     // 低级鼠标滚轮钩子 + 滚轮-像素 EMA 自适应标定（供跨空白桥接与期望位移提示）
     HHOOK wheelHook_ = nullptr;
     int pendingWheelDelta_ = 0;
+    // 最近一次真实滚轮事件的时刻（GetTickCount64）。pendingWheelDelta_ 会被静止逻辑清零，
+    // 不能用来判断「用户是否还在滚」，故单独记一个永不清零的时间戳。
+    uint64_t lastWheelMs_ = 0;
+    static constexpr uint64_t kScrollActiveMs = 250;
     double pxPerWheelDelta_ = 0.0;
     bool pxPerWheelCalibrated_ = false;
 
@@ -277,6 +415,7 @@ private:
     HWND frameHwnd_ = nullptr;
     HWND viewHwnd_ = nullptr;
     HWND barHwnd_ = nullptr;
+    HWND previewHwnd_ = nullptr;
     int barW_ = 0;
     int barH_ = 0;
     int hoverBtn_ = -1;
@@ -288,13 +427,48 @@ private:
     HGDIOBJ shotOldBmp_ = nullptr;
     uint32_t* shotBits_ = nullptr;
 
+    std::unique_ptr<WgcMonitorCapturer> wgcMonitor_;
+    bool wdaExclusionOk_ = true;
+    bool wgcPausedForHover_ = false;
+
     ScrollStitcher stitcher_;
 
-    // 右侧缩略图预览缓冲
+    // 拼接线程（stitchAsync_ 为 false 时退回 UI 线程同步拼接）
+    std::thread stitchThread_;
+    mutable std::mutex stitchMx_;
+    std::condition_variable stitchCv_;
+    std::vector<uint8_t> frameSlot_;     // UI 线程写入的最新待处理帧
+    std::vector<uint8_t> frameWork_;     // 工作线程本地副本，避免与投帧竞争
+    bool framePending_ = false;
+    bool stitchBusy_ = false;
+    bool stitchPaused_ = false;
+    bool stitchStop_ = false;
+    bool stitchAsync_ = false;
+    bool slotRefreshTail_ = false;       // 本次投帧是否附带停稳补尾
+    uint64_t submitSeq_ = 0;
+    uint64_t doneSeq_ = 0;
+    StitchView sv_;
+    // UI 侧上次消费到的结果，用于把异步结果对齐到原来的同步决策流程
+    uint64_t consumedSeq_ = 0;
+    int seenRows_ = 0;
+    int seenPos_ = 0;
+    bool seenLost_ = false;
+    bool seenSyncLost_ = false;
+    bool seenFull_ = false;
+    bool seenFirst_ = true;
+    int wheelOfFrame_ = 0;               // 投递该帧时累计的滚轮增量，用于到位移标定配对
+    int wheelOfDone_ = 0;                // 已完成帧对应的滚轮增量
+    double lastStitchMs_ = 0.0;          // 工作线程实测的单帧拼接/缩略图耗时
+    double lastThumbMs_ = 0.0;
+
+    // 实时缩略图预览缓冲 + hover 原分辨率大图预览
     std::vector<uint32_t> thumb_;
     int tw_ = 0;
     int trows_ = 0;
     int tcap_ = 0;
+    std::vector<uint32_t> hoverPixels_;
+    bool hoverActive_ = false;
+    int hoverSourceTop_ = -1;
 };
 
 // CLI 算法自测入口（`YGShot.exe --scroll-test`）

@@ -14,6 +14,10 @@
 #include "presenter.h"
 #include "dxgi_capture.h"
 #include "selection_region.h"
+#include "recorder_ui.h"
+#include "video_editor.h"
+#include "export_bench.h"
+#include <shlobj.h>
 #include <cstdio>
 
 namespace {
@@ -22,6 +26,52 @@ constexpr wchar_t kHostClass[] = L"YGShot_MessageHost";
 constexpr UINT_PTR kTimerTrayRetry = 1002;
 constexpr UINT_PTR kTimerIdleReclaim = 1003;
 constexpr UINT kIdleReclaimMs = 30000; // 全部交互窗口关闭后 30 秒自动深度释放 GPU/抓屏/UIA 资源
+
+// 崩溃诊断：把异常码与出错模块追加写入 exe 同目录的 YGShot.crash.log。
+// 只记录、不接管——仍返回 CONTINUE_SEARCH 交给系统默认处理，程序原有崩溃行为不变。
+LONG WINAPI crashDiagnosticFilter(EXCEPTION_POINTERS* info) {
+    if (!info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    const EXCEPTION_RECORD* rec = info->ExceptionRecord;
+
+    // 只在栈上操作：崩溃时堆可能已损坏，不能 new / 不能用 std 容器
+    wchar_t moduleName[MAX_PATH * 2] = L"";
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(rec->ExceptionAddress), &mod) && mod) {
+        GetModuleFileNameW(mod, moduleName, ARRAYSIZE(moduleName));
+    }
+
+    wchar_t exePath[MAX_PATH * 2] = L"";
+    GetModuleFileNameW(nullptr, exePath, ARRAYSIZE(exePath));
+    wchar_t* dot = wcsrchr(exePath, L'.');
+    if (dot) *dot = L'\0';
+    wchar_t logPath[MAX_PATH * 2 + 16] = L"";
+    if (swprintf_s(logPath, L"%s.crash.log", exePath) <= 0) return EXCEPTION_CONTINUE_SEARCH;
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t line[1024];
+    if (wsprintfW(line, L"[%04u-%02u-%02u %02u:%02u:%02u] code=0x%08X addr=%p module=%s\r\n",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                  rec->ExceptionCode, rec->ExceptionAddress,
+                  moduleName[0] ? moduleName : L"(unknown)") <= 0) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    const bool newlyCreated = GetFileAttributesW(logPath) == INVALID_FILE_ATTRIBUTES;
+    HANDLE hf = CreateFileW(logPath, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        if (newlyCreated) {
+            const wchar_t bom = 0xFEFF; // UTF-16LE BOM，记事本直接可读
+            WriteFile(hf, &bom, sizeof(bom), &written, nullptr);
+        }
+        WriteFile(hf, line, static_cast<DWORD>(wcslen(line) * sizeof(wchar_t)), &written, nullptr);
+        CloseHandle(hf);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 int runCaptureBenchCli() {
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -84,6 +134,7 @@ struct AppState {
     yg::AppSettings settings;
     bool capHkOk = true;
     bool canHkOk = true;
+    bool recHkOk = true;
     bool hotkeysSuspended = false;
     HHOOK hkKeyHook = nullptr;
     HHOOK hkMouseHook = nullptr;
@@ -94,6 +145,8 @@ struct AppState {
     yg::OverlayWindow overlay;
     yg::ScrollCaptureSession scroll;
     yg::PresenterSession presenter;
+    yg::RecorderSession recorder;
+    yg::VideoEditorWindow videoEditor;
     yg::PinManager pins;
 };
 
@@ -102,13 +155,15 @@ AppState* gApp = nullptr;
 LRESULT CALLBACK globalHkKeyProc(int nCode, WPARAM wp, LPARAM lp) {
     if (nCode == HC_ACTION && gApp && !gApp->hotkeysSuspended && !gApp->autoQuit && gApp->hostHwnd) {
         const auto* ks = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
-        yg::HotkeySpec specs[2] = { gApp->settings.hkCapture, gApp->settings.hkCanvas };
+        yg::HotkeySpec specs[3] = { gApp->settings.hkCapture, gApp->settings.hkCanvas, gApp->settings.hkRecord };
         bool block = false;
-        int hit = gApp->hkMatcher.onKeyEvent(wp, ks->vkCode, specs, 2, block);
+        int hit = gApp->hkMatcher.onKeyEvent(wp, ks->vkCode, specs, 3, block);
         if (hit == 0) {
             PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_CAPTURE, 0);
         } else if (hit == 1) {
             PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_PRESENTER, 0);
+        } else if (hit == 2) {
+            PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_RECORD, 0);
         }
         if (block) return 1;
     }
@@ -117,13 +172,15 @@ LRESULT CALLBACK globalHkKeyProc(int nCode, WPARAM wp, LPARAM lp) {
 
 LRESULT CALLBACK globalHkMouseProc(int nCode, WPARAM wp, LPARAM lp) {
     if (nCode == HC_ACTION && gApp && !gApp->hotkeysSuspended && !gApp->autoQuit && gApp->hostHwnd) {
-        yg::HotkeySpec specs[2] = { gApp->settings.hkCapture, gApp->settings.hkCanvas };
+        yg::HotkeySpec specs[3] = { gApp->settings.hkCapture, gApp->settings.hkCanvas, gApp->settings.hkRecord };
         bool block = false;
-        int hit = gApp->hkMatcher.onMouseEvent(wp, specs, 2, block);
+        int hit = gApp->hkMatcher.onMouseEvent(wp, specs, 3, block);
         if (hit == 0) {
             PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_CAPTURE, 0);
         } else if (hit == 1) {
             PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_PRESENTER, 0);
+        } else if (hit == 2) {
+            PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_RECORD, 0);
         }
         if (block) return 1;
     }
@@ -134,6 +191,7 @@ void unregisterGlobalHotkeys() {
     if (!gApp || !gApp->hostHwnd || gApp->autoQuit) return;
     UnregisterHotKey(gApp->hostHwnd, yg::HOTKEY_CAPTURE);
     UnregisterHotKey(gApp->hostHwnd, yg::HOTKEY_PRESENTER);
+    UnregisterHotKey(gApp->hostHwnd, yg::HOTKEY_RECORD);
     if (gApp->hkKeyHook)   { UnhookWindowsHookEx(gApp->hkKeyHook);   gApp->hkKeyHook = nullptr; }
     if (gApp->hkMouseHook) { UnhookWindowsHookEx(gApp->hkMouseHook); gApp->hkMouseHook = nullptr; }
     gApp->hkMatcher.reset();
@@ -145,6 +203,7 @@ void registerGlobalHotkeys(bool notifyConflict) {
 
     gApp->capHkOk = true;
     gApp->canHkOk = true;
+    gApp->recHkOk = true;
     bool needKeyHook = false;
     bool needMouseHook = false;
     if (!gApp->hotkeysSuspended) {
@@ -166,6 +225,15 @@ void registerGlobalHotkeys(bool notifyConflict) {
                 else                needKeyHook = true;
             }
         }
+        const auto& rec = gApp->settings.hkRecord;
+        if (!rec.empty()) {
+            if (rec.canUseRegisterHotKey()) {
+                gApp->recHkOk = RegisterHotKey(gApp->hostHwnd, yg::HOTKEY_RECORD, rec.mods, rec.vk) != FALSE;
+            } else {
+                if (rec.hasMouse()) needMouseHook = true;
+                else                needKeyHook = true;
+            }
+        }
         if (needKeyHook) {
             gApp->hkKeyHook = SetWindowsHookExW(WH_KEYBOARD_LL, globalHkKeyProc, gApp->hInst, 0);
         }
@@ -175,16 +243,19 @@ void registerGlobalHotkeys(bool notifyConflict) {
         if (needKeyHook && !gApp->hkKeyHook) {
             if (!cap.empty() && !cap.canUseRegisterHotKey() && !cap.hasMouse()) gApp->capHkOk = false;
             if (!can.empty() && !can.canUseRegisterHotKey() && !can.hasMouse()) gApp->canHkOk = false;
+            if (!rec.empty() && !rec.canUseRegisterHotKey() && !rec.hasMouse()) gApp->recHkOk = false;
         }
         if (needMouseHook && !gApp->hkMouseHook) {
             if (!cap.empty() && cap.hasMouse()) gApp->capHkOk = false;
             if (!can.empty() && can.hasMouse()) gApp->canHkOk = false;
+            if (!rec.empty() && rec.hasMouse()) gApp->recHkOk = false;
         }
     }
 
     std::wstring capStr = yg::formatHotkey(gApp->settings.hkCapture);
     std::wstring canStr = yg::formatHotkey(gApp->settings.hkCanvas);
-    gApp->tray.updateTip(capStr, canStr);
+    std::wstring recStr = yg::formatHotkey(gApp->settings.hkRecord);
+    gApp->tray.updateTip(capStr, canStr, recStr);
 
     if (notifyConflict) {
         if (!gApp->capHkOk) {
@@ -195,6 +266,10 @@ void registerGlobalHotkeys(bool notifyConflict) {
             wchar_t buf[256]{};
             swprintf_s(buf, yg::tr(yg::StrId::HotkeyBusyCanvas), canStr.c_str());
             gApp->tray.showBalloon(yg::tr(yg::StrId::AppName), buf);
+        } else if (!gApp->recHkOk) {
+            wchar_t buf[256]{};
+            swprintf_s(buf, yg::tr(yg::StrId::HotkeyBusyRecord), recStr.c_str());
+            gApp->tray.showBalloon(yg::tr(yg::StrId::AppName), buf);
         }
     }
 }
@@ -204,6 +279,8 @@ bool isAppCompletelyIdle() {
     return !gApp->overlay.isOpen()
         && !gApp->scroll.isActive()
         && !gApp->presenter.isActive()
+        && !gApp->recorder.isOpen()
+        && !gApp->videoEditor.isOpen()
         && !gApp->pins.hasAny()
         && !yg::isOcrResultPanelOpen()
         && !yg::isSettingsWindowOpen();
@@ -239,7 +316,7 @@ void openSettingsCenter(yg::SettingsPage page) {
     if (!gApp) return;
     cancelIdleReclaim();
     yg::SettingsWindowCallbacks scb;
-    scb.onApplySettings = [](const yg::AppSettings& s, bool& outCapOk, bool& outCanOk) {
+    scb.onApplySettings = [](const yg::AppSettings& s, bool& outCapOk, bool& outCanOk, bool& outRecOk) {
         if (!gApp) return;
         gApp->settings = s;
         yg::setActiveAppSettings(s);
@@ -248,6 +325,7 @@ void openSettingsCenter(yg::SettingsPage page) {
         gApp->presenter.setPassHotkey(s.hkCanvasPass);
         outCapOk = gApp->capHkOk;
         outCanOk = gApp->canHkOk;
+        outRecOk = gApp->recHkOk;
     };
     scb.onSuspendHotkeys = [](bool suspend) {
         if (!gApp) return;
@@ -270,7 +348,69 @@ void openSettingsCenter(yg::SettingsPage page) {
         scheduleIdleReclaim();
     };
     yg::showSettingsWindow(gApp->hInst, gApp->hostHwnd, page,
-                           gApp->settings, gApp->capHkOk, gApp->canHkOk, std::move(scb));
+                           gApp->settings, gApp->capHkOk, gApp->canHkOk, gApp->recHkOk, std::move(scb));
+}
+
+void startRecordSession(bool toggleIfOpen) {
+    if (!gApp) return;
+    if (gApp->recorder.isOpen()) {
+        if (toggleIfOpen) gApp->recorder.toggleStartStop();
+        return;
+    }
+    if (gApp->scroll.isActive()) gApp->scroll.cancel();
+    cancelIdleReclaim();
+
+    yg::RecorderSessionCallbacks rcb;
+    rcb.onSettingsChanged = [](const yg::AppSettings& s) {
+        if (!gApp) return;
+        gApp->settings = s;
+        yg::setActiveAppSettings(s);
+    };
+    rcb.onNotify = [](const wchar_t* t, const wchar_t* b) {
+        if (gApp) gApp->tray.showBalloon(t, b);
+    };
+    rcb.onFinished = [](yg::RecordedSessionResult res) {
+        if (!gApp || !res.ok) return;
+        cancelIdleReclaim();
+        const std::wstring rawPath = res.tempMp4Path;
+        yg::VideoEditorCallbacks ecb;
+        ecb.onNotify = [](const wchar_t* t, const wchar_t* b) {
+            if (gApp) gApp->tray.showBalloon(t, b);
+        };
+        ecb.onClosed = []() {
+            yg::trimWorkingSet();
+            scheduleIdleReclaim();
+        };
+        if (!gApp->videoEditor.open(gApp->hInst, gApp->hostHwnd, std::move(res), gApp->settings, std::move(ecb))) {
+            // 剪辑窗口打开失败时绝不静默丢失录像：自动抢救保留到 Recordings 目录并明确提示用户
+            std::wstring savedPath = rawPath;
+            if (!rawPath.empty() && GetFileAttributesW(rawPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                std::wstring dir = gApp->settings.recSaveDir.empty() ? yg::getDefaultRecordSaveDir() : gApp->settings.recSaveDir;
+                SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+                SYSTEMTIME st{};
+                GetLocalTime(&st);
+                wchar_t name[96]{};
+                swprintf_s(name, L"YGShot_recovered_%04u%02u%02u_%02u%02u%02u.mp4",
+                           st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+                if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+                std::wstring target = dir + name;
+                if (MoveFileExW(rawPath.c_str(), target.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING) ||
+                    CopyFileW(rawPath.c_str(), target.c_str(), FALSE)) {
+                    savedPath = target;
+                }
+            }
+            wchar_t msg[1280]{};
+            swprintf_s(msg, yg::tr(yg::StrId::EditorOpenFailRecoveredFmt), savedPath.c_str());
+            MessageBoxW(nullptr, msg, yg::kAppName, MB_OK | MB_ICONWARNING | MB_TOPMOST);
+            yg::trimWorkingSet();
+            scheduleIdleReclaim();
+        }
+    };
+    rcb.onClosed = []() {
+        yg::trimWorkingSet();
+        scheduleIdleReclaim();
+    };
+    gApp->recorder.open(gApp->hInst, gApp->hostHwnd, gApp->settings, std::move(rcb));
 }
 
 void togglePresenterSession() {
@@ -290,6 +430,15 @@ void togglePresenterSession() {
 
 void openHistoryPanel() {
     openSettingsCenter(yg::SettingsPage::Collection);
+}
+
+// 托盘「录屏文件夹」：直接进入录像保存目录（与录屏设置弹窗里的「打开文件夹」行为一致）
+void openRecordSaveDir() {
+    if (!gApp) return;
+    std::wstring dir = gApp->settings.recSaveDir.empty() ? yg::getDefaultRecordSaveDir() : gApp->settings.recSaveDir;
+    if (dir.empty()) return;
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 void startScrollSession(RECT screenRc) {
@@ -408,6 +557,8 @@ LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             openHistoryPanel();
         } else if (wp == yg::HOTKEY_PRESENTER) {
             togglePresenterSession();
+        } else if (wp == yg::HOTKEY_RECORD) {
+            startRecordSession(true);
         }
         return 0;
 
@@ -440,7 +591,8 @@ LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             gApp->tray.showContextMenu(hwnd, gApp->pins.hasAny(), gApp->pins.isHidden(),
                                        gApp->pins.hasClickThrough(),
                                        yg::formatHotkey(gApp->settings.hkCapture),
-                                       yg::formatHotkey(gApp->settings.hkCanvas));
+                                       yg::formatHotkey(gApp->settings.hkCanvas),
+                                       yg::formatHotkey(gApp->settings.hkRecord));
         }
         return 0;
 
@@ -449,11 +601,13 @@ LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         switch (LOWORD(wp)) {
         case yg::IDM_TRAY_CAPTURE:        startCaptureSession(); break;
         case yg::IDM_TRAY_PRESENTER:      togglePresenterSession(); break;
+        case yg::IDM_TRAY_RECORD:         startRecordSession(false); break;
         case yg::IDM_TRAY_PIN_CLIPBOARD:  pinFromClipboard(); break;
         case yg::IDM_TRAY_HISTORY:        openHistoryPanel(); break;
         case yg::IDM_TRAY_TOGGLE_PINS:    gApp->pins.toggleAllVisible(); break;
         case yg::IDM_TRAY_UNTHROUGH_PINS: gApp->pins.disableAllClickThrough(); break;
         case yg::IDM_TRAY_CLOSE_ALL_PINS: gApp->pins.closeAll(); break;
+        case yg::IDM_TRAY_RECORD_DIR:     openRecordSaveDir(); break;
         case yg::IDM_TRAY_SETTINGS:       openSettingsCenter(yg::SettingsPage::General); break;
         case yg::IDM_TRAY_EXIT:           PostQuitMessage(0); break;
         }
@@ -513,11 +667,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
     if (args.find(L"--region-test") != std::wstring::npos) {
         return yg::runRegionSelfTestCli();
     }
+    if (args.find(L"--record-test") != std::wstring::npos) {
+        return yg::runRecordSelfTestCli();
+    }
     if (args.find(L"--bench-capture") != std::wstring::npos) {
         return runCaptureBenchCli();
     }
+#if defined(YGSHOT_ENABLE_BENCH)
+    if (args.find(L"--rec-bench=") != std::wstring::npos) {
+        return yg::runRecBenchCli(args);
+    }
+#endif
 
     // 单实例检查：重复启动直接唤起已有实例开始截图
+    // 注意：CreateMutexW 成功新建互斥体时不清空 GetLastError，若启动阶段残留过
+    // ERROR_ALREADY_EXISTS 会把自己误判成"已有实例"。先显式清零再判断。
+    SetLastError(ERROR_SUCCESS);
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, yg::kMutexName);
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND existing = FindWindowW(kHostClass, nullptr)) {
@@ -530,6 +695,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
         CloseHandle(hMutex);
         return 0;
     }
+
+    // 仅主 GUI 进程安装崩溃诊断（CLI / worker 子进程不写日志，避免污染 exe 目录）
+    SetUnhandledExceptionFilter(crashDiagnosticFilter);
 
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
@@ -598,6 +766,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
     yg::TranslateClient::instance().shutdownWorker();
     app.presenter.stop();
     app.scroll.cancel();
+    app.recorder.close(true);
+    app.videoEditor.close();
     app.overlay.destroy();
     app.pins.closeAll();
     if (!app.autoQuit) {

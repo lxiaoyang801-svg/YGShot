@@ -13,6 +13,16 @@ namespace yg {
 
 namespace {
 
+// 可旋转标注（文字 / 矩形 / 椭圆）的局部手柄矩形：文字取文本实际尺寸，形状取起终点外接框，再统一外扩 pad。
+// 用模板避开 PresItem 是 PresenterSession 私有嵌套类型的限制（与截图侧 overlay.cpp 同款几何）。
+template<typename ItemT>
+inline D2D1_RECT_F rotatableLocalRect(const ItemT& a, float pad, bool isText, D2D1_SIZE_F textSize) {
+    if (isText)
+        return D2D1::RectF(a.start.x - pad, a.start.y - pad,
+                           a.start.x + textSize.width + pad, a.start.y + textSize.height + pad);
+    return expandRectF(makeNormRectF(a.start, a.end), pad);
+}
+
 constexpr wchar_t kPresCanvasClass[]     = L"YGShot_PresenterCanvas";
 constexpr wchar_t kPresBarClass[]        = L"YGShot_PresenterBar";
 constexpr wchar_t kPresSubBarClass[]     = L"YGShot_PresenterSubBar";
@@ -42,6 +52,20 @@ constexpr uint32_t kOutlinePalette[7] = {
     0x3B82F6, // 蓝
     0xA855F7, // 紫
 };
+constexpr float kMaxMaskStrength = 20.0f; // 遮挡强度绘制端 w≈20 饱和，滑块/滚轮上限封到 20
+
+// 选中已有图元时，把当前工具与「记住的子工具」同步到该图元类型（与截图侧一致）。
+// Tool 是 PresenterSession 的私有嵌套枚举，文件级函数无法命名它，用模板推导。
+template <typename T>
+inline void adoptSelectedTool(T t, T& active,
+                              T& lastShape, T& lastBrush, T& lastMask) {
+    active = t;
+    if (t == T::Rect || t == T::Ellipse || t == T::Triangle ||
+        t == T::Line || t == T::Arrow || t == T::Distance ||
+        t == T::Angle) lastShape = t;
+    else if (t == T::Pen || t == T::Highlighter) lastBrush = t;
+    else if (t == T::Mosaic || t == T::Blur || t == T::SmartErase) lastMask = t;
+}
 
 float distPointToSegment2D(D2D1_POINT_2F p, D2D1_POINT_2F a, D2D1_POINT_2F b) {
     float vx = b.x - a.x, vy = b.y - a.y;
@@ -483,7 +507,9 @@ bool PresenterSession::start(HINSTANCE hInst, HotkeySpec passHotkey, std::functi
     selectedItem_ = hoverItem_ = -1;
     pendingSelect_ = false;
     pendingSelectIdx_ = -1;
-    movingItem_ = resizingTextItem_ = itemDragUndoPushed_ = false;
+    movingItem_ = resizingTextItem_ = rotatingTextItem_ = resizingItem_ = itemDragUndoPushed_ = false;
+    dragArrowHandle_ = -1;
+    cornerDragIdx_ = -1;
     textEditing_ = false;
     registerPassHotkey(true);
     textEditIdx_ = -1;
@@ -631,6 +657,10 @@ void PresenterSession::stop() {
     distEditSelecting_ = false;
     angleWaitingSecondArm_ = false;
     angleDragHandle_ = -1;
+    distDragHandle_ = -1;
+    triAnchorIdx_ = -1;
+    triSegIdx_ = -1;
+    triSegPendingAdd_ = false;
     wmEditing_ = false;
     wmEditBuf_.clear();
     wmImeComp_.clear();
@@ -641,7 +671,9 @@ void PresenterSession::stop() {
     selectedItem_ = hoverItem_ = -1;
     pendingSelect_ = false;
     pendingSelectIdx_ = -1;
-    movingItem_ = resizingTextItem_ = false;
+    movingItem_ = resizingTextItem_ = rotatingTextItem_ = resizingItem_ = false;
+    dragArrowHandle_ = -1;
+    cornerDragIdx_ = -1;
     active_ = false;
     if (gActivePresenter == this) gActivePresenter = nullptr;
 
@@ -856,12 +888,112 @@ bool PresenterSession::ensureSurface() {
     return true;
 }
 
+// 工具条内存 DC 复用：尺寸不变时直接复用同一组 HDC/位图，避免每次悬停重绘都新建并销毁 GDI 对象
+HDC PresenterSession::acquireBarSurface(BarSurface& surface, HDC refDc, int w, int h) {
+    if (w <= 0 || h <= 0 || !refDc) return nullptr;
+    if (surface.dc && surface.bmp && surface.w == w && surface.h == h) return surface.dc;
+    if (surface.dc) {
+        if (surface.oldBmp) SelectObject(surface.dc, surface.oldBmp);
+        DeleteDC(surface.dc);
+        surface.dc = nullptr;
+    }
+    if (surface.bmp) {
+        DeleteObject(surface.bmp);
+        surface.bmp = nullptr;
+    }
+    surface.oldBmp = nullptr;
+    HDC mem = CreateCompatibleDC(refDc);
+    if (!mem) return nullptr;
+    HBITMAP bmp = CreateCompatibleBitmap(refDc, w, h);
+    if (!bmp) {
+        DeleteDC(mem);
+        return nullptr;
+    }
+    surface.dc = mem;
+    surface.bmp = bmp;
+    surface.oldBmp = SelectObject(mem, bmp);
+    surface.w = w;
+    surface.h = h;
+    return mem;
+}
+
+ComPtr<ID2D1SolidColorBrush> PresenterSession::barBrushFor(const D2D1_COLOR_F& color) {
+    ID2D1RenderTarget* rt = uiRt_.Get();
+    if (!rt) return ComPtr<ID2D1SolidColorBrush>();
+    if (barBrushOwner_ != rt) { // 渲染目标变了，旧画刷全部作废
+        barBrushCache_.clear();
+        barBrushOwner_ = rt;
+    }
+    for (const auto& e : barBrushCache_) {
+        if (e.color.r == color.r && e.color.g == color.g &&
+            e.color.b == color.b && e.color.a == color.a) {
+            return e.brush;
+        }
+    }
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (FAILED(rt->CreateSolidColorBrush(color, &brush))) return brush;
+    if (barBrushCache_.size() >= 128) barBrushCache_.clear();
+    barBrushCache_.push_back(BrushEntry{ color, brush });
+    return brush;
+}
+
+ComPtr<IDWriteTextFormat> PresenterSession::textFormatFor(const wchar_t* family, DWRITE_FONT_WEIGHT weight,
+                                                          DWRITE_FONT_STYLE style, float size, const wchar_t* locale,
+                                                          DWRITE_TEXT_ALIGNMENT alignH,
+                                                          DWRITE_PARAGRAPH_ALIGNMENT alignV) {
+    if (!family) family = L"Microsoft YaHei UI";
+    if (!locale) locale = L"zh-CN";
+    for (const auto& e : textFormatCache_) {
+        if (e.size == size && e.weight == weight && e.style == style &&
+            e.alignH == alignH && e.alignV == alignV &&
+            e.family == family && e.locale == locale) {
+            return e.format;
+        }
+    }
+    ComPtr<IDWriteTextFormat> fmt;
+    if (!gfx().dwrite) return fmt;
+    if (FAILED(gfx().dwrite->CreateTextFormat(family, nullptr, weight, style,
+                                              DWRITE_FONT_STRETCH_NORMAL, size, locale, &fmt)) || !fmt) {
+        return ComPtr<IDWriteTextFormat>();
+    }
+    fmt->SetTextAlignment(alignH);
+    fmt->SetParagraphAlignment(alignV);
+    if (textFormatCache_.size() >= 64) textFormatCache_.clear();
+    TextFormatEntry e;
+    e.family = family;
+    e.locale = locale;
+    e.size = size;
+    e.weight = weight;
+    e.style = style;
+    e.alignH = alignH;
+    e.alignV = alignV;
+    e.format = fmt;
+    textFormatCache_.push_back(std::move(e));
+    return fmt;
+}
+
 void PresenterSession::releaseSurface() {
     // 严格先释放依赖 RenderTarget 的画刷和位图，再释放 RenderTarget 与 GPU 设备
     desktopSnapBrush_.Reset();
     desktopSnapBmp_.Reset();
     roundStyle_.Reset();
     dashStyle_.Reset();
+    barBrushCache_.clear();
+    barBrushOwner_ = nullptr;
+    for (BarSurface* s : { &barSurf_, &subBarSurf_, &outlineSurf_ }) {
+        if (s->dc) {
+            if (s->oldBmp) SelectObject(s->dc, s->oldBmp);
+            DeleteDC(s->dc);
+            s->dc = nullptr;
+        }
+        if (s->bmp) {
+            DeleteObject(s->bmp);
+            s->bmp = nullptr;
+        }
+        s->oldBmp = nullptr;
+        s->w = 0;
+        s->h = 0;
+    }
     if (gpu_) {
         gpu_->release();
         gpu_.reset();
@@ -889,6 +1021,9 @@ void PresenterSession::applyClickThroughStyle() {
         pendingSelect_ = false;
         pendingSelectIdx_ = -1;
         movingItem_ = false;
+        rotatingTextItem_ = false;
+        resizingItem_ = false;
+        dragArrowHandle_ = -1;
         // Windows 跨进程鼠标穿透要求同时具备 WS_EX_LAYERED | WS_EX_TRANSPARENT；
         // 对 WS_EX_NOREDIRECTIONBITMAP 窗口加 WS_EX_LAYERED 后补 SetLayeredWindowAttributes(255) 确保 DirectComposition 内容始终可见
         ex |= (WS_EX_LAYERED | WS_EX_TRANSPARENT);
@@ -1174,8 +1309,8 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
         return;
     }
 
-    const int block = std::clamp(static_cast<int>(item.width * 2.0f + 4.0f), 6, 44);
-    const int blurRadius = std::clamp(static_cast<int>(item.width * 1.4f + 3.0f), 4, 30);
+    const int block = std::clamp(static_cast<int>(item.maskStrength * 2.0f + 4.0f), 6, 44);
+    const int blurRadius = std::clamp(static_cast<int>(item.maskStrength * 1.4f + 3.0f), 4, 30);
 
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     if (isBrush) {
@@ -1380,13 +1515,26 @@ int PresenterSession::nextStepNumber() const {
     return maxN + 1;
 }
 
+D2D1_SIZE_F PresenterSession::textSizeOf(const PresItem& it) const {
+    float fs = it.fontSize * dpi_;
+    float w = 24.0f * dpi_, h = fs * 1.2f;
+    if (!it.text.empty()) {
+        // 与截图侧共用同一份带缓存的度量实现，避免每次命中测试/每帧绘制新建 DWrite 对象
+        const D2D1_SIZE_F m = AnnotationDocument::textMetricsFor(it.text, fs, it.bold, it.italic, it.fontFamily);
+        if (m.width >= 0.0f) {
+            w = std::max(w, m.width);
+            h = std::max(h, m.height);
+        }
+    }
+    return D2D1::SizeF(w, h);
+}
+
 D2D1_RECT_F PresenterSession::boundsOfItem(const PresItem& it) const {
     switch (it.tool) {
     case Tool::Rect:
     case Tool::Ellipse:
-    case Tool::Triangle:
-    case Tool::Line:
-    case Tool::Arrow:
+        // 可旋转：返回旋转后 AABB；命中判定另走「逆旋转回局部」，不用这个框判边框
+        return rotatedRectAabb(makeNormRectF(it.start, it.end), it.textAngle);
     case Tool::Mosaic:
     case Tool::Blur:
     case Tool::SmartErase:
@@ -1401,6 +1549,38 @@ D2D1_RECT_F PresenterSession::boundsOfItem(const PresItem& it) const {
         }
         return D2D1::RectF(std::min(it.start.x, it.end.x), std::min(it.start.y, it.end.y),
                            std::max(it.start.x, it.end.x), std::max(it.start.y, it.end.y));
+    case Tool::Triangle: {
+        // 三角形可编辑多角形：pts 为完整顶点序列，包围盒纳入全部顶点（不能走遮挡笔刷半径逻辑）
+        const auto v = triangleVertices(it.start, it.end, it.pts);
+        float x0 = v[0].x, x1 = x0, y0 = v[0].y, y1 = y0;
+        for (const auto& q : v) {
+            x0 = std::min(x0, q.x); x1 = std::max(x1, q.x);
+            y0 = std::min(y0, q.y); y1 = std::max(y1, q.y);
+        }
+        const float pad = std::max(14.0f * dpi_, it.width * dpi_ + 12.0f * dpi_);
+        return D2D1::RectF(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
+    }
+    case Tool::Line: {
+        // 中间锚点可能落在起终点连线之外，包围盒纳入整条实际路径
+        const auto anchors = lineAnchorPoints(it.start, it.end, it.pts);
+        const auto path = lineSamplePoints(anchors, it.arrowKind == ArrowKind::Curved);
+        float x0 = path[0].x, x1 = x0, y0 = path[0].y, y1 = y0;
+        for (const auto& q : path) {
+            x0 = std::min(x0, q.x); x1 = std::max(x1, q.x);
+            y0 = std::min(y0, q.y); y1 = std::max(y1, q.y);
+        }
+        const float pad = std::max(14.0f * dpi_, it.width * dpi_ + 12.0f * dpi_);
+        return D2D1::RectF(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
+    }
+    case Tool::Arrow: {
+        // 折线/曲线的中间点可能落在起终点连线之外，包围盒必须纳入
+        const D2D1_POINT_2F m = arrowMidPoint(it.start, it.end, it.arrowMid, it.arrowKind);
+        const float pad = std::max(14.0f * dpi_, it.width * dpi_ + 12.0f * dpi_);
+        return D2D1::RectF(std::min({ it.start.x, it.end.x, m.x }) - pad,
+                           std::min({ it.start.y, it.end.y, m.y }) - pad,
+                           std::max({ it.start.x, it.end.x, m.x }) + pad,
+                           std::max({ it.start.y, it.end.y, m.y }) + pad);
+    }
     case Tool::Distance: {
         D2D1_RECT_F r = D2D1::RectF(std::min(it.start.x, it.end.x), std::min(it.start.y, it.end.y),
                                     std::max(it.start.x, it.end.x), std::max(it.start.y, it.end.y));
@@ -1414,10 +1594,13 @@ D2D1_RECT_F PresenterSession::boundsOfItem(const PresItem& it) const {
         return r;
     }
     case Tool::Angle: {
-        float x0 = std::min({ it.start.x, it.end.x, it.angleEnd.x });
-        float x1 = std::max({ it.start.x, it.end.x, it.angleEnd.x });
-        float y0 = std::min({ it.start.y, it.end.y, it.angleEnd.y });
-        float y1 = std::max({ it.start.y, it.end.y, it.angleEnd.y });
+        // 弧柄拉远后可能落在三端点之外，包围盒纳入它，否则选中框/整体缩放手柄错位
+        const D2D1_POINT_2F arcH = angleArcHandlePos(it.start, it.end, it.angleEnd,
+                                                       it.angleRange, dpi_, it.angleArcR);
+        float x0 = std::min({ it.start.x, it.end.x, it.angleEnd.x, arcH.x });
+        float x1 = std::max({ it.start.x, it.end.x, it.angleEnd.x, arcH.x });
+        float y0 = std::min({ it.start.y, it.end.y, it.angleEnd.y, arcH.y });
+        float y1 = std::max({ it.start.y, it.end.y, it.angleEnd.y, arcH.y });
         float pad = std::max(14.0f * dpi_, it.width * dpi_ * 2.0f + 10.0f * dpi_);
         return D2D1::RectF(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
     }
@@ -1447,21 +1630,14 @@ D2D1_RECT_F PresenterSession::boundsOfItem(const PresItem& it) const {
         return D2D1::RectF(x0, y0, x1, y1);
     }
     case Tool::Step: {
-        float r = std::clamp((11.0f + it.width * 1.15f) * dpi_, 12.0f * dpi_, 34.0f * dpi_);
+        float r = std::clamp((11.0f + it.width * 1.15f) * dpi_, 12.0f * dpi_, 57.0f * dpi_);
         return D2D1::RectF(it.start.x - r, it.start.y - r, it.start.x + r, it.start.y + r);
     }
     case Tool::Text: {
-        float fs = it.fontSize * dpi_;
-        float w = 24.0f * dpi_, h = fs * 1.2f;
-        if (!it.text.empty()) {
-            if (auto layout = AnnotationDocument::createTextLayout(it.text, fs, it.bold, it.italic, it.fontFamily)) {
-                DWRITE_TEXT_METRICS tm{};
-                layout->GetMetrics(&tm);
-                w = std::max(w, tm.widthIncludingTrailingWhitespace);
-                h = std::max(h, tm.height);
-            }
-        }
-        return D2D1::RectF(it.start.x, it.start.y, it.start.x + w, it.start.y + h);
+        auto sz = textSizeOf(it);
+        return rotatedRectAabb(D2D1::RectF(it.start.x, it.start.y,
+                                           it.start.x + sz.width, it.start.y + sz.height),
+                               it.textAngle);
     }
     default:
         return D2D1::RectF(0, 0, 0, 0);
@@ -1476,41 +1652,56 @@ int PresenterSession::hitTestItem(POINT localPt) const {
         const float tol = std::max(baseTol, it.width * dpi_ * 0.5f + 5.0f * dpi_);
         switch (it.tool) {
         case Tool::Rect: {
-            auto r = boundsOfItem(it);
-            bool inOuter = pt.x >= r.left - tol && pt.x <= r.right + tol &&
-                           pt.y >= r.top - tol && pt.y <= r.bottom + tol;
-            bool inInner = pt.x >= r.left + tol && pt.x <= r.right - tol &&
-                           pt.y >= r.top + tol && pt.y <= r.bottom - tol;
+            const auto r = makeNormRectF(it.start, it.end);
+            const D2D1_POINT_2F q = toLocalPoint(pt, rectCenterF(r), it.textAngle);
+            bool inOuter = q.x >= r.left - tol && q.x <= r.right + tol &&
+                           q.y >= r.top - tol && q.y <= r.bottom + tol;
+            bool inInner = q.x >= r.left + tol && q.x <= r.right - tol &&
+                           q.y >= r.top + tol && q.y <= r.bottom - tol;
             if (inOuter && !inInner) return i;
             break;
         }
         case Tool::Ellipse: {
-            auto r = boundsOfItem(it);
-            float cx = (r.left + r.right) * 0.5f;
-            float cy = (r.top + r.bottom) * 0.5f;
-            float rx = std::max(1.0f, (r.right - r.left) * 0.5f);
-            float ry = std::max(1.0f, (r.bottom - r.top) * 0.5f);
-            float norm = std::hypot((pt.x - cx) / rx, (pt.y - cy) / ry);
-            float tolNorm = tol / std::min(rx, ry);
+            const auto r = makeNormRectF(it.start, it.end);
+            const float cx = (r.left + r.right) * 0.5f;
+            const float cy = (r.top + r.bottom) * 0.5f;
+            const float rx = std::max(1.0f, (r.right - r.left) * 0.5f);
+            const float ry = std::max(1.0f, (r.bottom - r.top) * 0.5f);
+            const D2D1_POINT_2F q = toLocalPoint(pt, D2D1::Point2F(cx, cy), it.textAngle);
+            const float norm = std::hypot((q.x - cx) / rx, (q.y - cy) / ry);
+            const float tolNorm = tol / std::min(rx, ry);
             if (std::abs(norm - 1.0f) <= std::max(0.14f, tolNorm)) return i;
             break;
         }
         case Tool::Triangle: {
-            auto r = boundsOfItem(it);
-            D2D1_POINT_2F v0{ (r.left + r.right) * 0.5f, r.top };
-            D2D1_POINT_2F v1{ r.left, r.bottom };
-            D2D1_POINT_2F v2{ r.right, r.bottom };
-            if (distPointToSegment2D(pt, v0, v1) <= tol ||
-                distPointToSegment2D(pt, v1, v2) <= tol ||
-                distPointToSegment2D(pt, v2, v0) <= tol) {
-                return i;
+            // 按闭合多边形逐段判定（含末顶点→首顶点），多角形任意边都能点中
+            const auto v = triangleVertices(it.start, it.end, it.pts);
+            const float ttol = std::max(tol, it.width * dpi_ + 4.0f * dpi_);
+            for (size_t k = 0; k < v.size(); ++k) {
+                if (distPointToSegment2D(pt, v[k], v[(k + 1) % v.size()]) <= ttol) return i;
             }
             break;
         }
-        case Tool::Line:
-        case Tool::Arrow:
-            if (distPointToSegment2D(pt, it.start, it.end) <= std::max(tol, it.width * dpi_ + 4.0f * dpi_)) return i;
+        case Tool::Line: {
+            // 按实际路径逐段判定：多锚点折线 / 平滑曲线都能点中
+            const auto anchors = lineAnchorPoints(it.start, it.end, it.pts);
+            const auto path = lineSamplePoints(anchors, it.arrowKind == ArrowKind::Curved);
+            const float ltol = std::max(tol, it.width * dpi_ + 4.0f * dpi_);
+            for (size_t k = 1; k < path.size(); ++k) {
+                if (distPointToSegment2D(pt, path[k - 1], path[k]) <= ltol) return i;
+            }
             break;
+        }
+        case Tool::Arrow: {
+            // 按实际路径采样逐段判定：折线走两段、曲线走贝塞尔采样
+            const float atol = std::max(tol, it.width * dpi_ + 4.0f * dpi_);
+            const D2D1_POINT_2F m = arrowMidPoint(it.start, it.end, it.arrowMid, it.arrowKind);
+            const std::vector<D2D1_POINT_2F> path = arrowPathPoints(it.start, it.end, m, it.arrowKind);
+            for (size_t k = 1; k < path.size(); ++k) {
+                if (distPointToSegment2D(pt, path[k - 1], path[k]) <= atol) return i;
+            }
+            break;
+        }
         case Tool::Distance: {
             const float sw = it.width * dpi_;
             if (distPointToSegment2D(pt, it.start, it.end) <= std::max(tol, sw + 6.0f * dpi_)) return i;
@@ -1529,10 +1720,8 @@ int PresenterSession::hitTestItem(POINT localPt) const {
                 distPointToSegment2D(pt, it.start, it.angleEnd) <= atol) {
                 return i;
             }
-            float len1 = std::hypot(it.end.x - it.start.x, it.end.y - it.start.y);
-            float len2 = std::hypot(it.angleEnd.x - it.start.x, it.angleEnd.y - it.start.y);
-            float arcR = std::min(std::clamp(std::min(len1, len2) * 0.28f, 16.0f * dpi_, 46.0f * dpi_),
-                                  std::max(8.0f * dpi_, std::min(len1, len2) * 0.65f));
+            // 弧半径与绘制共用一份 helper（用户拖过弧柄后按记录值）
+            const float arcR = angleArcRadius(it.start, it.end, it.angleEnd, dpi_, it.angleArcR);
             float dv = std::hypot(pt.x - it.start.x, pt.y - it.start.y);
             if (dv <= arcR + 28.0f * dpi_ && dv >= std::max(4.0f * dpi_, arcR - 10.0f * dpi_)) {
                 return i;
@@ -1586,7 +1775,15 @@ int PresenterSession::hitTestItem(POINT localPt) const {
         case Tool::Text: {
             auto r = boundsOfItem(it);
             float pad = 4.0f * dpi_;
-            if (pt.x >= r.left - pad && pt.x <= r.right + pad && pt.y >= r.top - pad && pt.y <= r.bottom + pad) {
+            if (it.tool == Tool::Text && it.textAngle != 0.0f) {
+                // 旋转后按文字自身局部矩形判定：把点逆旋转回未旋转坐标系，避免外接框误命中
+                auto sz = textSizeOf(it);
+                D2D1_RECT_F lr = D2D1::RectF(it.start.x, it.start.y,
+                                             it.start.x + sz.width, it.start.y + sz.height);
+                D2D1_POINT_2F c{ (lr.left + lr.right) * 0.5f, (lr.top + lr.bottom) * 0.5f };
+                D2D1_POINT_2F q = rotateAroundPoint(D2D1::Point2F(pt.x, pt.y), c, -it.textAngle);
+                if (q.x >= lr.left - pad && q.x <= lr.right + pad && q.y >= lr.top - pad && q.y <= lr.bottom + pad) return i;
+            } else if (pt.x >= r.left - pad && pt.x <= r.right + pad && pt.y >= r.top - pad && pt.y <= r.bottom + pad) {
                 return i;
             }
             break;
@@ -1604,6 +1801,7 @@ void PresenterSession::moveItem(int idx, float dx, float dy) {
     it.start.x += dx; it.start.y += dy;
     it.end.x += dx;   it.end.y += dy;
     it.angleEnd.x += dx; it.angleEnd.y += dy;
+    it.arrowMid.x += dx; it.arrowMid.y += dy;
     it.maskOrigin.x += dx;
     it.maskOrigin.y += dy;
     for (auto& p : it.pts) {
@@ -1637,7 +1835,10 @@ int PresenterSession::hitTextItem(POINT localPt) const {
         float y0 = it.start.y - pad;
         float x1 = it.start.x + std::max(tm.widthIncludingTrailingWhitespace, 20.0f * dpi_) + pad;
         float y1 = it.start.y + std::max(tm.height, it.fontSize * dpi_) + pad;
-        if (localPt.x >= x0 && localPt.x <= x1 && localPt.y >= y0 && localPt.y <= y1) {
+        D2D1_POINT_2F c{ (x0 + x1) * 0.5f, (y0 + y1) * 0.5f };
+        D2D1_POINT_2F q = rotateAroundPoint(D2D1::Point2F(static_cast<float>(localPt.x), static_cast<float>(localPt.y)),
+                                            c, -it.textAngle);
+        if (q.x >= x0 && q.x <= x1 && q.y >= y0 && q.y <= y1) {
             return i;
         }
     }
@@ -1662,7 +1863,32 @@ void PresenterSession::measureActiveTextBounds(D2D1_RECT_F& outTextRc, D2D1_RECT
                              outTextRc.right + 8.0f * dpi_, outTextRc.bottom + 4.0f * dpi_);
 }
 
+D2D1_RECT_F PresenterSession::activeTextLocalRect() const {
+    // 与 PresenterSession::drawItem(Text) 的旋转框使用同一套文字尺寸，保证双击进入/退出编辑不跳动
+    PresItem tmp;
+    tmp.text = textBuf_;
+    tmp.fontSize = activeFontSize_;
+    tmp.bold = activeBold_;
+    tmp.italic = activeItalic_;
+    tmp.fontFamily = activeFontFamily_;
+    D2D1_SIZE_F sz = textSizeOf(tmp);
+    return D2D1::RectF(textPos_.x, textPos_.y, textPos_.x + sz.width, textPos_.y + sz.height);
+}
+
+D2D1_POINT_2F PresenterSession::activeTextLocalPoint(D2D1_POINT_2F worldPt) const {
+    return toLocalPoint(worldPt, rectCenterF(activeTextLocalRect()), textEditAngle_);
+}
+
+D2D1_POINT_2F PresenterSession::activeTextWorldPoint(D2D1_POINT_2F localPt) const {
+    return toWorldPoint(localPt, rectCenterF(activeTextLocalRect()), textEditAngle_);
+}
+
 size_t PresenterSession::hitTestActiveTextPos(POINT localPt) const {
+    // 旋转编辑态：先把世界坐标点逆旋转回文字局部坐标系再命中字符
+    if (textEditAngle_ != 0.0f) {
+        D2D1_POINT_2F q = activeTextLocalPoint(D2D1::Point2F(static_cast<float>(localPt.x), static_cast<float>(localPt.y)));
+        localPt = POINT{ static_cast<LONG>(std::lround(q.x)), static_cast<LONG>(std::lround(q.y)) };
+    }
     if (textBuf_.empty()) return 0;
     if (auto layout = AnnotationDocument::createTextLayout(textBuf_, activeFontSize_ * dpi_, activeBold_, activeItalic_, activeFontFamily_)) {
         BOOL isTrail = FALSE, isInside = FALSE;
@@ -1699,9 +1925,11 @@ void PresenterSession::updateImePos() {
             cy = textPos_.y + pyCaret + htm.height;
         }
     }
+    // 系统 IME 组词窗使用屏幕坐标，不随 D2D transform 旋转，需把局部光标点转成世界坐标
+    D2D1_POINT_2F caretW = activeTextWorldPoint(D2D1::Point2F(cx, cy));
     COMPOSITIONFORM cf{};
     cf.dwStyle = CFS_POINT;
-    cf.ptCurrentPos = POINT{ static_cast<LONG>(cx), static_cast<LONG>(cy) };
+    cf.ptCurrentPos = POINT{ static_cast<LONG>(std::lround(caretW.x)), static_cast<LONG>(std::lround(caretW.y)) };
     ImmSetCompositionWindow(himc, &cf);
     LOGFONTW lf{};
     lf.lfHeight = -static_cast<LONG>(std::lround(activeFontSize_ * dpi_));
@@ -1735,8 +1963,10 @@ void PresenterSession::beginTextEdit(POINT localPt, int editIdx) {
         activeOutline_ = it.outline;
         activeOutlineColor_ = it.outlineColorRgb;
         activeOutlineWidth_ = it.outlineWidth;
+        textEditAngle_ = it.textAngle;
     } else {
         textEditIdx_ = -1;
+        textEditAngle_ = 0.0f;
         textPos_ = D2D1::Point2F(static_cast<float>(localPt.x), static_cast<float>(localPt.y) - activeFontSize_ * dpi_ * 0.45f);
         textBuf_.clear();
     }
@@ -1772,6 +2002,7 @@ void PresenterSession::commitTextEdit(bool save) {
         it.outline = activeOutline_;
         it.outlineColorRgb = activeOutlineColor_;
         it.outlineWidth = activeOutlineWidth_;
+        it.textAngle = textEditAngle_;
         if (textEditIdx_ >= 0 && textEditIdx_ < static_cast<int>(items_.size())) {
             items_[textEditIdx_] = std::move(it);
         } else {
@@ -2656,33 +2887,43 @@ void PresenterSession::applySubSliderFromX(int x) {
         laserWidth_ = std::round(2.0f + t * (16.0f - 2.0f));
         if (!laserStrokes_.empty()) laserStrokes_.back().width = laserWidth_;
     } else if (!hasSel && !textEditing_ && tool_ == Tool::Watermark) {
-        activeWmFontSize_ = std::round(12.0f + t * (96.0f - 12.0f));
+        activeWmFontSize_ = std::round(kMinFontSize + t * (kMaxFontSize - kMinFontSize));
         bool needUndo = !sliderUndoPushed_;
         if (needUndo) sliderUndoPushed_ = true;
         syncWatermarkToItems(needUndo);
     } else if (!hasSel && !textEditing_ && tool_ == Tool::Spotlight) {
         spotlightRadius_ = std::round(70.0f + t * (380.0f - 70.0f));
     } else if (isZoom) {
-        float z = std::clamp(std::round((1.5f + t * (4.0f - 1.5f)) * 10.0f) * 0.1f, 1.5f, 4.0f);
-        activeZoom_ = z;
+        float z = std::clamp(std::round((kMinZoom + t * (kMaxZoom - kMinZoom)) * 10.0f) * 0.1f, kMinZoom, kMaxZoom);
+        if (!hasSel) activeZoom_ = z;
         if (selIsMag) {
             if (!sliderUndoPushed_) { pushUndo(); sliderUndoPushed_ = true; }
             items_[selectedItem_].zoom = z;
         }
     } else if (isFont) {
-        float fs = std::round(12.0f + t * (120.0f - 12.0f));
-        activeFontSize_ = fs;
+        float fs = std::round(kMinFontSize + t * (kMaxFontSize - kMinFontSize));
+        if (!hasSel) activeFontSize_ = fs;
         if (selIsText) {
             if (!sliderUndoPushed_) { pushUndo(); sliderUndoPushed_ = true; }
             items_[selectedItem_].fontSize = fs;
         }
         if (textEditing_) updateImePos();
     } else {
-        float sw = std::round(1.0f + t * (20.0f - 1.0f));
-        activeStrokeW_ = sw;
+        const Tool effTool = hasSel ? items_[selectedItem_].tool : tool_;
+        const bool maskSlider = (effTool == Tool::Mosaic || effTool == Tool::Blur || effTool == Tool::SmartErase);
+        const float maxSw = maskSlider ? kMaxMaskStrength : 40.0f;
+        float sw = std::round(1.0f + t * (maxSw - 1.0f));
+        if (!hasSel) strokeWFor(tool_) = sw;
         if (hasSel) {
             if (!sliderUndoPushed_) { pushUndo(); sliderUndoPushed_ = true; }
-            items_[selectedItem_].width = sw;
+            auto& it = items_[selectedItem_];
+            if (it.tool == Tool::Mosaic || it.tool == Tool::Blur) {
+                it.maskStrength = sw;
+                ensureDesktopSnap();
+                buildMaskPatch(it);
+            } else {
+                it.width = sw;
+            }
         }
     }
     dirty_ = true;
@@ -2839,7 +3080,7 @@ void PresenterSession::renderCanvas() {
             return;
         }
         if (it.tool == Tool::Magnifier) {
-            float z = std::clamp(it.zoom, 1.5f, 4.0f);
+            float z = std::clamp(it.zoom, kMinZoom, kMaxZoom);
             ComPtr<ID2D1SolidColorBrush> shBr, bgBr, whiteBr, rimBr;
             if (it.magnifierRect) {
                 float cx = (normR.left + normR.right) * 0.5f;
@@ -2907,49 +3148,31 @@ void PresenterSession::renderCanvas() {
         if (FAILED(rt->CreateSolidColorBrush(colorFromRGB(it.colorRgb, alpha), &br))) return;
 
         if (it.tool == Tool::Rect) {
-            rt->DrawRectangle(normR, br.Get(), sw);
+            ScopedRotation xf(rt, it.textAngle, rectCenterF(normR));
+            AnnotationDocument::drawRoundedRectShape(rt, normR, it.cornerRadii, it.colorRgb, sw);
         } else if (it.tool == Tool::Ellipse) {
+            ScopedRotation xf(rt, it.textAngle, rectCenterF(normR));
             D2D1_ELLIPSE el = D2D1::Ellipse(
                 D2D1::Point2F((normR.left + normR.right) * 0.5f, (normR.top + normR.bottom) * 0.5f),
                 (normR.right - normR.left) * 0.5f, (normR.bottom - normR.top) * 0.5f);
             rt->DrawEllipse(el, br.Get(), sw);
         } else if (it.tool == Tool::Triangle) {
-            AnnotationDocument::drawTriangleShape(rt, normR, it.colorRgb, sw);
+            AnnotationDocument::drawPolygonShape(rt, triangleVertices(it.start, it.end, it.pts),
+                                                it.colorRgb, sw);
         } else if (it.tool == Tool::Distance) {
             AnnotationDocument::drawDistanceMeasure(rt, it.start, it.end, it.colorRgb, sw,
                                                     it.distUnit, it.distDecimals, it.distHasCustom, it.distCustomValue, dpi_);
         } else if (it.tool == Tool::Angle) {
             AnnotationDocument::drawAngleMeasure(rt, it.start, it.end, it.angleEnd, true,
-                                                 it.colorRgb, sw, it.angleRange, it.angleUnit, it.angleDecimals, dpi_);
+                                                 it.colorRgb, sw, it.angleRange, it.angleUnit, it.angleDecimals,
+                                                 dpi_, it.angleArcR);
         } else if (it.tool == Tool::Line) {
-            rt->DrawLine(it.start, it.end, br.Get(), sw, roundStyle);
+            const auto anchors = lineAnchorPoints(it.start, it.end, it.pts);
+            AnnotationDocument::drawLinePath(rt, anchors, it.arrowKind == ArrowKind::Curved,
+                                             it.colorRgb, it.width, dpi_);
         } else if (it.tool == Tool::Arrow) {
-            float dx = it.end.x - it.start.x;
-            float dy = it.end.y - it.start.y;
-            float len = std::hypot(dx, dy);
-            if (len < 2.0f) return;
-            float ux = dx / len, uy = dy / len;
-            float pxv = -uy, pyv = ux;
-            float headLen = std::clamp(sw * 5.2f + 8.0f * dpi_, 14.0f * dpi_, std::min(40.0f * dpi_, len * 0.65f));
-            float headW = headLen * 0.42f;
-            float tailW = sw * 0.55f;
-            D2D1_POINT_2F base{ it.end.x - ux * headLen, it.end.y - uy * headLen };
-            D2D1_POINT_2F neckL{ base.x + pxv * (sw * 0.85f), base.y + pyv * (sw * 0.85f) };
-            D2D1_POINT_2F neckR{ base.x - pxv * (sw * 0.85f), base.y - pyv * (sw * 0.85f) };
-            D2D1_POINT_2F wingL{ base.x + pxv * headW, base.y + pyv * headW };
-            D2D1_POINT_2F wingR{ base.x - pxv * headW, base.y - pyv * headW };
-            D2D1_POINT_2F tailL{ it.start.x + pxv * tailW, it.start.y + pyv * tailW };
-            D2D1_POINT_2F tailR{ it.start.x - pxv * tailW, it.start.y - pyv * tailW };
-            ComPtr<ID2D1PathGeometry> geo;
-            ComPtr<ID2D1GeometrySink> sink;
-            if (SUCCEEDED(gfx().d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
-                sink->BeginFigure(it.end, D2D1_FIGURE_BEGIN_FILLED);
-                sink->AddLine(wingL); sink->AddLine(neckL); sink->AddLine(tailL);
-                sink->AddLine(tailR); sink->AddLine(neckR); sink->AddLine(wingR);
-                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                sink->Close();
-                rt->FillGeometry(geo.Get(), br.Get());
-            }
+            AnnotationDocument::drawArrow(rt, it.start, it.end, it.arrowMid, it.colorRgb,
+                                          it.width, dpi_, it.arrowKind, it.arrowTapered);
         } else if (it.tool == Tool::Pen || it.tool == Tool::Highlighter) {
             if (it.pts.size() < 2) return;
             float bw = (it.tool == Tool::Highlighter) ? (sw * 3.0f) : sw;
@@ -2963,18 +3186,16 @@ void PresenterSession::renderCanvas() {
                 rt->DrawGeometry(geo.Get(), br.Get(), bw, roundStyle);
             }
         } else if (it.tool == Tool::Step) {
-            float r = std::clamp((11.0f + it.width * 1.15f) * dpi_, 12.0f * dpi_, 34.0f * dpi_);
+            float r = std::clamp((11.0f + it.width * 1.15f) * dpi_, 12.0f * dpi_, 57.0f * dpi_);
             ComPtr<ID2D1SolidColorBrush> whiteBr;
             if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr))) {
                 rt->FillEllipse(D2D1::Ellipse(it.start, r, r), br.Get());
                 rt->DrawEllipse(D2D1::Ellipse(it.start, r, r), whiteBr.Get(), 2.0f * dpi_);
                 std::wstring num = std::to_wstring(it.stepNumber);
-                ComPtr<IDWriteTextFormat> sfmt;
-                if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
-                                                             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                             r * 1.05f, L"en-US", &sfmt))) {
-                    sfmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    sfmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                ComPtr<IDWriteTextFormat> sfmt = textFormatFor(L"Segoe UI", DWRITE_FONT_WEIGHT_BOLD,
+                                                               DWRITE_FONT_STYLE_NORMAL, r * 1.05f, L"en-US",
+                                                               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                if (sfmt) {
                     rt->DrawTextW(num.c_str(), static_cast<UINT32>(num.size()), sfmt.Get(),
                                   D2D1::RectF(it.start.x - r, it.start.y - r, it.start.x + r, it.start.y + r),
                                   whiteBr.Get());
@@ -2983,8 +3204,20 @@ void PresenterSession::renderCanvas() {
         } else if (it.tool == Tool::Text) {
             if (it.text.empty()) return;
             if (auto layout = AnnotationDocument::createTextLayout(it.text, it.fontSize * dpi_, it.bold, it.italic, it.fontFamily)) {
-                AnnotationDocument::drawStyledText(rt, layout.Get(), it.start,
-                                                   it.colorRgb, it.outline, it.outlineColorRgb, it.outlineWidth * dpi_);
+                if (it.textAngle != 0.0f) {
+                    auto sz = textSizeOf(it);
+                    D2D1_POINT_2F c = D2D1::Point2F(it.start.x + sz.width * 0.5f,
+                                                    it.start.y + sz.height * 0.5f);
+                    D2D1_MATRIX_3X2_F oldXf{};
+                    rt->GetTransform(&oldXf);
+                    rt->SetTransform(D2D1::Matrix3x2F::Rotation(it.textAngle, c) * oldXf);
+                    AnnotationDocument::drawStyledText(rt, layout.Get(), it.start,
+                                                       it.colorRgb, it.outline, it.outlineColorRgb, it.outlineWidth * dpi_);
+                    rt->SetTransform(oldXf);
+                } else {
+                    AnnotationDocument::drawStyledText(rt, layout.Get(), it.start,
+                                                       it.colorRgb, it.outline, it.outlineColorRgb, it.outlineWidth * dpi_);
+                }
             }
         }
     };
@@ -3025,7 +3258,7 @@ void PresenterSession::renderCanvas() {
         }
     }
 
-    // 选中态虚线高亮框 + 文字右下角缩放圆点手柄 + 角度 3 端点微调手柄（与截图模式 100% 一致）
+    // 选中态虚线高亮框 + 文字右下角缩放圆点手柄 + 顶部旋转手柄 + 角度 3 端点微调手柄（与截图模式 100% 一致）
     if (!textEditing_ && !(distEditing_ && !distEditInBar_) && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size())) {
         const auto& sel = items_[selectedItem_];
         D2D1_RECT_F b = boundsOfItem(sel);
@@ -3033,21 +3266,129 @@ void PresenterSession::renderCanvas() {
         b.left -= pad; b.top -= pad; b.right += pad; b.bottom += pad;
         ComPtr<ID2D1SolidColorBrush> selBr;
         if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.95f), &selBr))) {
-            if (sel.tool == Tool::Angle) {
+            if (sel.tool == Tool::Rect || sel.tool == Tool::Ellipse) {
+                // 矩形 / 椭圆：虚线框、右下缩放圆点、顶部旋转手柄随整体旋转；方形另有四角内部圆角柄
+                const D2D1_RECT_F localRc = makeNormRectF(sel.start, sel.end);
+                const D2D1_RECT_F lr = expandRectF(localRc, 4.0f * dpi_);
+                ScopedRotation xf(rt, sel.textAngle, rectCenterF(lr));
+                rt->DrawRectangle(lr, selBr.Get(), 1.5f * dpi_, dashStyle);
                 ComPtr<ID2D1SolidColorBrush> whiteBr;
                 if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr))) {
-                    for (D2D1_POINT_2F hp : { sel.start, sel.end, sel.angleEnd }) {
+                    D2D1_ELLIPSE szHdl = D2D1::Ellipse(D2D1::Point2F(lr.right, lr.bottom), 5.0f * dpi_, 5.0f * dpi_);
+                    rt->FillEllipse(szHdl, whiteBr.Get());
+                    rt->DrawEllipse(szHdl, selBr.Get(), 1.8f * dpi_);
+                    D2D1_POINT_2F rotHdl = D2D1::Point2F((lr.left + lr.right) * 0.5f, lr.top - 18.0f * dpi_);
+                    rt->DrawLine(D2D1::Point2F((lr.left + lr.right) * 0.5f, lr.top), rotHdl, selBr.Get(), 1.5f * dpi_);
+                    D2D1_ELLIPSE rh = D2D1::Ellipse(rotHdl, 5.0f * dpi_, 5.0f * dpi_);
+                    rt->FillEllipse(rh, whiteBr.Get());
+                    rt->DrawEllipse(rh, selBr.Get(), 1.8f * dpi_);
+                    if (sel.tool == Tool::Rect) {
+                        // 在旋转变换内部用「未旋转的局部位置」绘制，transform 自动把它们转到世界坐标
+                        for (const auto& hp : cornerHandlePositions(localRc, 24.0f * dpi_, 0.0f)) {
+                            D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f * dpi_, 5.0f * dpi_);
+                            rt->FillEllipse(hdl, whiteBr.Get());
+                            rt->DrawEllipse(hdl, selBr.Get(), 1.8f * dpi_);
+                        }
+                    }
+                }
+            } else if (sel.tool == Tool::Angle) {
+                // 蓝色虚线选中框 + 三个端点 + 弧中点半径拖柄 + 右下角整体缩放圆点
+                rt->DrawRectangle(b, selBr.Get(), 1.5f * dpi_, dashStyle);
+                const D2D1_POINT_2F arcH = angleArcHandlePos(sel.start, sel.end, sel.angleEnd,
+                                                               sel.angleRange, dpi_, sel.angleArcR);
+                ComPtr<ID2D1SolidColorBrush> whiteBr;
+                if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr))) {
+                    for (D2D1_POINT_2F hp : { sel.start, sel.end, sel.angleEnd, arcH }) {
+                        D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f * dpi_, 5.0f * dpi_);
+                        rt->FillEllipse(hdl, whiteBr.Get());
+                        rt->DrawEllipse(hdl, selBr.Get(), 1.8f * dpi_);
+                    }
+                    // 右下角整体缩放圆点（与截图侧同款白底蓝边）：上一轮 Angle 专属分支漏画，补上才可拖
+                    D2D1_ELLIPSE hdl = D2D1::Ellipse(D2D1::Point2F(b.right, b.bottom), 5.0f * dpi_, 5.0f * dpi_);
+                    rt->FillEllipse(hdl, whiteBr.Get());
+                    rt->DrawEllipse(hdl, selBr.Get(), 1.8f * dpi_);
+                }
+            } else if (sel.tool == Tool::Line) {
+                // 直线选中态：所有锚点空心圆 + 每段中点实心蓝拖出柄（拖出柄可无限新增锚点）
+                const auto anchors = lineAnchorPoints(sel.start, sel.end, sel.pts);
+                ComPtr<ID2D1SolidColorBrush> whiteBr;
+                if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr))) {
+                    for (const auto& hp : anchors) {
                         D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f * dpi_, 5.0f * dpi_);
                         rt->FillEllipse(hdl, whiteBr.Get());
                         rt->DrawEllipse(hdl, selBr.Get(), 1.8f * dpi_);
                     }
                 }
-            } else {
-                rt->DrawRectangle(b, selBr.Get(), 1.5f * dpi_, dashStyle);
-            }
-            if (sel.tool == Tool::Text) {
+                for (const auto& hp : lineMidHandles(anchors, sel.arrowKind == ArrowKind::Curved))
+                    rt->FillEllipse(D2D1::Ellipse(hp, 4.0f * dpi_, 4.0f * dpi_), selBr.Get());
+            } else if (sel.tool == Tool::Arrow) {
+                // 箭头选中态：头尾端点空心圆、中间点实心小点（仅选中时显示）
+                const D2D1_POINT_2F middle = arrowMidPoint(sel.start, sel.end, sel.arrowMid, sel.arrowKind);
                 ComPtr<ID2D1SolidColorBrush> whiteBr;
                 if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr))) {
+                    for (D2D1_POINT_2F hp : { sel.start, sel.end }) {
+                        D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f * dpi_, 5.0f * dpi_);
+                        rt->FillEllipse(hdl, whiteBr.Get());
+                        rt->DrawEllipse(hdl, selBr.Get(), 1.8f * dpi_);
+                    }
+                }
+                rt->FillEllipse(D2D1::Ellipse(middle, 4.0f * dpi_, 4.0f * dpi_), selBr.Get());
+            } else if (sel.tool == Tool::Text) {
+                // 文字标注：选中虚线框、右下缩放圆点、顶部旋转手柄全部随文字一起旋转
+                auto sz = textSizeOf(sel);
+                D2D1_RECT_F lr = D2D1::RectF(sel.start.x - pad, sel.start.y - pad,
+                                             sel.start.x + sz.width + pad, sel.start.y + sz.height + pad);
+                D2D1_POINT_2F c{ (lr.left + lr.right) * 0.5f, (lr.top + lr.bottom) * 0.5f };
+                D2D1_MATRIX_3X2_F oldXf{};
+                rt->GetTransform(&oldXf);
+                if (sel.textAngle != 0.0f)
+                    rt->SetTransform(D2D1::Matrix3x2F::Rotation(sel.textAngle, c) * oldXf);
+                rt->DrawRectangle(lr, selBr.Get(), 1.5f * dpi_, dashStyle);
+                ComPtr<ID2D1SolidColorBrush> whiteBr;
+                if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr))) {
+                    D2D1_ELLIPSE szHdl = D2D1::Ellipse(D2D1::Point2F(lr.right, lr.bottom), 5.0f * dpi_, 5.0f * dpi_);
+                    rt->FillEllipse(szHdl, whiteBr.Get());
+                    rt->DrawEllipse(szHdl, selBr.Get(), 1.8f * dpi_);
+                    D2D1_POINT_2F rotHdl = D2D1::Point2F((lr.left + lr.right) * 0.5f, lr.top - 18.0f * dpi_);
+                    rt->DrawLine(D2D1::Point2F((lr.left + lr.right) * 0.5f, lr.top), rotHdl, selBr.Get(), 1.5f * dpi_);
+                    D2D1_ELLIPSE rh = D2D1::Ellipse(rotHdl, 5.0f * dpi_, 5.0f * dpi_);
+                    rt->FillEllipse(rh, whiteBr.Get());
+                    rt->DrawEllipse(rh, selBr.Get(), 1.8f * dpi_);
+                }
+                if (sel.textAngle != 0.0f) rt->SetTransform(oldXf);
+            } else {
+                // 测量工具选中后不要蓝色虚线框，只保留两个端点手柄（老大明确要求）
+                if (sel.tool != Tool::Distance)
+                    rt->DrawRectangle(b, selBr.Get(), 1.5f * dpi_, dashStyle);
+                // 测量：起终点两个端点手柄（明确无中间点、无整体缩放圆点）
+                if (sel.tool == Tool::Distance) {
+                    ComPtr<ID2D1SolidColorBrush> whiteBr;
+                    if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr))) {
+                        for (D2D1_POINT_2F hp : { sel.start, sel.end }) {
+                            D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f * dpi_, 5.0f * dpi_);
+                            rt->FillEllipse(hdl, whiteBr.Get());
+                            rt->DrawEllipse(hdl, selBr.Get(), 1.8f * dpi_);
+                        }
+                    }
+                }
+                // 三角形：所有顶点空心圆 + 每段中点实心蓝拖出柄（可无限细分出多角形）
+                if (sel.tool == Tool::Triangle) {
+                    const auto v = triangleVertices(sel.start, sel.end, sel.pts);
+                    ComPtr<ID2D1SolidColorBrush> whiteBr;
+                    if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr))) {
+                        for (const auto& hp : v) {
+                            D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f * dpi_, 5.0f * dpi_);
+                            rt->FillEllipse(hdl, whiteBr.Get());
+                            rt->DrawEllipse(hdl, selBr.Get(), 1.8f * dpi_);
+                        }
+                    }
+                    for (const auto& hp : polygonMidHandles(v))
+                        rt->FillEllipse(D2D1::Ellipse(hp, 4.0f * dpi_, 4.0f * dpi_), selBr.Get());
+                }
+                // 右下角整体缩放圆点（序号/放大镜/遮挡/画笔）：与截图侧、文字同款白底蓝边
+                if (hasCornerResizeOrdinal(static_cast<int>(sel.tool))) {
+                    ComPtr<ID2D1SolidColorBrush> whiteBr;
+                    rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr);
                     D2D1_ELLIPSE hdl = D2D1::Ellipse(D2D1::Point2F(b.right, b.bottom), 5.0f * dpi_, 5.0f * dpi_);
                     rt->FillEllipse(hdl, whiteBr.Get());
                     rt->DrawEllipse(hdl, selBr.Get(), 1.8f * dpi_);
@@ -3058,6 +3399,8 @@ void PresenterSession::renderCanvas() {
 
     // 正在编辑的多行文字（与截图模式完全一致：纯净柔和蓝色虚线框、无灰底遮挡 + 选区高亮 + 闪烁光标 + 右下角缩放手柄）
     if (textEditing_) {
+        // 编辑框 / 文字 / 选区高亮 / 光标 / 右下缩放手柄整体跟随文字旋转（离开作用域自动恢复 transform）
+        ScopedRotation xf(rt, textEditAngle_, rectCenterF(activeTextLocalRect()));
         const float fs = activeFontSize_ * dpi_;
         D2D1_RECT_F tb{}, box{};
         measureActiveTextBounds(tb, box);
@@ -3114,7 +3457,7 @@ void PresenterSession::renderCanvas() {
     // 马赛克/模糊/智能橡皮擦涂抹模式：在画布光标处绘制圆形笔刷大小预览圈
     if (!clickThrough_ && !textEditing_ &&
         (tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase) && maskBrushMode_) {
-        float r = maskBrushDiameter(activeStrokeW_) * dpi_ * 0.5f;
+        float r = maskBrushDiameter(strokeWFor(tool_)) * dpi_ * 0.5f;
         D2D1_ELLIPSE el = D2D1::Ellipse(D2D1::Point2F((float)cursorLocal_.x, (float)cursorLocal_.y), r, r);
         ComPtr<ID2D1SolidColorBrush> outerBr, innerBr;
         if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.60f), &outerBr)) &&
@@ -3565,22 +3908,20 @@ int PresenterSession::hitOutlineButton(POINT pt) const {
 void PresenterSession::drawBar(HDC dc) {
     if (!uiRt_ && !ensureSurface()) return;
     RECT rc{ 0, 0, barW_, barH_ };
-    HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, barW_, barH_);
-    HGDIOBJ old = SelectObject(mem, bmp);
+    HDC mem = acquireBarSurface(barSurf_, dc, barW_, barH_);
+    if (!mem) return;
 
     if (SUCCEEDED(uiRt_->BindDC(mem, &rc))) {
         uiRt_->BeginDraw();
         uiRt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         uiRt_->Clear(D2D1::ColorF(0x1E293B, 1.0f));
 
-        ComPtr<ID2D1SolidColorBrush> borderBr, hoverBr, activeBr, passBr, dotBr, dotActBr;
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x475569, 0.90f), &borderBr);
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x334155, 0.96f), &hoverBr);
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x0284C7, 0.96f), &activeBr);
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xD97706, 0.96f), &passBr);
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x94A3B8, 0.90f), &dotBr);
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xE0F2FE, 0.96f), &dotActBr);
+        ComPtr<ID2D1SolidColorBrush> borderBr = barBrushFor(D2D1::ColorF(0x475569, 0.90f));
+        ComPtr<ID2D1SolidColorBrush> hoverBr  = barBrushFor(D2D1::ColorF(0x334155, 0.96f));
+        ComPtr<ID2D1SolidColorBrush> activeBr = barBrushFor(D2D1::ColorF(0x0284C7, 0.96f));
+        ComPtr<ID2D1SolidColorBrush> passBr   = barBrushFor(D2D1::ColorF(0xD97706, 0.96f));
+        ComPtr<ID2D1SolidColorBrush> dotBr    = barBrushFor(D2D1::ColorF(0x94A3B8, 0.90f));
+        ComPtr<ID2D1SolidColorBrush> dotActBr = barBrushFor(D2D1::ColorF(0xE0F2FE, 0.96f));
 
         uiRt_->DrawRectangle(D2D1::RectF(0.5f, 0.5f, barW_ - 0.5f, barH_ - 0.5f), borderBr.Get(), 1.0f);
 
@@ -3599,20 +3940,17 @@ void PresenterSession::drawBar(HDC dc) {
             }
         }
 
-        ComPtr<IDWriteTextFormat> fmt;
-        gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
-                                       DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                       12.5f * dpi_, L"zh-CN", &fmt);
-        if (fmt) {
-            fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
+        ComPtr<IDWriteTextFormat> fmt = textFormatFor(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_BOLD,
+                                                     DWRITE_FONT_STYLE_NORMAL, 12.5f * dpi_, L"zh-CN",
+                                                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        const bool inShape = (tool_ == Tool::Rect || tool_ == Tool::Ellipse || tool_ == Tool::Triangle ||
-                              tool_ == Tool::Line || tool_ == Tool::Arrow || tool_ == Tool::Distance ||
-                              tool_ == Tool::Angle);
-        const bool inBrush = (tool_ == Tool::Pen || tool_ == Tool::Highlighter);
-        const bool inMask  = (tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase);
+        const bool hasSel = (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()));
+        const Tool effTool = hasSel ? items_[selectedItem_].tool : tool_;
+        const bool inShape = (effTool == Tool::Rect || effTool == Tool::Ellipse || effTool == Tool::Triangle ||
+                              effTool == Tool::Line || effTool == Tool::Arrow || effTool == Tool::Distance ||
+                              effTool == Tool::Angle);
+        const bool inBrush = (effTool == Tool::Pen || effTool == Tool::Highlighter);
+        const bool inMask  = (effTool == Tool::Mosaic || effTool == Tool::Blur || effTool == Tool::SmartErase);
 
         for (int i = 0; i < MbCount; ++i) {
             RECT r = mainButtonRect(i);
@@ -3621,11 +3959,11 @@ void PresenterSession::drawBar(HDC dc) {
                       (!clickThrough_ && i == MbGroupShape && inShape) ||
                       (!clickThrough_ && i == MbGroupBrush && inBrush) ||
                       (!clickThrough_ && i == MbGroupMask && inMask) ||
-                      (!clickThrough_ && i == MbMagnifier && tool_ == Tool::Magnifier) ||
-                      (!clickThrough_ && i == MbStep && tool_ == Tool::Step) ||
-                      (!clickThrough_ && i == MbText && tool_ == Tool::Text) ||
-                      (!clickThrough_ && i == MbWatermark && tool_ == Tool::Watermark) ||
-                      (!clickThrough_ && i == MbSpotlight && tool_ == Tool::Spotlight) ||
+                      (!clickThrough_ && i == MbMagnifier && effTool == Tool::Magnifier) ||
+                      (!clickThrough_ && i == MbStep && effTool == Tool::Step) ||
+                      (!clickThrough_ && i == MbText && effTool == Tool::Text) ||
+                      (!clickThrough_ && i == MbWatermark && effTool == Tool::Watermark) ||
+                      (!clickThrough_ && i == MbSpotlight && effTool == Tool::Spotlight) ||
                       (i == MbBoard && board_ != BoardMode::Transparent) ||
                       (i == MbLaser && showLaser_) ||
                       (i == MbRipple && showRipple_) ||
@@ -3644,34 +3982,34 @@ void PresenterSession::drawBar(HDC dc) {
             else if (i == MbRedo && redoStack_.empty()) fg = D2D1::ColorF(0x64748B);
 
             if (i == MbGroupShape) {
-                int g = (lastShapeTool_ == Tool::Ellipse)  ? 1
-                      : (lastShapeTool_ == Tool::Triangle) ? 11
-                      : (lastShapeTool_ == Tool::Line)     ? 7
-                      : (lastShapeTool_ == Tool::Arrow)    ? 2
-                      : (lastShapeTool_ == Tool::Distance) ? 12
-                      : (lastShapeTool_ == Tool::Angle)    ? 13 : 0;
+                const Tool gTool = (hasSel && inShape) ? effTool : lastShapeTool_;
+                int g = (gTool == Tool::Ellipse)  ? 1
+                      : (gTool == Tool::Triangle) ? 11
+                      : (gTool == Tool::Line)     ? 7
+                      : (gTool == Tool::Arrow)    ? 2
+                      : (gTool == Tool::Distance) ? 12
+                      : (gTool == Tool::Angle)    ? 13 : 0;
                 drawVectorGlyphD2D(uiRt_.Get(), br, g, fg, dpi_);
             } else if (i == MbGroupBrush) {
-                drawVectorGlyphD2D(uiRt_.Get(), br, (lastBrushTool_ == Tool::Highlighter) ? 4 : 3, fg, dpi_);
+                const Tool gTool = (hasSel && inBrush) ? effTool : lastBrushTool_;
+                drawVectorGlyphD2D(uiRt_.Get(), br, (gTool == Tool::Highlighter) ? 4 : 3, fg, dpi_);
             } else if (i == MbGroupMask) {
-                int mg = (lastMaskTool_ == Tool::SmartErase) ? 15 : ((lastMaskTool_ == Tool::Blur) ? 6 : 5);
+                const Tool gTool = (hasSel && inMask) ? effTool : lastMaskTool_;
+                int mg = (gTool == Tool::SmartErase) ? 15 : ((gTool == Tool::Blur) ? 6 : 5);
                 drawVectorGlyphD2D(uiRt_.Get(), br, mg, fg, dpi_);
             } else if (i == MbMagnifier) {
                 drawVectorGlyphD2D(uiRt_.Get(), br, 8, fg, dpi_);
             } else if (i == MbWatermark) {
                 drawVectorGlyphD2D(uiRt_.Get(), br, 14, fg, dpi_);
             } else if (i == MbStep) {
-                ComPtr<ID2D1SolidColorBrush> fgBr;
-                uiRt_->CreateSolidColorBrush(fg, &fgBr);
+                ComPtr<ID2D1SolidColorBrush> fgBr = barBrushFor(fg);
                 float cx = (br.left + br.right) * 0.5f, cy = (br.top + br.bottom) * 0.5f;
                 float rad = 7.4f * dpi_;
                 uiRt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rad, rad), fgBr.Get(), 1.6f * dpi_);
-                ComPtr<IDWriteTextFormat> nfmt;
-                if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
-                                                             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                             10.5f * dpi_, L"en-US", &nfmt))) {
-                    nfmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    nfmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                ComPtr<IDWriteTextFormat> nfmt = textFormatFor(L"Segoe UI", DWRITE_FONT_WEIGHT_BOLD,
+                                                               DWRITE_FONT_STYLE_NORMAL, 10.5f * dpi_, L"en-US",
+                                                               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                if (nfmt) {
                     uiRt_->DrawTextW(L"1", 1, nfmt.Get(), br, fgBr.Get());
                 }
             } else if (fmt) {
@@ -3690,16 +4028,13 @@ void PresenterSession::drawBar(HDC dc) {
                 case MbExit:      lbl = L"✕";                   break;
                 default: break;
                 }
-                ComPtr<ID2D1SolidColorBrush> fgBr;
-                uiRt_->CreateSolidColorBrush(fg, &fgBr);
+                ComPtr<ID2D1SolidColorBrush> fgBr = barBrushFor(fg);
                 size_t llen = wcslen(lbl);
                 if (llen >= 2) {
-                    ComPtr<IDWriteTextFormat> sfmt;
-                    if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
-                                                                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                                 10.5f * dpi_, L"en-US", &sfmt))) {
-                        sfmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        sfmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    ComPtr<IDWriteTextFormat> sfmt = textFormatFor(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_BOLD,
+                                                                   DWRITE_FONT_STYLE_NORMAL, 10.5f * dpi_, L"en-US",
+                                                                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    if (sfmt) {
                         uiRt_->DrawTextW(lbl, static_cast<UINT32>(llen), sfmt.Get(), br, fgBr.Get());
                     }
                 } else {
@@ -3717,40 +4052,30 @@ void PresenterSession::drawBar(HDC dc) {
     }
 
     BitBlt(dc, 0, 0, barW_, barH_, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
 }
 
 void PresenterSession::drawSubBar(HDC dc) {
     if (!uiRt_ && !ensureSurface()) return;
     RECT rc{ 0, 0, subBarW_, subBarH_ };
-    HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, subBarW_, subBarH_);
-    HGDIOBJ old = SelectObject(mem, bmp);
+    HDC mem = acquireBarSurface(subBarSurf_, dc, subBarW_, subBarH_);
+    if (!mem) return;
 
     if (SUCCEEDED(uiRt_->BindDC(mem, &rc))) {
         uiRt_->BeginDraw();
         uiRt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         uiRt_->Clear(D2D1::ColorF(0x1E293B, 1.0f));
 
-        ComPtr<ID2D1SolidColorBrush> borderBr, hoverBr, activeBr, dotBr, ringBr;
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x475569, 0.90f), &borderBr);
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x334155, 0.96f), &hoverBr);
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x0284C7, 0.96f), &activeBr);
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xE2E8F0, 1.0f), &dotBr);
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 1.0f), &ringBr);
+        ComPtr<ID2D1SolidColorBrush> borderBr = barBrushFor(D2D1::ColorF(0x475569, 0.90f));
+        ComPtr<ID2D1SolidColorBrush> hoverBr  = barBrushFor(D2D1::ColorF(0x334155, 0.96f));
+        ComPtr<ID2D1SolidColorBrush> activeBr = barBrushFor(D2D1::ColorF(0x0284C7, 0.96f));
+        ComPtr<ID2D1SolidColorBrush> dotBr    = barBrushFor(D2D1::ColorF(0xE2E8F0, 1.0f));
+        ComPtr<ID2D1SolidColorBrush> ringBr   = barBrushFor(D2D1::ColorF(0x38BDF8, 1.0f));
 
         uiRt_->DrawRectangle(D2D1::RectF(0.5f, 0.5f, subBarW_ - 0.5f, subBarH_ - 0.5f), borderBr.Get(), 1.0f);
 
-        ComPtr<IDWriteTextFormat> lblFmt;
-        gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                       DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                       11.5f * dpi_, L"zh-CN", &lblFmt);
-        if (lblFmt) {
-            lblFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            lblFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
+        ComPtr<IDWriteTextFormat> lblFmt = textFormatFor(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_NORMAL,
+                                                        DWRITE_FONT_STYLE_NORMAL, 11.5f * dpi_, L"zh-CN",
+                                                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         const bool hasSel = (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()));
         const bool selIsText = hasSel && items_[selectedItem_].tool == Tool::Text;
@@ -3792,7 +4117,12 @@ void PresenterSession::drawSubBar(HDC dc) {
                 b.id == SubBtnId::ToolMosaic || b.id == SubBtnId::ToolBlur || b.id == SubBtnId::ToolSmartErase ||
                 b.id == SubBtnId::MaskBrush || b.id == SubBtnId::MaskRect ||
                 b.id == SubBtnId::MagCircle || b.id == SubBtnId::MagRect) {
-                bool curBrush = hasSel ? !items_[selectedItem_].pts.empty() : maskBrushMode_;
+                bool curBrush = hasSel
+                    ? (!items_[selectedItem_].pts.empty() &&
+                       (items_[selectedItem_].tool == Tool::Mosaic ||
+                        items_[selectedItem_].tool == Tool::Blur ||
+                        items_[selectedItem_].tool == Tool::SmartErase))
+                    : maskBrushMode_;
                 bool curMagRect = (hasSel && items_[selectedItem_].tool == Tool::Magnifier)
                                 ? items_[selectedItem_].magnifierRect : magnifierRectMode_;
                 bool on = (b.id == SubBtnId::ToolRect        && effTool == Tool::Rect) ||
@@ -3829,10 +4159,9 @@ void PresenterSession::drawSubBar(HDC dc) {
                           : (b.id == SubBtnId::MaskBrush) ? 9 : 10;
                 drawVectorGlyphD2D(uiRt_.Get(), br, glyph, D2D1::ColorF(0xF1F5F9), dpi_);
             } else if (b.id == SubBtnId::WatermarkText) {
-                ComPtr<ID2D1SolidColorBrush> boxBg, boxBd;
-                uiRt_->CreateSolidColorBrush(wmEditing_ ? D2D1::ColorF(0x0F172A, 0.94f)
-                                                        : (hov ? D2D1::ColorF(0x334155, 0.98f) : D2D1::ColorF(0x0F172A, 0.60f)), &boxBg);
-                uiRt_->CreateSolidColorBrush((wmEditing_ || hov) ? D2D1::ColorF(0x38BDF8, 1.0f) : D2D1::ColorF(0x64748B, 0.85f), &boxBd);
+                ComPtr<ID2D1SolidColorBrush> boxBg = barBrushFor(wmEditing_ ? D2D1::ColorF(0x0F172A, 0.94f)
+                                                           : (hov ? D2D1::ColorF(0x334155, 0.98f) : D2D1::ColorF(0x0F172A, 0.60f)));
+                ComPtr<ID2D1SolidColorBrush> boxBd = barBrushFor((wmEditing_ || hov) ? D2D1::ColorF(0x38BDF8, 1.0f) : D2D1::ColorF(0x64748B, 0.85f));
                 uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), boxBg.Get());
                 uiRt_->DrawRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), boxBd.Get(), (wmEditing_ ? 1.5f : 1.0f) * dpi_);
 
@@ -3894,10 +4223,9 @@ void PresenterSession::drawSubBar(HDC dc) {
                     }
                 }
             } else if (b.id == SubBtnId::TextFont) {
-                ComPtr<ID2D1SolidColorBrush> boxBg, boxBd, arrowBr;
-                uiRt_->CreateSolidColorBrush(hov ? D2D1::ColorF(0x334155, 0.98f) : D2D1::ColorF(0x0F172A, 0.60f), &boxBg);
-                uiRt_->CreateSolidColorBrush(hov ? D2D1::ColorF(0x38BDF8, 0.95f) : D2D1::ColorF(0x64748B, 0.85f), &boxBd);
-                uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xCBD5E1, 0.95f), &arrowBr);
+                ComPtr<ID2D1SolidColorBrush> boxBg   = barBrushFor(hov ? D2D1::ColorF(0x334155, 0.98f) : D2D1::ColorF(0x0F172A, 0.60f));
+                ComPtr<ID2D1SolidColorBrush> boxBd   = barBrushFor(hov ? D2D1::ColorF(0x38BDF8, 0.95f) : D2D1::ColorF(0x64748B, 0.85f));
+                ComPtr<ID2D1SolidColorBrush> arrowBr = barBrushFor(D2D1::ColorF(0xCBD5E1, 0.95f));
                 uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), boxBg.Get());
                 uiRt_->DrawRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), boxBd.Get(), 1.0f * dpi_);
 
@@ -3940,13 +4268,11 @@ void PresenterSession::drawSubBar(HDC dc) {
                           (b.id == SubBtnId::TextOutline && curOutline);
                 if (on) uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), activeBr.Get());
                 else if (hov) uiRt_->FillRoundedRectangle(D2D1::RoundedRect(br, 4.0f * dpi_, 4.0f * dpi_), hoverBr.Get());
-                ComPtr<IDWriteTextFormat> tf;
                 DWRITE_FONT_WEIGHT wt = (b.id == SubBtnId::TextBold) ? DWRITE_FONT_WEIGHT_EXTRA_BOLD : DWRITE_FONT_WEIGHT_BOLD;
                 DWRITE_FONT_STYLE st  = (b.id == SubBtnId::TextItalic) ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
-                if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, wt, st,
-                                                             DWRITE_FONT_STRETCH_NORMAL, 12.0f * dpi_, L"zh-CN", &tf))) {
-                    tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                ComPtr<IDWriteTextFormat> tf = textFormatFor(L"Microsoft YaHei UI", wt, st, 12.0f * dpi_, L"zh-CN",
+                                                             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                if (tf) {
                     const wchar_t* s = (b.id == SubBtnId::TextBold) ? L"B"
                                      : (b.id == SubBtnId::TextItalic ? L"I" : tr(StrId::LblOutlineShort));
                     uiRt_->DrawTextW(s, static_cast<UINT32>(wcslen(s)), tf.Get(), br, dotBr.Get());
@@ -3958,20 +4284,17 @@ void PresenterSession::drawSubBar(HDC dc) {
                 const float sr = r * 0.45f;
                 const D2D1_POINT_2F offs[4] = { {-off, -off}, {off, -off}, {off, off}, {-off, off} };
                 for (int k = 0; k < 4; ++k) {
-                    ComPtr<ID2D1SolidColorBrush> sb;
-                    uiRt_->CreateSolidColorBrush(colorFromRGB(seg[k]), &sb);
+                    ComPtr<ID2D1SolidColorBrush> sb = barBrushFor(colorFromRGB(seg[k]));
                     uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + offs[k].x, cy + offs[k].y), sr, sr), sb.Get());
                 }
-                ComPtr<ID2D1SolidColorBrush> mb;
-                uiRt_->CreateSolidColorBrush(colorFromRGB(curCol), &mb);
+                ComPtr<ID2D1SolidColorBrush> mb = barBrushFor(colorFromRGB(curCol));
                 uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.48f, r * 0.48f), mb.Get());
                 bool customSel = !inPal(curCol);
                 uiRt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r + 1.2f * dpi_, r + 1.2f * dpi_),
                                    customSel ? ringBr.Get() : dotBr.Get(),
                                    customSel ? (1.9f * dpi_) : (1.0f * dpi_));
             } else {
-                ComPtr<ID2D1SolidColorBrush> cb;
-                uiRt_->CreateSolidColorBrush(colorFromRGB(b.rgb), &cb);
+                ComPtr<ID2D1SolidColorBrush> cb = barBrushFor(colorFromRGB(b.rgb));
                 float r = 7.0f * dpi_;
                 uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), cb.Get());
                 if (curCol == b.rgb) {
@@ -3985,15 +4308,21 @@ void PresenterSession::drawSubBar(HDC dc) {
         if (rectW(subSliderTrack_) > 0) {
             const bool selIsMag = hasSel && items_[selectedItem_].tool == Tool::Magnifier;
             const bool isZoomSlider = !inLaser && (selIsMag || (!hasSel && !textEditing_ && tool_ == Tool::Magnifier));
-            float minV = 1.0f, maxV = 20.0f, curV = hasSel ? items_[selectedItem_].width : activeStrokeW_;
+            const bool inMaskGroup = (effTool == Tool::Mosaic || effTool == Tool::Blur || effTool == Tool::SmartErase);
+            float minV = 1.0f, maxV = inMaskGroup ? kMaxMaskStrength : 40.0f;
+            float curV = strokeWFor(tool_);
+            if (hasSel) {
+                const auto& it = items_[selectedItem_];
+                curV = (it.tool == Tool::Mosaic || it.tool == Tool::Blur) ? it.maskStrength : it.width;
+            }
             if (inLaser) { minV = 2.0f; maxV = 16.0f; curV = laserWidth_; }
-            else if (inWm) { minV = 12.0f; maxV = 96.0f; curV = activeWmFontSize_; }
+            else if (inWm) { minV = kMinFontSize; maxV = kMaxFontSize; curV = activeWmFontSize_; }
             else if (!hasSel && !textEditing_ && tool_ == Tool::Spotlight) { minV = 70.0f; maxV = 380.0f; curV = spotlightRadius_; }
             else if (isZoomSlider) {
-                minV = 1.5f; maxV = 4.0f;
+                minV = kMinZoom; maxV = kMaxZoom;
                 curV = selIsMag ? items_[selectedItem_].zoom : activeZoom_;
             } else if (textEditing_ || selIsText || (!hasSel && tool_ == Tool::Text)) {
-                minV = 12.0f; maxV = 120.0f;
+                minV = kMinFontSize; maxV = kMaxFontSize;
                 curV = selIsText ? items_[selectedItem_].fontSize : activeFontSize_;
             }
             float clamped = std::clamp(curV, minV, maxV);
@@ -4004,10 +4333,9 @@ void PresenterSession::drawSubBar(HDC dc) {
             float midY = (tr.top + tr.bottom) * 0.5f;
             float trR = (tr.bottom - tr.top) * 0.5f;
 
-            ComPtr<ID2D1SolidColorBrush> railBr, fillBr, thumbBr;
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x475569, 0.95f), &railBr);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x22C55E, 0.98f), &fillBr);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &thumbBr);
+            ComPtr<ID2D1SolidColorBrush> railBr  = barBrushFor(D2D1::ColorF(0x475569, 0.95f));
+            ComPtr<ID2D1SolidColorBrush> fillBr  = barBrushFor(D2D1::ColorF(0x22C55E, 0.98f));
+            ComPtr<ID2D1SolidColorBrush> thumbBr = barBrushFor(D2D1::ColorF(0xF8FAFC, 1.0f));
 
             uiRt_->FillRoundedRectangle(D2D1::RoundedRect(tr, trR, trR), railBr.Get());
             D2D1_RECT_F filled = D2D1::RectF(tr.left, tr.top, std::max(tr.left + trR * 2.0f, thumbX), tr.bottom);
@@ -4016,8 +4344,7 @@ void PresenterSession::drawSubBar(HDC dc) {
             bool slActive = draggingSlider_ || hoverSlider_;
             float thumbR = slActive ? (7.2f * dpi_) : (6.2f * dpi_);
             if (slActive) {
-                ComPtr<ID2D1SolidColorBrush> haloBr;
-                uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x22C55E, 0.30f), &haloBr);
+                ComPtr<ID2D1SolidColorBrush> haloBr = barBrushFor(D2D1::ColorF(0x22C55E, 0.30f));
                 uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, midY), thumbR + 3.0f * dpi_, thumbR + 3.0f * dpi_), haloBr.Get());
             }
             uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, midY), thumbR, thumbR), thumbBr.Get());
@@ -4035,38 +4362,28 @@ void PresenterSession::drawSubBar(HDC dc) {
     }
 
     BitBlt(dc, 0, 0, subBarW_, subBarH_, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
 }
 
 void PresenterSession::drawOutlineBar(HDC dc) {
     if (!uiRt_ && !ensureSurface()) return;
     if (outlineBarW_ <= 0 || outlineBarH_ <= 0) return;
     RECT rc{ 0, 0, outlineBarW_, outlineBarH_ };
-    HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, outlineBarW_, outlineBarH_);
-    HGDIOBJ old = SelectObject(mem, bmp);
+    HDC mem = acquireBarSurface(outlineSurf_, dc, outlineBarW_, outlineBarH_);
+    if (!mem) return;
 
     if (SUCCEEDED(uiRt_->BindDC(mem, &rc))) {
         uiRt_->BeginDraw();
         uiRt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         uiRt_->Clear(D2D1::ColorF(0x1E293B, 1.0f));
 
-        ComPtr<ID2D1SolidColorBrush> borderBr, dotBr, ringBr;
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x475569, 0.90f), &borderBr);
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xE2E8F0, 1.0f), &dotBr);
-        uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 1.0f), &ringBr);
+        ComPtr<ID2D1SolidColorBrush> borderBr = barBrushFor(D2D1::ColorF(0x475569, 0.90f));
+        ComPtr<ID2D1SolidColorBrush> dotBr    = barBrushFor(D2D1::ColorF(0xE2E8F0, 1.0f));
+        ComPtr<ID2D1SolidColorBrush> ringBr   = barBrushFor(D2D1::ColorF(0x38BDF8, 1.0f));
         uiRt_->DrawRectangle(D2D1::RectF(0.5f, 0.5f, outlineBarW_ - 0.5f, outlineBarH_ - 0.5f), borderBr.Get(), 1.0f);
 
-        ComPtr<IDWriteTextFormat> lblFmt;
-        gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                       DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                       11.5f * dpi_, L"zh-CN", &lblFmt);
-        if (lblFmt) {
-            lblFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            lblFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
+        ComPtr<IDWriteTextFormat> lblFmt = textFormatFor(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_NORMAL,
+                                                        DWRITE_FONT_STYLE_NORMAL, 11.5f * dpi_, L"zh-CN",
+                                                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         if (thirdBarIsDist_) {
             const bool selIsDist = (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
@@ -4081,12 +4398,11 @@ void PresenterSession::drawOutlineBar(HDC dc) {
                 StrId::DistDec0, StrId::DistDec1, StrId::DistDec2, StrId::DistDec3
             };
 
-            ComPtr<ID2D1SolidColorBrush> boxBg, hoverBr, activeBr, boxBd, arrowBr;
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.60f), &boxBg);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x334155, 0.96f), &hoverBr);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x0284C7, 0.96f), &activeBr);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x64748B, 0.85f), &boxBd);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xCBD5E1, 0.95f), &arrowBr);
+            ComPtr<ID2D1SolidColorBrush> boxBg   = barBrushFor(D2D1::ColorF(0x0F172A, 0.60f));
+            ComPtr<ID2D1SolidColorBrush> hoverBr = barBrushFor(D2D1::ColorF(0x334155, 0.96f));
+            ComPtr<ID2D1SolidColorBrush> activeBr = barBrushFor(D2D1::ColorF(0x0284C7, 0.96f));
+            ComPtr<ID2D1SolidColorBrush> boxBd   = barBrushFor(D2D1::ColorF(0x64748B, 0.85f));
+            ComPtr<ID2D1SolidColorBrush> arrowBr = barBrushFor(D2D1::ColorF(0xCBD5E1, 0.95f));
 
             for (size_t i = 0; i < outlineBtns_.size(); ++i) {
                 const auto& b = outlineBtns_[i];
@@ -4201,9 +4517,6 @@ void PresenterSession::drawOutlineBar(HDC dc) {
             }
             uiRt_->EndDraw();
             BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old);
-            DeleteObject(bmp);
-            DeleteDC(mem);
             return;
         }
 
@@ -4217,12 +4530,11 @@ void PresenterSession::drawOutlineBar(HDC dc) {
                 StrId::DistDec0, StrId::DistDec1, StrId::DistDec2, StrId::DistDec3
             };
 
-            ComPtr<ID2D1SolidColorBrush> boxBg, hoverBr, activeBr, boxBd, arrowBr;
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.60f), &boxBg);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x334155, 0.96f), &hoverBr);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x0284C7, 0.96f), &activeBr);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x64748B, 0.85f), &boxBd);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xCBD5E1, 0.95f), &arrowBr);
+            ComPtr<ID2D1SolidColorBrush> boxBg   = barBrushFor(D2D1::ColorF(0x0F172A, 0.60f));
+            ComPtr<ID2D1SolidColorBrush> hoverBr = barBrushFor(D2D1::ColorF(0x334155, 0.96f));
+            ComPtr<ID2D1SolidColorBrush> activeBr = barBrushFor(D2D1::ColorF(0x0284C7, 0.96f));
+            ComPtr<ID2D1SolidColorBrush> boxBd   = barBrushFor(D2D1::ColorF(0x64748B, 0.85f));
+            ComPtr<ID2D1SolidColorBrush> arrowBr = barBrushFor(D2D1::ColorF(0xCBD5E1, 0.95f));
 
             for (size_t i = 0; i < outlineBtns_.size(); ++i) {
                 const auto& b = outlineBtns_[i];
@@ -4270,9 +4582,6 @@ void PresenterSession::drawOutlineBar(HDC dc) {
             }
             uiRt_->EndDraw();
             BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old);
-            DeleteObject(bmp);
-            DeleteDC(mem);
             return;
         }
 
@@ -4290,17 +4599,15 @@ void PresenterSession::drawOutlineBar(HDC dc) {
                 float thumbX = tr.left + (tr.right - tr.left) * ratio;
                 float midY = (tr.top + tr.bottom) * 0.5f;
                 float trR = (tr.bottom - tr.top) * 0.5f;
-                ComPtr<ID2D1SolidColorBrush> railBr, fillBr, thumbBr;
-                uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x475569, 0.95f), &railBr);
-                uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x22C55E, 0.98f), &fillBr);
-                uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &thumbBr);
+                ComPtr<ID2D1SolidColorBrush> railBr  = barBrushFor(D2D1::ColorF(0x475569, 0.95f));
+                ComPtr<ID2D1SolidColorBrush> fillBr  = barBrushFor(D2D1::ColorF(0x22C55E, 0.98f));
+                ComPtr<ID2D1SolidColorBrush> thumbBr = barBrushFor(D2D1::ColorF(0xF8FAFC, 1.0f));
                 uiRt_->FillRoundedRectangle(D2D1::RoundedRect(tr, trR, trR), railBr.Get());
                 D2D1_RECT_F filled = D2D1::RectF(tr.left, tr.top, std::max(tr.left + trR * 2.0f, thumbX), tr.bottom);
                 uiRt_->FillRoundedRectangle(D2D1::RoundedRect(filled, trR, trR), fillBr.Get());
                 float thumbR = active ? (7.2f * dpi_) : (6.2f * dpi_);
                 if (active) {
-                    ComPtr<ID2D1SolidColorBrush> haloBr;
-                    uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x22C55E, 0.30f), &haloBr);
+                    ComPtr<ID2D1SolidColorBrush> haloBr = barBrushFor(D2D1::ColorF(0x22C55E, 0.30f));
                     uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, midY), thumbR + 3.0f * dpi_, thumbR + 3.0f * dpi_), haloBr.Get());
                 }
                 uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, midY), thumbR, thumbR), thumbBr.Get());
@@ -4317,11 +4624,10 @@ void PresenterSession::drawOutlineBar(HDC dc) {
             drawWmSlider(tr(StrId::LblOpacity), wmOpacityTrack_, activeWmOpacity_ * 100.0f, 5.0f, 100.0f,
                          draggingWmOpacity_ || hoverWmOpacity_, L"%");
 
-            ComPtr<ID2D1SolidColorBrush> boxBg, hoverBr, boxBd, clrFg;
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.60f), &boxBg);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x334155, 0.96f), &hoverBr);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x64748B, 0.85f), &boxBd);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xFCA5A5, 1.0f), &clrFg);
+            ComPtr<ID2D1SolidColorBrush> boxBg   = barBrushFor(D2D1::ColorF(0x0F172A, 0.60f));
+            ComPtr<ID2D1SolidColorBrush> hoverBr = barBrushFor(D2D1::ColorF(0x334155, 0.96f));
+            ComPtr<ID2D1SolidColorBrush> boxBd   = barBrushFor(D2D1::ColorF(0x64748B, 0.85f));
+            ComPtr<ID2D1SolidColorBrush> clrFg   = barBrushFor(D2D1::ColorF(0xFCA5A5, 1.0f));
             for (size_t i = 0; i < outlineBtns_.size(); ++i) {
                 const auto& b = outlineBtns_[i];
                 if (b.id != SubBtnId::WatermarkClear) continue;
@@ -4344,9 +4650,6 @@ void PresenterSession::drawOutlineBar(HDC dc) {
             }
             uiRt_->EndDraw();
             BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old);
-            DeleteObject(bmp);
-            DeleteDC(mem);
             return;
         }
 
@@ -4377,20 +4680,17 @@ void PresenterSession::drawOutlineBar(HDC dc) {
                 const float sr = r * 0.45f;
                 const D2D1_POINT_2F offs[4] = { {-off, -off}, {off, -off}, {off, off}, {-off, off} };
                 for (int k = 0; k < 4; ++k) {
-                    ComPtr<ID2D1SolidColorBrush> sb;
-                    uiRt_->CreateSolidColorBrush(colorFromRGB(seg[k]), &sb);
+                    ComPtr<ID2D1SolidColorBrush> sb = barBrushFor(colorFromRGB(seg[k]));
                     uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + offs[k].x, cy + offs[k].y), sr, sr), sb.Get());
                 }
-                ComPtr<ID2D1SolidColorBrush> mb;
-                uiRt_->CreateSolidColorBrush(colorFromRGB(curOutCol), &mb);
+                ComPtr<ID2D1SolidColorBrush> mb = barBrushFor(colorFromRGB(curOutCol));
                 uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.48f, r * 0.48f), mb.Get());
                 bool customSel = !inOutPal(curOutCol);
                 uiRt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r + 1.2f * dpi_, r + 1.2f * dpi_),
                                    customSel ? ringBr.Get() : dotBr.Get(),
                                    customSel ? (1.9f * dpi_) : (1.0f * dpi_));
             } else {
-                ComPtr<ID2D1SolidColorBrush> cb;
-                uiRt_->CreateSolidColorBrush(colorFromRGB(b.rgb), &cb);
+                ComPtr<ID2D1SolidColorBrush> cb = barBrushFor(colorFromRGB(b.rgb));
                 float r = 7.0f * dpi_;
                 uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), cb.Get());
                 if (curOutCol == b.rgb) {
@@ -4410,10 +4710,9 @@ void PresenterSession::drawOutlineBar(HDC dc) {
             float midY = (tr.top + tr.bottom) * 0.5f;
             float trR = (tr.bottom - tr.top) * 0.5f;
 
-            ComPtr<ID2D1SolidColorBrush> railBr, fillBr, thumbBr;
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x475569, 0.95f), &railBr);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x22C55E, 0.98f), &fillBr);
-            uiRt_->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &thumbBr);
+            ComPtr<ID2D1SolidColorBrush> railBr  = barBrushFor(D2D1::ColorF(0x475569, 0.95f));
+            ComPtr<ID2D1SolidColorBrush> fillBr  = barBrushFor(D2D1::ColorF(0x22C55E, 0.98f));
+            ComPtr<ID2D1SolidColorBrush> thumbBr = barBrushFor(D2D1::ColorF(0xF8FAFC, 1.0f));
 
             uiRt_->FillRoundedRectangle(D2D1::RoundedRect(tr, trR, trR), railBr.Get());
             D2D1_RECT_F filled = D2D1::RectF(tr.left, tr.top, std::max(tr.left + trR * 2.0f, thumbX), tr.bottom);
@@ -4422,8 +4721,7 @@ void PresenterSession::drawOutlineBar(HDC dc) {
             bool slActive = draggingOutlineSlider_ || hoverOutlineSlider_;
             float thumbR = slActive ? (7.2f * dpi_) : (6.2f * dpi_);
             if (slActive) {
-                ComPtr<ID2D1SolidColorBrush> haloBr;
-                uiRt_->CreateSolidColorBrush(D2D1::ColorF(0x22C55E, 0.30f), &haloBr);
+                ComPtr<ID2D1SolidColorBrush> haloBr = barBrushFor(D2D1::ColorF(0x22C55E, 0.30f));
                 uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, midY), thumbR + 3.0f * dpi_, thumbR + 3.0f * dpi_), haloBr.Get());
             }
             uiRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, midY), thumbR, thumbR), thumbBr.Get());
@@ -4440,9 +4738,6 @@ void PresenterSession::drawOutlineBar(HDC dc) {
     }
 
     BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
 }
 
 void PresenterSession::onMainButtonClick(int idx) {
@@ -5098,7 +5393,7 @@ void PresenterSession::pushLaserPoint(POINT screenPt) {
     if (!active_ || !showLaser_ || inModalDialog_) return;
     // 拖动工具条、悬停在工具条上、或在非穿透画布里拖拽标注时暂不叠加激光尾迹
     if (draggingBar_ || draggingSlider_ || draggingOutlineSlider_ || draggingWmAngle_ || draggingWmOpacity_ || isPointOnBars(screenPt)) return;
-    if (!clickThrough_ && (drawing_ || movingItem_ || resizingTextItem_ || textSelecting_ || textDraggingBox_ || textResizingBox_ || distEditing_ || wmEditing_ || angleWaitingSecondArm_ || angleDragHandle_ >= 0)) return;
+    if (!clickThrough_ && (drawing_ || movingItem_ || resizingTextItem_ || rotatingTextItem_ || resizingItem_ || textSelecting_ || textDraggingBox_ || textResizingBox_ || distEditing_ || wmEditing_ || angleWaitingSecondArm_ || angleDragHandle_ >= 0 || distDragHandle_ >= 0 || cornerDragIdx_ >= 0 || triAnchorIdx_ >= 0 || triSegIdx_ >= 0 || dragArrowHandle_ >= 0)) return;
 
     const ULONGLONG nowMs = GetTickCount64();
     const D2D1_POINT_2F pt{
@@ -5309,12 +5604,14 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (textEditing_) {
                 D2D1_RECT_F tb{}, outer{};
                 measureActiveTextBounds(tb, outer);
-                if (textResizingBox_ || std::hypot(lpPt.x - outer.right, lpPt.y - outer.bottom) <= 10.0f * dpi_) {
+                // 旋转编辑态：把鼠标世界点逆旋转回文字局部坐标系再命中框 / 缩放手柄
+                D2D1_POINT_2F q = activeTextLocalPoint(D2D1::Point2F(static_cast<float>(lpPt.x), static_cast<float>(lpPt.y)));
+                if (textResizingBox_ || std::hypot(q.x - outer.right, q.y - outer.bottom) <= 10.0f * dpi_) {
                     SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
                     return TRUE;
                 }
-                bool inTb = (lpPt.x >= tb.left && lpPt.x <= tb.right && lpPt.y >= tb.top && lpPt.y <= tb.bottom);
-                bool inOuter = (lpPt.x >= outer.left && lpPt.x <= outer.right && lpPt.y >= outer.top && lpPt.y <= outer.bottom);
+                bool inTb = (q.x >= tb.left && q.x <= tb.right && q.y >= tb.top && q.y <= tb.bottom);
+                bool inOuter = (q.x >= outer.left && q.x <= outer.right && q.y >= outer.top && q.y <= outer.bottom);
                 if (textDraggingBox_ || (inOuter && !inTb)) {
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                     return TRUE;
@@ -5325,18 +5622,103 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
                 items_[selectedItem_].tool == Tool::Angle) {
                 const auto& a = items_[selectedItem_];
-                for (D2D1_POINT_2F hp : { a.start, a.end, a.angleEnd }) {
+                const D2D1_POINT_2F arcH = angleArcHandlePos(a.start, a.end, a.angleEnd,
+                                                               a.angleRange, dpi_, a.angleArcR);
+                for (D2D1_POINT_2F hp : { a.start, a.end, a.angleEnd, arcH }) {
                     if (std::hypot(lpPt.x - hp.x, lpPt.y - hp.y) <= 10.0f * dpi_) {
                         SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
                     }
                 }
             }
+            // 测量：起终点两个端点手柄，命中给手型（无中间点、无整体缩放）
             if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
-                items_[selectedItem_].tool == Tool::Text) {
-                D2D1_RECT_F b = boundsOfItem(items_[selectedItem_]);
-                float pad = 4.0f * dpi_;
-                if (std::hypot(lpPt.x - (b.right + pad), lpPt.y - (b.bottom + pad)) <= 10.0f * dpi_) {
+                items_[selectedItem_].tool == Tool::Distance) {
+                const auto& a = items_[selectedItem_];
+                for (D2D1_POINT_2F hp : { a.start, a.end }) {
+                    if (std::hypot(lpPt.x - hp.x, lpPt.y - hp.y) <= 10.0f * dpi_) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
+            }
+            // 三角形：所有顶点 + 每段中点拖出柄（含闭合边），命中给手型
+            if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+                items_[selectedItem_].tool == Tool::Triangle) {
+                const auto& a = items_[selectedItem_];
+                const auto v = triangleVertices(a.start, a.end, a.pts);
+                for (const auto& hp : v)
+                    if (std::hypot(lpPt.x - hp.x, lpPt.y - hp.y) <= 10.0f * dpi_) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE;
+                    }
+                for (const auto& hp : polygonMidHandles(v))
+                    if (std::hypot(lpPt.x - hp.x, lpPt.y - hp.y) <= 10.0f * dpi_) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE;
+                    }
+            }
+            if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+                items_[selectedItem_].tool == Tool::Arrow) {
+                const auto& a = items_[selectedItem_];
+                const D2D1_POINT_2F m = arrowMidPoint(a.start, a.end, a.arrowMid, a.arrowKind);
+                for (D2D1_POINT_2F hp : { a.start, a.end, m }) {
+                    if (std::hypot(lpPt.x - hp.x, lpPt.y - hp.y) <= 10.0f * dpi_) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
+            }
+            // 直线：所有锚点 + 每段中点拖出柄，命中给手型（与按下判定同一套几何）
+            if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+                items_[selectedItem_].tool == Tool::Line) {
+                const auto& a = items_[selectedItem_];
+                const auto anchors = lineAnchorPoints(a.start, a.end, a.pts);
+                const auto handles = lineMidHandles(anchors, a.arrowKind == ArrowKind::Curved);
+                for (const auto& hp : anchors)
+                    if (std::hypot(lpPt.x - hp.x, lpPt.y - hp.y) <= 10.0f * dpi_) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE;
+                    }
+                for (const auto& hp : handles)
+                    if (std::hypot(lpPt.x - hp.x, lpPt.y - hp.y) <= 10.0f * dpi_) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE;
+                    }
+            }
+            if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+                isRotatableToolOrdinal(static_cast<int>(items_[selectedItem_].tool))) {
+                const auto& a = items_[selectedItem_];
+                const D2D1_RECT_F lr = rotatableLocalRect(a, 4.0f * dpi_,
+                                                          a.tool == Tool::Text, textSizeOf(a));
+                // 顶部旋转手柄：鼠标移上去给手型，与按下命中用同一套通用几何
+                D2D1_POINT_2F hp = rotateHandlePos(lr, a.textAngle, 18.0f * dpi_);
+                if (std::hypot(lpPt.x - hp.x, lpPt.y - hp.y) <= 10.0f * dpi_) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+                // 右下缩放手柄：旋转后角点（与按下命中一致，不再用 AABB 右下角）
+                D2D1_POINT_2F corner = rotatedCorner(lr, a.textAngle);
+                if (std::hypot(lpPt.x - corner.x, lpPt.y - corner.y) <= 10.0f * dpi_) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
+                    return TRUE;
+                }
+                // 方形：四角内部圆角柄，鼠标移上去给手型
+                if (a.tool == Tool::Rect) {
+                    for (const auto& hp2 : cornerHandlePositions(makeNormRectF(a.start, a.end),
+                                                                 24.0f * dpi_, a.textAngle)) {
+                        if (std::hypot(lpPt.x - hp2.x, lpPt.y - hp2.y) <= 10.0f * dpi_) {
+                            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                            return TRUE;
+                        }
+                    }
+                }
+            }
+            // 右下角整体缩放圆点：序号/放大镜/遮挡/画笔/角度 选中后命中给斜向缩放光标
+            // 矩形/椭圆（可旋转）已在上方用 rotatedCorner 处理，这里排除以免用 AABB 角点误命中
+            if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+                hasCornerResizeOrdinal(static_cast<int>(items_[selectedItem_].tool)) &&
+                !isRotatableToolOrdinal(static_cast<int>(items_[selectedItem_].tool))) {
+                const auto& sel = items_[selectedItem_];
+                D2D1_RECT_F bb = boundsOfItem(sel);
+                D2D1_POINT_2F hdl = cornerResizeHandlePos(bb, D2D1::Point2F(), 4.0f * dpi_);
+                if (std::hypot(lpPt.x - hdl.x, lpPt.y - hdl.y) <= 10.0f * dpi_) {
                     SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
                     return TRUE;
                 }
@@ -5412,7 +5794,9 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (textEditing_) {
             D2D1_RECT_F tb{}, outer{};
             measureActiveTextBounds(tb, outer);
-            if (pt.x >= tb.left && pt.x <= tb.right && pt.y >= tb.top && pt.y <= tb.bottom) {
+            // 框判定用局部点；hitTestActiveTextPos 内部已自带逆旋转，仍传世界点
+            D2D1_POINT_2F q = activeTextLocalPoint(D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y)));
+            if (q.x >= tb.left && q.x <= tb.right && q.y >= tb.top && q.y <= tb.bottom) {
                 size_t pos = hitTestActiveTextPos(pt);
                 size_t l0 = textBuf_.rfind(L'\n', pos > 0 ? pos - 1 : 0);
                 size_t start = (l0 == std::wstring::npos || pos == 0) ? 0 : (l0 + 1);
@@ -5508,15 +5892,17 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (textEditing_) {
             D2D1_RECT_F tb{}, outer{};
             measureActiveTextBounds(tb, outer);
-            if (std::hypot(pt.x - outer.right, pt.y - outer.bottom) <= 10.0f * dpi_) {
+            // 框 / 手柄判定用局部点；hitTestActiveTextPos 内部已自带逆旋转，仍传世界点
+            D2D1_POINT_2F q = activeTextLocalPoint(D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y)));
+            if (std::hypot(q.x - outer.right, q.y - outer.bottom) <= 10.0f * dpi_) {
                 textResizingBox_ = true;
                 resizeStartFontSize_ = activeFontSize_;
                 resizeStartBaseH_ = std::max(16.0f * dpi_, outer.bottom - textPos_.y);
                 SetCapture(hwnd);
                 return 0;
             }
-            bool inTb = (pt.x >= tb.left && pt.x <= tb.right && pt.y >= tb.top && pt.y <= tb.bottom);
-            bool inOuter = (pt.x >= outer.left && pt.x <= outer.right && pt.y >= outer.top && pt.y <= outer.bottom);
+            bool inTb = (q.x >= tb.left && q.x <= tb.right && q.y >= tb.top && q.y <= tb.bottom);
+            bool inOuter = (q.x >= outer.left && q.x <= outer.right && q.y >= outer.top && q.y <= outer.bottom);
             if (inTb) {
                 size_t pos = hitTestActiveTextPos(pt);
                 textCaret_ = pos;
@@ -5580,15 +5966,155 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
 
-        // 检测是否点中已选中角度图元的 3 个圆点端点手柄（直接拖拽微调顶点/任意一边）
+        // 检测是否点中已选中角度图元的 3 个端点手柄 + 弧中点半径手柄（端点优先）
         if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
             items_[selectedItem_].tool == Tool::Angle) {
             const auto& a = items_[selectedItem_];
-            D2D1_POINT_2F pts[3] = { a.start, a.end, a.angleEnd };
-            for (int k = 0; k < 3; ++k) {
+            D2D1_POINT_2F pts[4] = { a.start, a.end, a.angleEnd,
+                angleArcHandlePos(a.start, a.end, a.angleEnd, a.angleRange, dpi_, a.angleArcR) };
+            for (int k = 0; k < 4; ++k) {
                 if (std::hypot(pt.x - pts[k].x, pt.y - pts[k].y) <= 10.0f * dpi_) {
                     angleDragHandle_ = k;
                     itemDragUndoPushed_ = false;
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
+        }
+
+        // 测量：命中起/终端点手柄 → 拖动改距离（无中间点、无整体缩放）
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+            items_[selectedItem_].tool == Tool::Distance) {
+            const auto& a = items_[selectedItem_];
+            D2D1_POINT_2F pts[2] = { a.start, a.end };
+            for (int k = 0; k < 2; ++k) {
+                if (std::hypot(pt.x - pts[k].x, pt.y - pts[k].y) <= 10.0f * dpi_) {
+                    distDragHandle_ = k;
+                    itemDragUndoPushed_ = false;
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
+        }
+
+        // 三角形：命中已有顶点 → 拖动改位置；命中段中点柄 → 拖一次新增一个顶点（顶点优先）
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+            items_[selectedItem_].tool == Tool::Triangle) {
+            const auto& a = items_[selectedItem_];
+            const auto v = triangleVertices(a.start, a.end, a.pts);
+            for (size_t k = 0; k < v.size(); ++k) {
+                if (std::hypot(pt.x - v[k].x, pt.y - v[k].y) <= 10.0f * dpi_) {
+                    triAnchorIdx_ = static_cast<int>(k);
+                    triSegIdx_ = -1;
+                    itemDragUndoPushed_ = false;
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
+            const auto handles = polygonMidHandles(v);
+            for (size_t k = 0; k < handles.size(); ++k) {
+                if (std::hypot(pt.x - handles[k].x, pt.y - handles[k].y) <= 10.0f * dpi_) {
+                    triSegIdx_ = static_cast<int>(k);
+                    triAnchorIdx_ = -1;
+                    triSegPendingAdd_ = true;
+                    itemDragUndoPushed_ = false;
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
+        }
+
+        // 直线：命中已有锚点 → 拖动改位置；命中段中点柄 → 拖一次新增一个锚点（锚点优先）
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+            items_[selectedItem_].tool == Tool::Line) {
+            const auto& a = items_[selectedItem_];
+            const auto anchors = lineAnchorPoints(a.start, a.end, a.pts);
+            for (size_t k = 0; k < anchors.size(); ++k) {
+                if (std::hypot(pt.x - anchors[k].x, pt.y - anchors[k].y) <= 10.0f * dpi_) {
+                    lineAnchorIdx_ = static_cast<int>(k);
+                    lineSegIdx_ = -1;
+                    dragArrowHandle_ = -1;
+                    itemDragUndoPushed_ = false;
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
+            const auto handles = lineMidHandles(anchors, a.arrowKind == ArrowKind::Curved);
+            for (size_t k = 0; k < handles.size(); ++k) {
+                if (std::hypot(pt.x - handles[k].x, pt.y - handles[k].y) <= 10.0f * dpi_) {
+                    lineSegIdx_ = static_cast<int>(k);
+                    lineAnchorIdx_ = -1;
+                    lineSegPendingAdd_ = true;
+                    dragArrowHandle_ = -1;
+                    itemDragUndoPushed_ = false;
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
+        }
+
+        // 检测是否点中已选中箭头图元的头 / 中 / 尾三个控制点
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+            items_[selectedItem_].tool == Tool::Arrow) {
+            const auto& a = items_[selectedItem_];
+            const D2D1_POINT_2F m = arrowMidPoint(a.start, a.end, a.arrowMid, a.arrowKind);
+            int hit = -1;
+            if (std::hypot(pt.x - a.end.x, pt.y - a.end.y) <= 10.0f * dpi_) hit = 0;
+            else if (std::hypot(pt.x - a.start.x, pt.y - a.start.y) <= 10.0f * dpi_) hit = 1;
+            else if (std::hypot(pt.x - m.x, pt.y - m.y) <= 10.0f * dpi_) hit = 2;
+            if (hit >= 0) {
+                dragArrowHandle_ = hit;
+                itemDragUndoPushed_ = false;
+                SetCapture(hwnd);
+                return 0;
+            }
+        }
+
+        // 可旋转标注（文字 / 矩形 / 椭圆）的选中手柄：四角圆角柄 > 顶部旋转手柄 > 右下缩放手柄
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+            isRotatableToolOrdinal(static_cast<int>(items_[selectedItem_].tool))) {
+            const auto& a = items_[selectedItem_];
+            const D2D1_RECT_F lr = rotatableLocalRect(a, 4.0f * dpi_,
+                                                      a.tool == Tool::Text, textSizeOf(a));
+            const D2D1_POINT_2F c = rectCenterF(lr);
+            const D2D1_RECT_F baseRc = (a.tool == Tool::Text) ? lr : makeNormRectF(a.start, a.end);
+            // 方形：四角内部控制点（优先，避免与右下缩放圆点抢命中）
+            if (a.tool == Tool::Rect) {
+                const auto handles = cornerHandlePositions(baseRc, 24.0f * dpi_, a.textAngle);
+                for (int k = 0; k < 4; ++k) {
+                    if (std::hypot(pt.x - handles[k].x, pt.y - handles[k].y) <= 10.0f * dpi_) {
+                        cornerDragIdx_ = k;
+                        cornerDragShift_ = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                        cornerDragStartR_ = a.cornerRadii;
+                        cornerDragStartProj_ = cornerRadiusProjection(
+                            baseRc, k,
+                            toLocalPoint(D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y)),
+                                         rectCenterF(baseRc), a.textAngle));
+                        itemDragUndoPushed_ = false;
+                        SetCapture(hwnd);
+                        return 0;
+                    }
+                }
+            }
+            // 顶部旋转手柄（拖拽绕局部矩形中心旋转）
+            D2D1_POINT_2F hp = rotateHandlePos(lr, a.textAngle, 18.0f * dpi_);
+            if (std::hypot(pt.x - hp.x, pt.y - hp.y) <= 10.0f * dpi_) {
+                rotateLastPointer_ = static_cast<float>(std::atan2(pt.y - c.y, pt.x - c.x) * 180.0 / 3.14159265358979323846);
+                itemDragUndoPushed_ = false;
+                rotatingTextItem_ = true;
+                SetCapture(hwnd);
+                return 0;
+            }
+            // 矩形 / 椭圆：旋转后的右下角 → 几何整体缩放（文字走下面的字号缩放专用分支）
+            if (a.tool != Tool::Text) {
+                D2D1_POINT_2F corner = rotatedCorner(lr, a.textAngle);
+                if (std::hypot(pt.x - corner.x, pt.y - corner.y) <= 10.0f * dpi_) {
+                    resizeItemSnapshot_ = a;
+                    resizeItemCenter_ = rectCenterF(baseRc);
+                    resizeItemBaseDist_ = std::max(1.0f, std::hypot(corner.x - resizeItemCenter_.x,
+                                                                     corner.y - resizeItemCenter_.y));
+                    itemDragUndoPushed_ = false;
+                    resizingItem_ = true;
                     SetCapture(hwnd);
                     return 0;
                 }
@@ -5599,13 +6125,37 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
             items_[selectedItem_].tool == Tool::Text) {
             const auto& a = items_[selectedItem_];
-            D2D1_RECT_F b = boundsOfItem(a);
+            auto sz = textSizeOf(a);
             float pad = 4.0f * dpi_;
-            if (std::hypot(pt.x - (b.right + pad), pt.y - (b.bottom + pad)) <= 10.0f * dpi_) {
+            D2D1_RECT_F lr = D2D1::RectF(a.start.x - pad, a.start.y - pad,
+                                         a.start.x + sz.width + pad, a.start.y + sz.height + pad);
+            D2D1_POINT_2F c{ (lr.left + lr.right) * 0.5f, (lr.top + lr.bottom) * 0.5f };
+            D2D1_POINT_2F corner = rotateAroundPoint(D2D1::Point2F(lr.right, lr.bottom), c, a.textAngle);
+            if (std::hypot(pt.x - corner.x, pt.y - corner.y) <= 10.0f * dpi_) {
                 resizeStartFontSize_ = a.fontSize;
-                resizeStartBaseH_ = std::max(16.0f * dpi_, (b.bottom + pad) - a.start.y);
+                resizeStartBaseH_ = std::max(16.0f * dpi_, lr.bottom - a.start.y);
                 itemDragUndoPushed_ = false;
                 resizingTextItem_ = true;
+                SetCapture(hwnd);
+                return 0;
+            }
+        }
+
+        // 右下角整体缩放圆点：按下存快照 + 固定中心 + 初始距，拖拽时按累计 factor 从快照重算
+        // 矩形/椭圆（可旋转）已在上方用 rotatedCorner 命中，这里排除以免重复命中
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+            hasCornerResizeOrdinal(static_cast<int>(items_[selectedItem_].tool)) &&
+            !isRotatableToolOrdinal(static_cast<int>(items_[selectedItem_].tool))) {
+            const auto& sel = items_[selectedItem_];
+            D2D1_RECT_F bb = boundsOfItem(sel);
+            D2D1_POINT_2F c = rectCenterF(bb);
+            D2D1_POINT_2F hdl = cornerResizeHandlePos(bb, D2D1::Point2F(), 4.0f * dpi_);
+            if (std::hypot(pt.x - hdl.x, pt.y - hdl.y) <= 10.0f * dpi_) {
+                resizeItemSnapshot_ = sel;
+                resizeItemCenter_ = c;
+                resizeItemBaseDist_ = std::max(1.0f, std::hypot(hdl.x - c.x, hdl.y - c.y));
+                itemDragUndoPushed_ = false;
+                resizingItem_ = true;
                 SetCapture(hwnd);
                 return 0;
             }
@@ -5654,7 +6204,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             PresItem st;
             st.tool = Tool::Step;
             st.colorRgb = activeColor_;
-            st.width = activeStrokeW_;
+            st.width = strokeWFor(tool_);
             st.stepNumber = nextStepNumber();
             st.start = D2D1::Point2F((float)pt.x, (float)pt.y);
             st.end = st.start;
@@ -5677,7 +6227,8 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             draftItem_ = PresItem{};
             draftItem_.tool = tool_;
             draftItem_.colorRgb = activeColor_;
-            draftItem_.width = activeStrokeW_;
+            draftItem_.width = strokeWFor(tool_);
+            draftItem_.maskStrength = std::min(strokeWFor(tool_), kMaxMaskStrength);
             draftItem_.zoom = activeZoom_;
             draftItem_.magnifierRect = magnifierRectMode_;
             draftItem_.distUnit = activeDistUnit_;
@@ -5709,7 +6260,9 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         cursorLocal_ = pt;
         if (textResizingBox_ && textEditing_) {
-            float curH = std::max(12.0f * dpi_, static_cast<float>(pt.y) - textPos_.y);
+            // 缩放按文字局部坐标的垂直距离算，旋转态下先逆旋转鼠标点
+            D2D1_POINT_2F localPt = activeTextLocalPoint(D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y)));
+            float curH = std::max(12.0f * dpi_, localPt.y - textPos_.y);
             float nextFs = std::round(std::clamp(resizeStartFontSize_ * (curH / resizeStartBaseH_), 12.0f, 120.0f));
             if (std::fabs(nextFs - activeFontSize_) >= 0.5f) {
                 activeFontSize_ = nextFs;
@@ -5745,7 +6298,12 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             float ex = static_cast<float>(pt.x);
             float ey = static_cast<float>(pt.y);
-            if ((GetKeyState(VK_SHIFT) & 0x8000) && (angleDragHandle_ == 1 || angleDragHandle_ == 2)) {
+            if (angleDragHandle_ == 3) {
+                // 弧中点半径拖柄：只改弧半径，不动两条边与角度数值；上限为较短边，弧端点不得越界
+                const float maxR = angleArcMaxRadius(a.start, a.end, a.angleEnd);
+                a.angleArcR = std::clamp(std::hypot(ex - a.start.x, ey - a.start.y),
+                                         std::min(12.0f, maxR), maxR);
+            } else if ((GetKeyState(VK_SHIFT) & 0x8000) && (angleDragHandle_ == 1 || angleDragHandle_ == 2)) {
                 float ddx = ex - a.start.x;
                 float ddy = ey - a.start.y;
                 float len = std::hypot(ddx, ddy);
@@ -5761,6 +6319,46 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (angleDragHandle_ == 0) a.start = D2D1::Point2F(ex, ey);
             else if (angleDragHandle_ == 1) a.end = D2D1::Point2F(ex, ey);
             else if (angleDragHandle_ == 2) a.angleEnd = D2D1::Point2F(ex, ey);
+            dirty_ = true;
+            renderCanvas();
+            return 0;
+        }
+        if (distDragHandle_ >= 0 && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+            items_[selectedItem_].tool == Tool::Distance) {
+            auto& a = items_[selectedItem_];
+            if (!itemDragUndoPushed_) {
+                pushUndo();
+                itemDragUndoPushed_ = true;
+            }
+            const D2D1_POINT_2F cur = D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y));
+            if (distDragHandle_ == 0) a.start = cur;
+            else a.end = cur;
+            dirty_ = true;
+            renderCanvas();
+            return 0;
+        }
+        if ((triAnchorIdx_ >= 0 || triSegIdx_ >= 0) && selectedItem_ >= 0 &&
+            selectedItem_ < static_cast<int>(items_.size()) &&
+            items_[selectedItem_].tool == Tool::Triangle) {
+            auto& a = items_[selectedItem_];
+            if (!itemDragUndoPushed_) {
+                pushUndo();
+                itemDragUndoPushed_ = true;
+            }
+            const D2D1_POINT_2F cur = D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y));
+            // 首次操作先把派生 3 顶点固化进 pts，之后形状完全由顶点序列决定
+            if (a.pts.empty()) a.pts = triangleVertices(a.start, a.end, a.pts);
+            if (triSegIdx_ >= 0) {
+                if (triSegPendingAdd_) {
+                    a.pts.insert(a.pts.begin() + triSegIdx_ + 1, cur);
+                    triSegPendingAdd_ = false;
+                    triAnchorIdx_ = triSegIdx_ + 1; // 后续持续更新这个新顶点
+                } else if (triAnchorIdx_ >= 0 && triAnchorIdx_ < static_cast<int>(a.pts.size())) {
+                    a.pts[triAnchorIdx_] = cur;
+                }
+            } else if (triAnchorIdx_ >= 0 && triAnchorIdx_ < static_cast<int>(a.pts.size())) {
+                a.pts[triAnchorIdx_] = cur;
+            }
             dirty_ = true;
             renderCanvas();
             return 0;
@@ -5805,6 +6403,70 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             renderCanvas();
             return 0;
         }
+        if ((lineAnchorIdx_ >= 0 || lineSegIdx_ >= 0) &&
+            selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+            items_[selectedItem_].tool == Tool::Line) {
+            auto& a = items_[selectedItem_];
+            if (!itemDragUndoPushed_) { pushUndo(); itemDragUndoPushed_ = true; }
+            const D2D1_POINT_2F cur = D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y));
+            const bool fine = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (lineSegIdx_ >= 0) {
+                // 首次移动把新锚点插到该段中间，之后持续更新它 → 一段变两段，锚点 +1
+                if (lineSegPendingAdd_) {
+                    a.pts.insert(a.pts.begin() + lineSegIdx_, cur);
+                    lineSegPendingAdd_ = false;
+                } else {
+                    a.pts[lineSegIdx_] = cur;
+                }
+                a.arrowKind = fine ? ArrowKind::Curved : ArrowKind::Elbow;
+            } else {
+                // 锚点索引：0=起点、末位=终点，中间是 a.pts[k-1]
+                if (lineAnchorIdx_ == 0) a.start = cur;
+                else if (lineAnchorIdx_ == static_cast<int>(a.pts.size()) + 1) a.end = cur;
+                else a.pts[lineAnchorIdx_ - 1] = cur;
+            }
+            dirty_ = true;
+            renderCanvas();
+            return 0;
+        }
+        if (dragArrowHandle_ >= 0 && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+            items_[selectedItem_].tool == Tool::Arrow) {
+            auto& a = items_[selectedItem_];
+            if (!itemDragUndoPushed_) { pushUndo(); itemDragUndoPushed_ = true; }
+            const D2D1_POINT_2F cur = D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y));
+            const bool fine = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (dragArrowHandle_ == 2) {
+                // 拖中间点：不按 Shift 成折线、按 Shift 成曲线（曲线始终经过中间点）
+                a.arrowMid = cur;
+                a.arrowKind = fine ? ArrowKind::Curved : ArrowKind::Elbow;
+            } else {
+                // 头/尾端点：另一端与中间点都不动，只把当前端点跟到鼠标；2.B 取消 Shift 15° 吸附，全程自由角度不卡顿
+                if (dragArrowHandle_ == 0) a.end = cur;
+                else a.start = cur;
+            }
+            dirty_ = true;
+            renderCanvas();
+            return 0;
+        }
+        if (rotatingTextItem_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size())) {
+            auto& a = items_[selectedItem_];
+            if (isRotatableToolOrdinal(static_cast<int>(a.tool))) {
+                const D2D1_RECT_F lr = rotatableLocalRect(a, 4.0f * dpi_,
+                                                          a.tool == Tool::Text, textSizeOf(a));
+                D2D1_POINT_2F c = rectCenterF(lr);
+                float pointer = static_cast<float>(std::atan2(pt.y - c.y, pt.x - c.x) * 180.0 / 3.14159265358979323846);
+                float delta = pointer - rotateLastPointer_;
+                if (delta > 180.0f) delta -= 360.0f;
+                if (delta < -180.0f) delta += 360.0f;
+                if (!itemDragUndoPushed_) { pushUndo(); itemDragUndoPushed_ = true; }
+                // Shift 不再是 15° 吸附：改为 ×0.1 精细微调，指针极角保持连续，避免临界抖动
+                a.textAngle += rotationStep(delta, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                rotateLastPointer_ = pointer;
+                dirty_ = true;
+                renderCanvas();
+            }
+            return 0;
+        }
         if (resizingTextItem_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size())) {
             auto& a = items_[selectedItem_];
             if (a.tool == Tool::Text) {
@@ -5821,6 +6483,50 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             return 0;
         }
+        if (cornerDragIdx_ >= 0 && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
+            items_[selectedItem_].tool == Tool::Rect) {
+            // 方形四角圆角柄：鼠标逆旋转回局部后按角平分线投影增量改半径（按下不动不跳变）
+            auto& a = items_[selectedItem_];
+            if (!itemDragUndoPushed_) { pushUndo(); itemDragUndoPushed_ = true; }
+            const D2D1_RECT_F rc = makeNormRectF(a.start, a.end);
+            const D2D1_POINT_2F localPt = toLocalPoint(
+                D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y)),
+                rectCenterF(rc), a.textAngle);
+            const float delta = cornerRadiusProjection(rc, cornerDragIdx_, localPt) - cornerDragStartProj_;
+            const float lim = cornerRadiusLimit(rc);
+            if (cornerDragShift_) {
+                for (int k = 0; k < 4; ++k)
+                    a.cornerRadii[k] = std::clamp(cornerDragStartR_[k] + delta, 0.0f, lim);
+            } else {
+                a.cornerRadii[cornerDragIdx_] = std::clamp(
+                    cornerDragStartR_[cornerDragIdx_] + delta, 0.0f, lim);
+            }
+            dirty_ = true;
+            renderCanvas();
+            return 0;
+        }
+        if (resizingItem_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size())) {
+            // 右下角圆点整体缩放：按累计 factor 每帧从按下时快照重算，中心固定不动，杜绝累积误差
+            if (!itemDragUndoPushed_) { pushUndo(); itemDragUndoPushed_ = true; }
+            const float d = std::hypot(static_cast<float>(pt.x) - resizeItemCenter_.x,
+                                       static_cast<float>(pt.y) - resizeItemCenter_.y);
+            const float rawFactor = d / resizeItemBaseDist_;
+            const float factor = std::clamp(rawFactor, 0.15f, 6.0f); // 几何缩放仍 6 倍封顶
+            auto& a = items_[selectedItem_];
+            a = resizeItemSnapshot_;
+            const bool isAngle = (a.tool == Tool::Angle);
+            scaleItemGeometry(resizeItemCenter_, factor, a.start, a.end, a.pts,
+                              isAngle ? &a.angleEnd : nullptr,
+                              isAngle ? &a.angleArcR : nullptr,
+                              (a.tool == Tool::Rect) ? &a.cornerRadii : nullptr);
+            // 序号圆圈半径由 width 派生；宽度用未截断的比值，一次拖动即可到上限（几何仍 6 倍）
+            if (a.tool == Tool::Step)
+                a.width = scaleClamped(resizeItemSnapshot_.width, rawFactor, 1.0f, 40.0f);
+            if (subBarHwnd_) InvalidateRect(subBarHwnd_, nullptr, FALSE);
+            dirty_ = true;
+            renderCanvas();
+            return 0;
+        }
         if (pendingSelect_) {
             float moved = std::hypot(static_cast<float>(pt.x - pendingPressPt_.x),
                                      static_cast<float>(pt.y - pendingPressPt_.y));
@@ -5831,6 +6537,8 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     if (pendingSelectIdx_ >= 0 && pendingSelectIdx_ < static_cast<int>(items_.size())) {
                         selectedItem_ = pendingSelectIdx_;
                         hoverItem_ = selectedItem_;
+                        adoptSelectedTool(items_[selectedItem_].tool, tool_,
+                                          lastShapeTool_, lastBrushTool_, lastMaskTool_);
                         if (items_[selectedItem_].tool == Tool::Magnifier ||
                             items_[selectedItem_].tool == Tool::Mosaic ||
                             items_[selectedItem_].tool == Tool::Blur ||
@@ -5844,6 +6552,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                         itemDragLast_ = pt;
                         movingItem_ = true;
                         layoutSubBar();
+                        if (barHwnd_) InvalidateRect(barHwnd_, nullptr, FALSE);
                         SendMessageW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
                         dirty_ = true;
                         renderCanvas();
@@ -5866,7 +6575,8 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     draftItem_ = PresItem{};
                     draftItem_.tool = tool_;
                     draftItem_.colorRgb = activeColor_;
-                    draftItem_.width = activeStrokeW_;
+                    draftItem_.width = strokeWFor(tool_);
+                    draftItem_.maskStrength = std::min(strokeWFor(tool_), kMaxMaskStrength);
                     draftItem_.zoom = activeZoom_;
             draftItem_.magnifierRect = magnifierRectMode_;
             draftItem_.distUnit = activeDistUnit_;
@@ -5975,7 +6685,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                         float side = std::max(std::abs(ddx), std::abs(ddy));
                         ex = draftItem_.start.x + (ddx >= 0 ? side : -side);
                         ey = draftItem_.start.y + (ddy >= 0 ? side : -side);
-                    } else if (tool_ == Tool::Line || tool_ == Tool::Arrow || tool_ == Tool::Distance ||
+                    } else if (tool_ == Tool::Line || tool_ == Tool::Distance ||
                                tool_ == Tool::Angle) {
                         float len = std::hypot(ddx, ddy);
                         if (len > 1.0f) {
@@ -5987,6 +6697,10 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     }
                 }
                 draftItem_.end = D2D1::Point2F(ex, ey);
+                // 箭头绘制时 Shift 判「尾部尖 Tapered」，不再锁定 45° 方向（1.A）
+                if (tool_ == Tool::Arrow) {
+                    draftItem_.arrowTapered = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                }
                 dirty_ = true;
                 if (tool_ == Tool::Mosaic || tool_ == Tool::Blur) {
                     ULONGLONG nowMs = GetTickCount64();
@@ -6038,8 +6752,54 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (GetCapture() == hwnd) ReleaseCapture();
             return 0;
         }
+        if (distDragHandle_ >= 0) {
+            distDragHandle_ = -1;
+            itemDragUndoPushed_ = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
+        if (cornerDragIdx_ >= 0) {
+            cornerDragIdx_ = -1;
+            itemDragUndoPushed_ = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
+        if (triAnchorIdx_ >= 0 || triSegIdx_ >= 0) {
+            triAnchorIdx_ = -1;
+            triSegIdx_ = -1;
+            triSegPendingAdd_ = false;
+            itemDragUndoPushed_ = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
+        if (dragArrowHandle_ >= 0) {
+            dragArrowHandle_ = -1;
+            itemDragUndoPushed_ = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
+        if (lineAnchorIdx_ >= 0 || lineSegIdx_ >= 0) {
+            lineAnchorIdx_ = -1;
+            lineSegIdx_ = -1;
+            lineSegPendingAdd_ = false;
+            itemDragUndoPushed_ = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
+        if (rotatingTextItem_) {
+            rotatingTextItem_ = false;
+            itemDragUndoPushed_ = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
         if (resizingTextItem_) {
             resizingTextItem_ = false;
+            itemDragUndoPushed_ = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
+        if (resizingItem_) {
+            resizingItem_ = false;
             itemDragUndoPushed_ = false;
             if (GetCapture() == hwnd) ReleaseCapture();
             return 0;
@@ -6050,7 +6810,10 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (pendingSelectIdx_ >= 0 && pendingSelectIdx_ < static_cast<int>(items_.size())) {
                 selectedItem_ = pendingSelectIdx_;
                 hoverItem_ = selectedItem_;
+                adoptSelectedTool(items_[selectedItem_].tool, tool_,
+                                  lastShapeTool_, lastBrushTool_, lastMaskTool_);
                 layoutSubBar();
+                if (barHwnd_) InvalidateRect(barHwnd_, nullptr, FALSE);
                 dirty_ = true;
                 renderCanvas();
                 SendMessageW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
@@ -6136,14 +6899,14 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
         if (tool_ == Tool::Spotlight) {
-            spotlightRadius_ = std::clamp(spotlightRadius_ + (delta > 0 ? 18.0f : -18.0f), 70.0f, 380.0f);
+            spotlightRadius_ = wheelScaleStep(spotlightRadius_, delta, 18.0f, 70.0f, 380.0f);
             dirty_ = true;
             renderCanvas();
             if (subBarHwnd_) InvalidateRect(subBarHwnd_, nullptr, FALSE);
             return 0;
         }
         if (!textEditing_ && selectedItem_ < 0 && tool_ == Tool::Watermark) {
-            activeWmFontSize_ = std::clamp(activeWmFontSize_ + (delta > 0 ? 2.0f : -2.0f), 12.0f, 96.0f);
+            activeWmFontSize_ = wheelScaleStep(activeWmFontSize_, delta, 2.0f, kMinFontSize, kMaxFontSize);
             syncWatermarkToItems(true);
             dirty_ = true;
             renderCanvas();
@@ -6154,8 +6917,8 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                                items_[selectedItem_].tool == Tool::Magnifier);
         if (tool_ == Tool::Magnifier || selIsMag) {
             float curZ = selIsMag ? items_[selectedItem_].zoom : activeZoom_;
-            float nextZ = std::clamp(std::round((curZ + (delta > 0 ? 0.2f : -0.2f)) * 10.0f) * 0.1f, 1.5f, 4.0f);
-            activeZoom_ = nextZ;
+            float nextZ = std::clamp(std::round((curZ + (delta > 0 ? 0.2f : -0.2f)) * 10.0f) * 0.1f, kMinZoom, kMaxZoom);
+            if (!selIsMag) activeZoom_ = nextZ;
             if (selIsMag) {
                 pushUndo();
                 items_[selectedItem_].zoom = nextZ;
@@ -6169,13 +6932,54 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                                 items_[selectedItem_].tool == Tool::Text);
         if (tool_ == Tool::Text || textEditing_ || selIsText) {
             float curFs = selIsText ? items_[selectedItem_].fontSize : activeFontSize_;
-            float nextFs = std::clamp(curFs + (delta > 0 ? 2.0f : -2.0f), 12.0f, 120.0f);
-            activeFontSize_ = nextFs;
+            float nextFs = wheelScaleStep(curFs, delta, 2.0f, kMinFontSize, kMaxFontSize);
+            if (!selIsText) activeFontSize_ = nextFs;
             if (selIsText) {
                 pushUndo();
                 items_[selectedItem_].fontSize = nextFs;
             }
             if (textEditing_) updateImePos();
+            dirty_ = true;
+            renderCanvas();
+            if (subBarHwnd_) InvalidateRect(subBarHwnd_, nullptr, FALSE);
+            return 0;
+        }
+        // 滚轮 = 操作工具条滑动条；选中优先，未选中调默认值。放大镜滚轮在上面已单独处理（只改内部倍率，3.C）。
+        // 遮挡强度与大小已拆成两个字段：马赛克/模糊只改强度并重烘焙，笔刷直径与几何不动；
+        // 智能橡皮擦没有强度参数，滚轮不反应；其余工具仍改 width（线宽/画笔粗细）。
+        const auto isStrokeTool = [](Tool t) {
+            return t == Tool::Arrow || t == Tool::Line || t == Tool::Step ||
+                   t == Tool::Mosaic || t == Tool::Blur || t == Tool::SmartErase ||
+                   t == Tool::Pen || t == Tool::Highlighter ||
+                   t == Tool::Angle || t == Tool::Distance || t == Tool::Triangle ||
+                   t == Tool::Rect || t == Tool::Ellipse;
+        };
+        const bool hasSelItem = (!textEditing_ && selectedItem_ >= 0 &&
+                                selectedItem_ < static_cast<int>(items_.size()));
+        const auto selTool = hasSelItem ? items_[selectedItem_].tool : tool_;
+        if (hasSelItem && selTool == Tool::SmartErase) return 0;
+        if (hasSelItem && (selTool == Tool::Mosaic || selTool == Tool::Blur)) {
+            const float nextS = wheelScaleStep(items_[selectedItem_].maskStrength, delta, 1.0f, 1.0f, kMaxMaskStrength);
+            pushUndo();
+            items_[selectedItem_].maskStrength = nextS;
+            ensureDesktopSnap();
+            buildMaskPatch(items_[selectedItem_]);
+            dirty_ = true;
+            renderCanvas();
+            if (subBarHwnd_) InvalidateRect(subBarHwnd_, nullptr, FALSE);
+            return 0;
+        }
+        const bool selIsStroke = hasSelItem && isStrokeTool(selTool);
+        if (selIsStroke || (!hasSelItem && isStrokeTool(tool_))) {
+            const float curW = selIsStroke ? items_[selectedItem_].width : strokeWFor(tool_);
+            const bool maskTool = (selTool == Tool::Mosaic || selTool == Tool::Blur || selTool == Tool::SmartErase);
+            const float nextW = wheelScaleStep(curW, delta, 1.0f, 1.0f,
+                                              maskTool ? kMaxMaskStrength : 40.0f);
+            if (!selIsStroke) strokeWFor(tool_) = nextW;
+            if (selIsStroke) {
+                pushUndo();
+                items_[selectedItem_].width = nextW;
+            }
             dirty_ = true;
             renderCanvas();
             if (subBarHwnd_) InvalidateRect(subBarHwnd_, nullptr, FALSE);

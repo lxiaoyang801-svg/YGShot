@@ -32,6 +32,48 @@ struct TranslatePanelPayload {
 };
 constexpr UINT_PTR kTimerCaret = 1;
 constexpr UINT_PTR kTimerHoverAnim = 2;
+constexpr UINT_PTR kTimerRepaint = 4;
+// 参考 snow-shot screenshotsmartselectiontransition：Soft 档 101ms、Fast 档 67ms，
+// 默认用 Soft；时间驱动 ease-out，落位容差 0.4px
+constexpr int   kHoverAnimMs = 101;
+constexpr float kHoverSnapTolerance = 0.4f;
+constexpr ULONGLONG kRepaintMinIntervalMs = 16;
+
+inline bool rectEq1px(const RECT& a, const RECT& b) {
+    return std::abs(a.left - b.left) <= 1 && std::abs(a.top - b.top) <= 1 &&
+           std::abs(a.right - b.right) <= 1 && std::abs(a.bottom - b.bottom) <= 1;
+}
+
+// 选中已有图元时，把当前工具与「记住的子工具」同步到该图元类型：
+// 工具条图标、二级工具条、点空白处新建的默认行为三者都对应选中图元。
+inline void adoptSelectedTool(ToolType t, ToolType& active,
+                              ToolType& lastShape, ToolType& lastBrush, ToolType& lastMask) {
+    active = t;
+    if (t == ToolType::Rect || t == ToolType::Ellipse || t == ToolType::Triangle ||
+        t == ToolType::Line || t == ToolType::Arrow || t == ToolType::Distance ||
+        t == ToolType::Angle) lastShape = t;
+    else if (t == ToolType::Pen || t == ToolType::Highlighter) lastBrush = t;
+    else if (t == ToolType::Mosaic || t == ToolType::Blur || t == ToolType::SmartErase) lastMask = t;
+}
+
+// 可旋转标注（文字 / 矩形 / 椭圆）的局部手柄矩形：文字取文本实际尺寸，形状取起终点外接框，再统一外扩 pad
+inline D2D1_RECT_F rotatableLocalRect(const Annotation& a, float pad) {
+    if (a.type == ToolType::Text) {
+        const auto sz = AnnotationDocument::textBoundsFor(a.text, a.fontSize, a.bold, a.italic, a.fontFamily);
+        return D2D1::RectF(a.start.x - pad, a.start.y - pad,
+                           a.start.x + sz.width + pad, a.start.y + sz.height + pad);
+    }
+    return expandRectF(makeNormRectF(a.start, a.end), pad);
+}
+
+// 两条层级链是否完全相同（≤1px），用于判断"保留用户手选层级"还是"回最细一级"
+inline bool chainsEqual1px(const std::vector<RECT>& a, const std::vector<RECT>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!rectEq1px(a[i], b[i])) return false;
+    }
+    return true;
+}
 constexpr wchar_t kOverlayClass[] = L"YGShot_OverlayWindow";
 constexpr uint32_t kPalette[7] = {
     0xEF4444, // 红
@@ -43,11 +85,9 @@ constexpr uint32_t kPalette[7] = {
     0x111827, // 黑
 };
 constexpr float kMinStrokeW      = 1.0f;
-constexpr float kMaxStrokeW      = 20.0f;
-constexpr float kMinZoom         = 1.5f;
-constexpr float kMaxZoom         = 4.0f;
-constexpr float kMinFontSize     = 12.0f;
-constexpr float kMaxFontSize     = 120.0f;
+constexpr float kMaxStrokeW      = 40.0f;
+constexpr float kMaxMaskStrength = 20.0f; // 遮挡强度绘制端 w≈20 饱和，滑块/滚轮上限封到 20
+// 字号 range 与放大镜倍率 range 统一放 annotation.h（截图侧与画布侧共用）
 constexpr float kMinOutlineW     = 1.0f;
 constexpr float kMaxOutlineW     = 12.0f;
 constexpr uint32_t kOutlinePalette[7] = {
@@ -95,7 +135,8 @@ bool OverlayWindow::start(HINSTANCE hInst, HWND ownerMsgHwnd, OverlayCallbacks c
         if (cb_.onNotify) cb_.onNotify(kAppName, tr(StrId::ErrCaptureScreen));
         return false;
     }
-    windows_ = enumerateTopWindows(virtualBounds_);
+    // 只排除自己的遮罩窗口：设置窗口/预览窗口这类正常窗口必须能被框住
+    windows_ = enumerateTopWindows(virtualBounds_, { hwnd_ });
 
     // 重置会话状态
     hasSelection_ = false;
@@ -112,10 +153,12 @@ bool OverlayWindow::start(HINSTANCE hInst, HWND ownerMsgHwnd, OverlayCallbacks c
     hasHoverWin_ = false;
     hoverChain_.clear();
     hoverChainIdx_ = 0;
-    smartQuerySeq_ = 0;
-    hoverLevelManual_ = false;
     animHoverRect_ = {};
+    animFromRect_ = {};
+    animStartTick_ = 0;
     hasAnimHover_ = false;
+    lastRepaintTick_ = 0;
+    repaintPending_ = false;
     dragMode_ = DragMode::None;
     resizeHandle_ = -1;
     doc_.clear();
@@ -229,7 +272,7 @@ bool OverlayWindow::start(HINSTANCE hInst, HWND ownerMsgHwnd, OverlayCallbacks c
     // 按设置决定是否启动后台三层智能选区会话（默认关闭，仅走轻量顶层窗口吸附）
     smartSelectEnabled_ = getActiveAppSettings().smartSelection;
     if (smartSelectEnabled_) {
-        smartSelector_.beginSession(virtualBounds_, &screenImg_, windows_, hwnd_, WM_SMART_HIT);
+        smartSelector_.beginSession(virtualBounds_, windows_, hwnd_, WM_SMART_HIT);
     }
 
     POINT cursor{};
@@ -261,6 +304,11 @@ void OverlayWindow::close() {
     commitWmTextEdit(false);
     angleWaitingSecondArm_ = false;
     angleDragHandle_ = -1;
+    distDragHandle_ = -1;
+    cornerDragIdx_ = -1;
+    triAnchorIdx_ = -1;
+    triSegIdx_ = -1;
+    triSegPendingAdd_ = false;
     hasDraft_ = false;
     // 保留 hwnd_ 与轻量 ID2D1HwndRenderTarget 以实现下次秒开，仅释放大图位图与会话内存
     screenBmp_.Reset();
@@ -268,6 +316,8 @@ void OverlayWindow::close() {
         if (GetCapture() == hwnd_) ReleaseCapture();
         KillTimer(hwnd_, kTimerCaret);
         KillTimer(hwnd_, kTimerHoverAnim);
+        KillTimer(hwnd_, kTimerRepaint);
+        repaintPending_ = false;
         if (savedImc_) {
             ImmAssociateContext(hwnd_, savedImc_);
             savedImc_ = nullptr;
@@ -392,6 +442,7 @@ bool OverlayWindow::ensureRenderTarget() {
 
         if (FAILED(gfx().d2d->CreateHwndRenderTarget(rtProps, hwndProps, &rt_))) return false;
         rt_->SetDpi(96.0f, 96.0f); // 1:1 物理像素坐标，根治多屏混合 DPI 偏移
+        brushCache_.clear();       // 画刷绑在渲染目标上，新建目标后必须丢弃旧缓存
     }
 
     D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(
@@ -409,9 +460,84 @@ void OverlayWindow::discardRenderTarget() {
     screenBmp_.Reset();
     mergedBmp_.Reset();
     rt_.Reset();
+    brushCache_.clear();
+}
+
+// 取一个纯色画刷：同色只创建一次，之后每帧直接复用（返回的是引用计数拷贝，不再新建 COM 对象）。
+// 颜色按四个分量逐位比较，与 ColorF / colorFromRGB 产出的浮点值完全一致，绘制结果与逐帧新建等价。
+ComPtr<ID2D1SolidColorBrush> OverlayWindow::brushFor(const D2D1_COLOR_F& color) {
+    for (const auto& e : brushCache_) {
+        if (e.color.r == color.r && e.color.g == color.g &&
+            e.color.b == color.b && e.color.a == color.a) {
+            return e.brush;
+        }
+    }
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (!rt_ || FAILED(rt_->CreateSolidColorBrush(color, &brush))) return brush;
+    if (brushCache_.size() >= 128) brushCache_.clear(); // 兜底上限：颜色种类异常增多时不做无界增长
+    brushCache_.push_back(BrushEntry{ color, brush });
+    return brush;
+}
+
+// 取一个文字格式：同参数只创建一次（对齐方式随键值一起确定，创建时即设好），
+// 避免工具条/图标标签每帧都新建 IDWriteTextFormat。
+ComPtr<IDWriteTextFormat> OverlayWindow::textFormatFor(const wchar_t* family, DWRITE_FONT_WEIGHT weight,
+                                                       DWRITE_FONT_STYLE style, float size, const wchar_t* locale,
+                                                       DWRITE_TEXT_ALIGNMENT alignH,
+                                                       DWRITE_PARAGRAPH_ALIGNMENT alignV) {
+    if (!family) family = L"Microsoft YaHei UI";
+    if (!locale) locale = L"zh-CN";
+    for (const auto& e : textFormatCache_) {
+        if (e.size == size && e.weight == weight && e.style == style &&
+            e.alignH == alignH && e.alignV == alignV &&
+            e.family == family && e.locale == locale) {
+            return e.format;
+        }
+    }
+    ComPtr<IDWriteTextFormat> fmt;
+    if (!gfx().dwrite) return fmt;
+    if (FAILED(gfx().dwrite->CreateTextFormat(family, nullptr, weight, style,
+                                              DWRITE_FONT_STRETCH_NORMAL, size, locale, &fmt)) || !fmt) {
+        return ComPtr<IDWriteTextFormat>();
+    }
+    fmt->SetTextAlignment(alignH);
+    fmt->SetParagraphAlignment(alignV);
+    if (textFormatCache_.size() >= 64) textFormatCache_.clear();
+    TextFormatEntry e;
+    e.family = family;
+    e.locale = locale;
+    e.size = size;
+    e.weight = weight;
+    e.style = style;
+    e.alignH = alignH;
+    e.alignV = alignV;
+    e.format = fmt;
+    textFormatCache_.push_back(std::move(e));
+    return fmt;
+}
+
+void OverlayWindow::requestRepaint() {
+    if (!hwnd_) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now - lastRepaintTick_ >= kRepaintMinIntervalMs) {
+        lastRepaintTick_ = now;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    if (!repaintPending_) {
+        repaintPending_ = true;
+        SetTimer(hwnd_, kTimerRepaint, kRepaintMinIntervalMs, nullptr);
+    }
 }
 
 void OverlayWindow::applyHoverTarget(const RECT& target, bool instant) {
+    // 目标没变就直接返回：鼠标在同一元素内移动时不能重置在途动画，
+    // 否则每移动 1px 进度就归零，动画永远走不完（表现为黏、抖、跟不上手）
+    if (hasAnimHover_ && hasHoverWin_ &&
+        target.left == hoverWinRect_.left && target.top == hoverWinRect_.top &&
+        target.right == hoverWinRect_.right && target.bottom == hoverWinRect_.bottom) {
+        return;
+    }
     hoverWinRect_ = target;
     hasHoverWin_ = (rectW(target) > 0 && rectH(target) > 0);
     if (!hasHoverWin_) {
@@ -419,16 +545,28 @@ void OverlayWindow::applyHoverTarget(const RECT& target, bool instant) {
         if (hwnd_) KillTimer(hwnd_, kTimerHoverAnim);
         return;
     }
-    D2D1_RECT_F dst = D2D1::RectF(
+    const D2D1_RECT_F dst = D2D1::RectF(
         static_cast<float>(target.left), static_cast<float>(target.top),
         static_cast<float>(target.right), static_cast<float>(target.bottom));
     if (instant || !hasAnimHover_) {
         animHoverRect_ = dst;
         hasAnimHover_ = true;
         if (hwnd_) KillTimer(hwnd_, kTimerHoverAnim);
-    } else if (hwnd_) {
-        SetTimer(hwnd_, kTimerHoverAnim, 16, nullptr);
+        return;
     }
+    // 已在目标位置附近（0.4px 容差）直接落位，不启动缓动
+    if (std::fabs(animHoverRect_.left - dst.left) <= kHoverSnapTolerance &&
+        std::fabs(animHoverRect_.top - dst.top) <= kHoverSnapTolerance &&
+        std::fabs(animHoverRect_.right - dst.right) <= kHoverSnapTolerance &&
+        std::fabs(animHoverRect_.bottom - dst.bottom) <= kHoverSnapTolerance) {
+        animHoverRect_ = dst;
+        if (hwnd_) KillTimer(hwnd_, kTimerHoverAnim);
+        return;
+    }
+    // 时间驱动 ease-out：从当前显示位置出发，67ms 内到达目标（参考 snow-shot）
+    animFromRect_ = animHoverRect_;
+    animStartTick_ = GetTickCount64();
+    if (hwnd_) SetTimer(hwnd_, kTimerHoverAnim, 16, nullptr);
 }
 
 void OverlayWindow::stepHoverAnim() {
@@ -436,23 +574,24 @@ void OverlayWindow::stepHoverAnim() {
         if (hwnd_) KillTimer(hwnd_, kTimerHoverAnim);
         return;
     }
-    const float tl = static_cast<float>(hoverWinRect_.left);
-    const float tt = static_cast<float>(hoverWinRect_.top);
-    const float tr = static_cast<float>(hoverWinRect_.right);
-    const float tb = static_cast<float>(hoverWinRect_.bottom);
-    constexpr float kAlpha = 0.36f;
-    animHoverRect_.left   += (tl - animHoverRect_.left)   * kAlpha;
-    animHoverRect_.top    += (tt - animHoverRect_.top)    * kAlpha;
-    animHoverRect_.right  += (tr - animHoverRect_.right)  * kAlpha;
-    animHoverRect_.bottom += (tb - animHoverRect_.bottom) * kAlpha;
-
-    if (std::fabs(animHoverRect_.left - tl) < 0.6f &&
-        std::fabs(animHoverRect_.top - tt) < 0.6f &&
-        std::fabs(animHoverRect_.right - tr) < 0.6f &&
-        std::fabs(animHoverRect_.bottom - tb) < 0.6f) {
-        animHoverRect_ = D2D1::RectF(tl, tt, tr, tb);
+    const D2D1_RECT_F dst = D2D1::RectF(
+        static_cast<float>(hoverWinRect_.left), static_cast<float>(hoverWinRect_.top),
+        static_cast<float>(hoverWinRect_.right), static_cast<float>(hoverWinRect_.bottom));
+    const ULONGLONG now = GetTickCount64();
+    float progress = static_cast<float>(now - animStartTick_) / static_cast<float>(kHoverAnimMs);
+    if (progress >= 1.0f) {
+        animHoverRect_ = dst;
         if (hwnd_) KillTimer(hwnd_, kTimerHoverAnim);
+    } else {
+        // snow-shot 同为二次 ease-out：easedProgress = p * (2 - p)
+        const float eased = progress * (2.0f - progress);
+        animHoverRect_ = D2D1::RectF(
+            animFromRect_.left   + (dst.left   - animFromRect_.left)   * eased,
+            animFromRect_.top    + (dst.top    - animFromRect_.top)    * eased,
+            animFromRect_.right  + (dst.right  - animFromRect_.right)  * eased,
+            animFromRect_.bottom + (dst.bottom - animFromRect_.bottom) * eased);
     }
+    // 动画帧直接重绘：走 requestRepaint 的 16ms 节流会再叠一层延迟（16~31ms 抖动）
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -461,34 +600,51 @@ void OverlayWindow::cycleHoverLevel(int step) {
     int next = std::clamp(hoverChainIdx_ + step, 0, static_cast<int>(hoverChain_.size()) - 1);
     if (next == hoverChainIdx_) return;
     hoverChainIdx_ = next;
-    hoverLevelManual_ = true;
-    applyHoverTarget(hoverChain_[static_cast<size_t>(hoverChainIdx_)], false);
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    // 智能选区保留缓动动画；普通选区维持原本 0 动画的瞬切手感
+    applyHoverTarget(hoverChain_[static_cast<size_t>(hoverChainIdx_)], !smartSelectEnabled_);
+    requestRepaint();
 }
 
 void OverlayWindow::updateHoverWindow(POINT pt) {
-    hoverLevelManual_ = false;
-    hoverChainIdx_ = 0;
+    std::vector<RECT> newChain;
+
     if (!smartSelectEnabled_) {
-        // 智能选区关闭：走 1.0 极轻量顶层窗口吸附（零后台线程/零控件层级跳动）
-        hoverChain_.clear();
+        // 智能选区关闭：1.0 极轻量吸附（零后台线程/零控件层级跳动）
+        // 候选层级：命中窗口 → 鼠标所在显示器 → 整个虚拟桌面（完全重合的层级只保留一级）
+        const WindowCandidate* hit = nullptr;
         for (const auto& w : windows_) {
             if (PtInRect(&w.rect, pt)) {
-                applyHoverTarget(w.rect, true);
-                return;
+                hit = &w;
+                break;
             }
         }
         POINT screenPt{ pt.x + virtualBounds_.left, pt.y + virtualBounds_.top };
-        applyHoverTarget(getMonitorRectForPoint(screenPt, virtualBounds_), true);
-        return;
-    }
-    hoverChain_ = smartSelector_.queryAsync(pt, smartQuerySeq_);
-    if (!hoverChain_.empty()) {
-        applyHoverTarget(hoverChain_[0], !hasAnimHover_);
+        const RECT monLocal = getMonitorRectForPoint(screenPt, virtualBounds_);
+        const RECT deskLocal{ 0, 0, rectW(virtualBounds_), rectH(virtualBounds_) };
+
+        auto sameRect = [](const RECT& a, const RECT& b) {
+            return std::abs(a.left - b.left) <= 2 && std::abs(a.top - b.top) <= 2 &&
+                   std::abs(a.right - b.right) <= 2 && std::abs(a.bottom - b.bottom) <= 2;
+        };
+
+        if (hit) newChain.push_back(hit->rect);
+        if (newChain.empty() || !sameRect(newChain.back(), monLocal)) newChain.push_back(monLocal);
+        if (!sameRect(newChain.back(), deskLocal)) newChain.push_back(deskLocal);
     } else {
-        POINT screenPt{ pt.x + virtualBounds_.left, pt.y + virtualBounds_.top };
-        applyHoverTarget(getMonitorRectForPoint(screenPt, virtualBounds_), !hasAnimHover_);
+        newChain = smartSelector_.queryAsync(pt);
+        if (newChain.empty()) {
+            POINT screenPt{ pt.x + virtualBounds_.left, pt.y + virtualBounds_.top };
+            newChain.push_back(getMonitorRectForPoint(screenPt, virtualBounds_));
+        }
     }
+
+    // 链完全相同（精确相等）才保留用户用滚轮/Tab 手选的层级，链一变就回最细一级。
+    // 对齐 snow-shot screenshotintelligentselectionmodel.cpp:92-94。
+    const bool chainSame = chainsEqual1px(newChain, hoverChain_);
+    hoverChain_ = std::move(newChain);
+    if (!chainSame) hoverChainIdx_ = 0;
+    hoverChainIdx_ = std::clamp(hoverChainIdx_, 0, static_cast<int>(hoverChain_.size()) - 1);
+    applyHoverTarget(hoverChain_[static_cast<size_t>(hoverChainIdx_)], !hasAnimHover_ || !smartSelectEnabled_);
 }
 
 void OverlayWindow::clampSelection() {
@@ -893,8 +1049,11 @@ void OverlayWindow::layoutToolbars(float dpi) {
 
     // 严格按实际子项累加宽度，所有工具的粗细/字号统一使用 SnowAir 风格水平拖动条 + 数值
     if (showSub) {
+        // 1A：有选中图元时当前工具已同步切到该图元（adoptSelectedTool），
+        // 工具条（按钮组 + 拖动条）一律对应该图元，与画布侧 presenter.cpp 一致；
+        // 点击主工具条按钮会清掉选中并切换工具。
         const ToolType effTool = showTextStyle ? ToolType::Text
-                                               : (hasSel && activeTool_ == ToolType::None ? selType : activeTool_);
+                                               : (hasSel ? selType : activeTool_);
         const bool inShapeGroup = (effTool == ToolType::Rect || effTool == ToolType::Ellipse ||
                                    effTool == ToolType::Triangle || effTool == ToolType::Line ||
                                    effTool == ToolType::Arrow || effTool == ToolType::Distance ||
@@ -1138,25 +1297,36 @@ const OverlayWindow::BarButton* OverlayWindow::hitTestToolbar(POINT pt) const {
 }
 
 void OverlayWindow::drawToolIcon(ActionId id, const D2D1_RECT_F& rc, D2D1_COLOR_F color, float dpi) {
-    // 分组按钮动态显示当前记住的子工具图标
+    // 分组按钮动态显示当前记住的子工具图标；有选中图元且属于该组时显示选中项图标
+    const bool hasSel = (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()));
+    const ToolType selT = hasSel ? doc_.items()[selectedItem_].type : ToolType::None;
+    const bool selInShape = hasSel && (selT == ToolType::Rect || selT == ToolType::Ellipse ||
+                                       selT == ToolType::Triangle || selT == ToolType::Line ||
+                                       selT == ToolType::Arrow || selT == ToolType::Distance ||
+                                       selT == ToolType::Angle);
+    const bool selInBrush = hasSel && (selT == ToolType::Pen || selT == ToolType::Highlighter);
+    const bool selInMask  = hasSel && (selT == ToolType::Mosaic || selT == ToolType::Blur ||
+                                       selT == ToolType::SmartErase);
     if (id == ActionId::GroupShape) {
-        id = (lastShapeTool_ == ToolType::Ellipse)  ? ActionId::ToolEllipse
-           : (lastShapeTool_ == ToolType::Triangle) ? ActionId::ToolTriangle
-           : (lastShapeTool_ == ToolType::Line)     ? ActionId::ToolLine
-           : (lastShapeTool_ == ToolType::Arrow)    ? ActionId::ToolArrow
-           : (lastShapeTool_ == ToolType::Distance) ? ActionId::ToolDistance
-           : (lastShapeTool_ == ToolType::Angle)    ? ActionId::ToolAngle
-                                                    : ActionId::ToolRect;
+        const ToolType t = selInShape ? selT : lastShapeTool_;
+        id = (t == ToolType::Ellipse)  ? ActionId::ToolEllipse
+           : (t == ToolType::Triangle) ? ActionId::ToolTriangle
+           : (t == ToolType::Line)     ? ActionId::ToolLine
+           : (t == ToolType::Arrow)    ? ActionId::ToolArrow
+           : (t == ToolType::Distance) ? ActionId::ToolDistance
+           : (t == ToolType::Angle)    ? ActionId::ToolAngle
+                                       : ActionId::ToolRect;
     } else if (id == ActionId::GroupBrush) {
-        id = (lastBrushTool_ == ToolType::Highlighter) ? ActionId::ToolHighlighter : ActionId::ToolPen;
+        const ToolType t = selInBrush ? selT : lastBrushTool_;
+        id = (t == ToolType::Highlighter) ? ActionId::ToolHighlighter : ActionId::ToolPen;
     } else if (id == ActionId::GroupMask) {
-        id = (lastMaskTool_ == ToolType::Blur) ? ActionId::ToolBlur
-           : (lastMaskTool_ == ToolType::SmartErase) ? ActionId::ToolSmartErase
+        const ToolType t = selInMask ? selT : lastMaskTool_;
+        id = (t == ToolType::Blur) ? ActionId::ToolBlur
+           : (t == ToolType::SmartErase) ? ActionId::ToolSmartErase
            : ActionId::ToolMosaic;
     }
 
-    ComPtr<ID2D1SolidColorBrush> br;
-    rt_->CreateSolidColorBrush(color, &br);
+    ComPtr<ID2D1SolidColorBrush> br = brushFor(color);
     const float cx = (rc.left + rc.right) * 0.5f;
     const float cy = (rc.top + rc.bottom) * 0.5f;
     const float minDim = std::min(rc.right - rc.left, rc.bottom - rc.top);
@@ -1412,18 +1582,16 @@ void OverlayWindow::drawToolIcon(ActionId id, const D2D1_RECT_F& rc, D2D1_COLOR_
         case ActionId::CopyOk:        glyph = L"✓"; break;
         default: break;
         }
-        ComPtr<IDWriteTextFormat> fmt;
         size_t glen = wcslen(glyph);
         float fsz = (glen >= 3) ? (9.5f * dpi)
                   : (glen == 2) ? (11.0f * dpi)
                   : ((id == ActionId::Ocr || id == ActionId::Translate || id == ActionId::QrScan ||
                       id == ActionId::ScrollCapture || id == ActionId::Pin || id == ActionId::Save)
                      ? 12.5f * dpi : 15.0f * dpi);
-        if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
-                                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                     fsz, L"zh-CN", &fmt))) {
-            fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        ComPtr<IDWriteTextFormat> fmt = textFormatFor(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_BOLD,
+                                                      DWRITE_FONT_STYLE_NORMAL, fsz, L"zh-CN",
+                                                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if (fmt) {
             rt_->DrawTextW(glyph, static_cast<UINT32>(wcslen(glyph)), fmt.Get(), rc, br.Get());
         }
         break;
@@ -1452,12 +1620,12 @@ void OverlayWindow::drawMagnifier(float dpi) {
     if (mx + magW > mon.right - 8) mx = lastMousePt_.x - offset - magW;
     if (my + totalH > mon.bottom - 8) my = lastMousePt_.y - offset - totalH;
 
-    ComPtr<ID2D1SolidColorBrush> bgBr, borderBr, textBr, dimBr, accentBr, swatchBr;
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0x111827, 0.94f), &bgBr);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF, 0.85f), &borderBr);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &textBr);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0x94A3B8, 0.95f), &dimBr);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.95f), &accentBr);
+    ComPtr<ID2D1SolidColorBrush> bgBr      = brushFor(D2D1::ColorF(0x111827, 0.94f));
+    ComPtr<ID2D1SolidColorBrush> borderBr  = brushFor(D2D1::ColorF(0xFFFFFF, 0.85f));
+    ComPtr<ID2D1SolidColorBrush> textBr    = brushFor(D2D1::ColorF(0xF8FAFC, 1.0f));
+    ComPtr<ID2D1SolidColorBrush> dimBr     = brushFor(D2D1::ColorF(0x94A3B8, 0.95f));
+    ComPtr<ID2D1SolidColorBrush> accentBr  = brushFor(D2D1::ColorF(0x38BDF8, 0.95f));
+    ComPtr<ID2D1SolidColorBrush> swatchBr;
 
     D2D1_RECT_F box = D2D1::RectF(mx, my, mx + magW, my + totalH);
     rt_->FillRectangle(box, bgBr.Get());
@@ -1542,10 +1710,9 @@ void OverlayWindow::drawSelectionChrome(float dpi) {
     }
     if (rectW(activeRc) <= 0 || rectH(activeRc) <= 0) return;
 
-    ComPtr<ID2D1SolidColorBrush> borderBr, whiteBr, pillBgBr;
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 1.0f), &borderBr);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &whiteBr);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.86f), &pillBgBr);
+    ComPtr<ID2D1SolidColorBrush> borderBr = brushFor(D2D1::ColorF(0x38BDF8, 1.0f));
+    ComPtr<ID2D1SolidColorBrush> whiteBr  = brushFor(D2D1::ColorF(1, 1, 1, 1));
+    ComPtr<ID2D1SolidColorBrush> pillBgBr = brushFor(D2D1::ColorF(0x0F172A, 0.86f));
 
     D2D1_RECT_F r = hasSelection_
         ? D2D1::RectF((float)activeRc.left, (float)activeRc.top, (float)activeRc.right, (float)activeRc.bottom)
@@ -1658,12 +1825,10 @@ void OverlayWindow::drawSelectionChrome(float dpi) {
     D2D1_RECT_F pill = D2D1::RectF(r.left, py, r.left + pillW, py + pillH);
     rt_->FillRoundedRectangle(D2D1::RoundedRect(pill, 5.0f * dpi, 5.0f * dpi), pillBgBr.Get());
 
-    ComPtr<IDWriteTextFormat> fmt;
-    if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                 12.0f * dpi, L"en-US", &fmt))) {
-        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    ComPtr<IDWriteTextFormat> fmt = textFormatFor(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                                  DWRITE_FONT_STYLE_NORMAL, 12.0f * dpi, L"en-US",
+                                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    if (fmt) {
         rt_->DrawTextW(sizeText, static_cast<UINT32>(wcslen(sizeText)), fmt.Get(), pill, whiteBr.Get());
     }
 }
@@ -1671,43 +1836,45 @@ void OverlayWindow::drawSelectionChrome(float dpi) {
 void OverlayWindow::drawToolbar(float dpi) {
     if (!hasSelection_ || mainButtons_.empty()) return;
 
-    ComPtr<ID2D1SolidColorBrush> barBg, barBorder, hoverBg, activeBg;
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0x1E293B, 0.94f), &barBg);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0x475569, 0.85f), &barBorder);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0x334155, 0.95f), &hoverBg);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0x0284C7, 0.95f), &activeBg);
+    // 有选中图元时，工具条图标（高亮态）对应该图元；未选中时仍按当前工具
+    const ToolType effTool = (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()))
+                           ? doc_.items()[selectedItem_].type : activeTool_;
+
+    ComPtr<ID2D1SolidColorBrush> barBg     = brushFor(D2D1::ColorF(0x1E293B, 0.94f));
+    ComPtr<ID2D1SolidColorBrush> barBorder = brushFor(D2D1::ColorF(0x475569, 0.85f));
+    ComPtr<ID2D1SolidColorBrush> hoverBg   = brushFor(D2D1::ColorF(0x334155, 0.95f));
+    ComPtr<ID2D1SolidColorBrush> activeBg  = brushFor(D2D1::ColorF(0x0284C7, 0.95f));
 
     auto isToolActive = [&](ActionId id) -> bool {
-        return (id == ActionId::GroupShape && (activeTool_ == ToolType::Rect || activeTool_ == ToolType::Ellipse ||
-                                               activeTool_ == ToolType::Triangle || activeTool_ == ToolType::Line ||
-                                               activeTool_ == ToolType::Arrow || activeTool_ == ToolType::Distance ||
-                                               activeTool_ == ToolType::Angle)) ||
-               (id == ActionId::GroupBrush && (activeTool_ == ToolType::Pen || activeTool_ == ToolType::Highlighter)) ||
-               (id == ActionId::GroupMask  && (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur || activeTool_ == ToolType::SmartErase)) ||
-               (id == ActionId::ToolRect        && activeTool_ == ToolType::Rect) ||
-               (id == ActionId::ToolEllipse     && activeTool_ == ToolType::Ellipse) ||
-               (id == ActionId::ToolTriangle    && activeTool_ == ToolType::Triangle) ||
-               (id == ActionId::ToolLine        && activeTool_ == ToolType::Line) ||
-               (id == ActionId::ToolArrow       && activeTool_ == ToolType::Arrow) ||
-               (id == ActionId::ToolDistance    && activeTool_ == ToolType::Distance) ||
-               (id == ActionId::ToolAngle       && activeTool_ == ToolType::Angle) ||
-               (id == ActionId::ToolPen         && activeTool_ == ToolType::Pen) ||
-               (id == ActionId::ToolHighlighter && activeTool_ == ToolType::Highlighter) ||
-               (id == ActionId::ToolMosaic      && activeTool_ == ToolType::Mosaic) ||
-               (id == ActionId::ToolBlur        && activeTool_ == ToolType::Blur) ||
-               (id == ActionId::ToolSmartErase  && activeTool_ == ToolType::SmartErase) ||
-               (id == ActionId::ToolMagnifier   && activeTool_ == ToolType::Magnifier) ||
-               (id == ActionId::ToolStep        && activeTool_ == ToolType::Step) ||
-               (id == ActionId::ToolText        && activeTool_ == ToolType::Text) ||
-               (id == ActionId::ToolWatermark   && activeTool_ == ToolType::Watermark);
+        return (id == ActionId::GroupShape && (effTool == ToolType::Rect || effTool == ToolType::Ellipse ||
+                                               effTool == ToolType::Triangle || effTool == ToolType::Line ||
+                                               effTool == ToolType::Arrow || effTool == ToolType::Distance ||
+                                               effTool == ToolType::Angle)) ||
+               (id == ActionId::GroupBrush && (effTool == ToolType::Pen || effTool == ToolType::Highlighter)) ||
+               (id == ActionId::GroupMask  && (effTool == ToolType::Mosaic || effTool == ToolType::Blur || effTool == ToolType::SmartErase)) ||
+               (id == ActionId::ToolRect        && effTool == ToolType::Rect) ||
+               (id == ActionId::ToolEllipse     && effTool == ToolType::Ellipse) ||
+               (id == ActionId::ToolTriangle    && effTool == ToolType::Triangle) ||
+               (id == ActionId::ToolLine        && effTool == ToolType::Line) ||
+               (id == ActionId::ToolArrow       && effTool == ToolType::Arrow) ||
+               (id == ActionId::ToolDistance    && effTool == ToolType::Distance) ||
+               (id == ActionId::ToolAngle       && effTool == ToolType::Angle) ||
+               (id == ActionId::ToolPen         && effTool == ToolType::Pen) ||
+               (id == ActionId::ToolHighlighter && effTool == ToolType::Highlighter) ||
+               (id == ActionId::ToolMosaic      && effTool == ToolType::Mosaic) ||
+               (id == ActionId::ToolBlur        && effTool == ToolType::Blur) ||
+               (id == ActionId::ToolSmartErase  && effTool == ToolType::SmartErase) ||
+               (id == ActionId::ToolMagnifier   && effTool == ToolType::Magnifier) ||
+               (id == ActionId::ToolStep        && effTool == ToolType::Step) ||
+               (id == ActionId::ToolText        && effTool == ToolType::Text) ||
+               (id == ActionId::ToolWatermark   && effTool == ToolType::Watermark);
     };
 
     rt_->FillRoundedRectangle(D2D1::RoundedRect(mainBarRect_, 8.0f * dpi, 8.0f * dpi), barBg.Get());
     rt_->DrawRoundedRectangle(D2D1::RoundedRect(mainBarRect_, 8.0f * dpi, 8.0f * dpi), barBorder.Get(), 1.0f * dpi);
 
-    ComPtr<ID2D1SolidColorBrush> badgeBr, badgeActiveBr;
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0x94A3B8, 0.90f), &badgeBr);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0xE0F2FE, 0.95f), &badgeActiveBr);
+    ComPtr<ID2D1SolidColorBrush> badgeBr       = brushFor(D2D1::ColorF(0x94A3B8, 0.90f));
+    ComPtr<ID2D1SolidColorBrush> badgeActiveBr = brushFor(D2D1::ColorF(0xE0F2FE, 0.95f));
 
     for (size_t i = 0; i < mainButtons_.size(); ++i) {
         const auto& b = mainButtons_[i];
@@ -1743,17 +1910,12 @@ void OverlayWindow::drawToolbar(float dpi) {
         rt_->FillRoundedRectangle(D2D1::RoundedRect(subBarRect_, 7.0f * dpi, 7.0f * dpi), barBg.Get());
         rt_->DrawRoundedRectangle(D2D1::RoundedRect(subBarRect_, 7.0f * dpi, 7.0f * dpi), barBorder.Get(), 1.0f * dpi);
 
-        ComPtr<ID2D1SolidColorBrush> dotBr, ringBr;
-        rt_->CreateSolidColorBrush(D2D1::ColorF(0xE2E8F0), &dotBr);
-        rt_->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8), &ringBr);
+        ComPtr<ID2D1SolidColorBrush> dotBr  = brushFor(D2D1::ColorF(0xE2E8F0));
+        ComPtr<ID2D1SolidColorBrush> ringBr = brushFor(D2D1::ColorF(0x38BDF8));
 
-        ComPtr<IDWriteTextFormat> lblFmt;
-        if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                     11.5f * dpi, L"zh-CN", &lblFmt))) {
-            lblFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            lblFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
+        ComPtr<IDWriteTextFormat> lblFmt = textFormatFor(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_NORMAL,
+                                                         DWRITE_FONT_STYLE_NORMAL, 11.5f * dpi, L"zh-CN",
+                                                         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         const bool hasSel = (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()));
         const bool selIsText = hasSel && doc_.items()[selectedItem_].type == ToolType::Text;
@@ -1770,12 +1932,10 @@ void OverlayWindow::drawToolbar(float dpi) {
             const float sr = r * 0.45f;
             const D2D1_POINT_2F offs[4] = { {-off, -off}, {off, -off}, {off, off}, {-off, off} };
             for (int k = 0; k < 4; ++k) {
-                ComPtr<ID2D1SolidColorBrush> sb;
-                rt_->CreateSolidColorBrush(colorFromRGB(segCols[k]), &sb);
+                ComPtr<ID2D1SolidColorBrush> sb = brushFor(colorFromRGB(segCols[k]));
                 rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + offs[k].x, cy + offs[k].y), sr, sr), sb.Get());
             }
-            ComPtr<ID2D1SolidColorBrush> midBr;
-            rt_->CreateSolidColorBrush(colorFromRGB(selectedRgb), &midBr);
+            ComPtr<ID2D1SolidColorBrush> midBr = brushFor(colorFromRGB(selectedRgb));
             rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.48f, r * 0.48f), midBr.Get());
             rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r + 1.2f * dpi, r + 1.2f * dpi),
                              isCustomSelected ? ringBr.Get() : dotBr.Get(),
@@ -1797,10 +1957,9 @@ void OverlayWindow::drawToolbar(float dpi) {
             float midY = (track.top + track.bottom) * 0.5f;
             float trR = (track.bottom - track.top) * 0.5f;
 
-            ComPtr<ID2D1SolidColorBrush> railBr, fillBr, thumbBr;
-            rt_->CreateSolidColorBrush(D2D1::ColorF(0x475569, 0.95f), &railBr);
-            rt_->CreateSolidColorBrush(D2D1::ColorF(0x22C55E, 0.98f), &fillBr);
-            rt_->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &thumbBr);
+            ComPtr<ID2D1SolidColorBrush> railBr  = brushFor(D2D1::ColorF(0x475569, 0.95f));
+            ComPtr<ID2D1SolidColorBrush> fillBr  = brushFor(D2D1::ColorF(0x22C55E, 0.98f));
+            ComPtr<ID2D1SolidColorBrush> thumbBr = brushFor(D2D1::ColorF(0xF8FAFC, 1.0f));
 
             rt_->FillRoundedRectangle(D2D1::RoundedRect(track, trR, trR), railBr.Get());
             D2D1_RECT_F filled = D2D1::RectF(track.left, track.top,
@@ -1839,11 +1998,13 @@ void OverlayWindow::drawToolbar(float dpi) {
                 b.id == ActionId::ToolMosaic || b.id == ActionId::ToolBlur || b.id == ActionId::ToolSmartErase ||
                 b.id == ActionId::MaskBrush || b.id == ActionId::MaskRect ||
                 b.id == ActionId::MagCircle || b.id == ActionId::MagRect) {
-                ToolType curT = (activeTool_ != ToolType::None) ? activeTool_
-                              : (hasSel ? doc_.items()[selectedItem_].type : ToolType::None);
-                bool curBrush = (activeTool_ != ToolType::None || !hasSel)
-                              ? maskBrushMode_
-                              : !doc_.items()[selectedItem_].points.empty();
+                const ToolType curT = effTool;
+                bool curBrush = hasSel
+                    ? (!doc_.items()[selectedItem_].points.empty() &&
+                       (doc_.items()[selectedItem_].type == ToolType::Mosaic ||
+                        doc_.items()[selectedItem_].type == ToolType::Blur ||
+                        doc_.items()[selectedItem_].type == ToolType::SmartErase))
+                    : maskBrushMode_;
                 bool curMagRect = (hasSel && doc_.items()[selectedItem_].type == ToolType::Magnifier)
                                 ? doc_.items()[selectedItem_].magnifierRect
                                 : magnifierRectMode_;
@@ -1982,21 +2143,18 @@ void OverlayWindow::drawToolbar(float dpi) {
 
                 const wchar_t* lbl = (b.id == ActionId::TextBold) ? L"B"
                                    : (b.id == ActionId::TextItalic) ? L"I" : tr(StrId::LblOutlineShort);
-                ComPtr<IDWriteTextFormat> tf;
                 DWRITE_FONT_WEIGHT fw = (b.id == ActionId::TextBold) ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_SEMI_BOLD;
                 DWRITE_FONT_STYLE fs  = (b.id == ActionId::TextItalic) ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
                 float fsz = (b.id == ActionId::TextOutline) ? 12.0f * dpi : 13.5f * dpi;
-                if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, fw, fs,
-                                                             DWRITE_FONT_STRETCH_NORMAL, fsz, L"zh-CN", &tf))) {
-                    tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                ComPtr<IDWriteTextFormat> tf = textFormatFor(L"Microsoft YaHei UI", fw, fs, fsz, L"zh-CN",
+                                                            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                if (tf) {
                     rt_->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)), tf.Get(), b.rect, dotBr.Get());
                 }
             } else if (b.id == ActionId::CustomColor) {
                 drawCustomColorWheel(cx, cy, 7.2f * dpi, curCol, !isInPalette(curCol, kPalette));
             } else {
-                ComPtr<ID2D1SolidColorBrush> cBr;
-                rt_->CreateSolidColorBrush(colorFromRGB(b.colorRgb), &cBr);
+                ComPtr<ID2D1SolidColorBrush> cBr = brushFor(colorFromRGB(b.colorRgb));
                 float r = 7.0f * dpi;
                 rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), cBr.Get());
                 if (curCol == b.colorRgb) {
@@ -2017,8 +2175,14 @@ void OverlayWindow::drawToolbar(float dpi) {
             float curZ = selIsMag ? doc_.items()[selectedItem_].zoom : activeZoom_;
             drawSlider(subSliderTrack_, subBarRect_, curZ, kMinZoom, kMaxZoom, subSlActive, true);
         } else {
-            float curSw = (hasSel && !selIsText) ? doc_.items()[selectedItem_].strokeWidth : activeStrokeWidth_;
-            drawSlider(subSliderTrack_, subBarRect_, curSw, kMinStrokeW, kMaxStrokeW, subSlActive);
+            float curSw = strokeWFor(activeTool_);
+            if (hasSel) {
+                const auto& it = doc_.items()[selectedItem_];
+                if (it.type == ToolType::Mosaic || it.type == ToolType::Blur) curSw = it.maskStrength;
+                else if (it.type != ToolType::Text) curSw = it.strokeWidth;
+            }
+            drawSlider(subSliderTrack_, subBarRect_, curSw, kMinStrokeW,
+                       subSliderIsMask_ ? kMaxMaskStrength : kMaxStrokeW, subSlActive);
         }
 
         // 三级专属属性栏（文字描边条 或 距离设置条）
@@ -2223,10 +2387,9 @@ void OverlayWindow::drawToolbar(float dpi) {
                     float thumbX = track.left + (track.right - track.left) * ratio;
                     float midY = (track.top + track.bottom) * 0.5f;
                     float trR = (track.bottom - track.top) * 0.5f;
-                    ComPtr<ID2D1SolidColorBrush> railBr, fillBr, thumbBr;
-                    rt_->CreateSolidColorBrush(D2D1::ColorF(0x475569, 0.95f), &railBr);
-                    rt_->CreateSolidColorBrush(D2D1::ColorF(0x22C55E, 0.98f), &fillBr);
-                    rt_->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &thumbBr);
+                    ComPtr<ID2D1SolidColorBrush> railBr  = brushFor(D2D1::ColorF(0x475569, 0.95f));
+                    ComPtr<ID2D1SolidColorBrush> fillBr  = brushFor(D2D1::ColorF(0x22C55E, 0.98f));
+                    ComPtr<ID2D1SolidColorBrush> thumbBr = brushFor(D2D1::ColorF(0xF8FAFC, 1.0f));
                     rt_->FillRoundedRectangle(D2D1::RoundedRect(track, trR, trR), railBr.Get());
                     D2D1_RECT_F filled = D2D1::RectF(track.left, track.top,
                                                      std::max(track.left + trR * 2.0f, thumbX), track.bottom);
@@ -2295,8 +2458,7 @@ void OverlayWindow::drawToolbar(float dpi) {
                     if (b.id == ActionId::OutlineCustomColor) {
                         drawCustomColorWheel(cx, cy, 7.2f * dpi, curOutCol, !isInPalette(curOutCol, kOutlinePalette));
                     } else {
-                        ComPtr<ID2D1SolidColorBrush> cBr;
-                        rt_->CreateSolidColorBrush(colorFromRGB(b.colorRgb), &cBr);
+                        ComPtr<ID2D1SolidColorBrush> cBr = brushFor(colorFromRGB(b.colorRgb));
                         float r = 7.0f * dpi;
                         rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), cBr.Get());
                         if (curOutCol == b.colorRgb) {
@@ -2396,8 +2558,7 @@ void OverlayWindow::render() {
     rt_->DrawBitmap(screenBmp_.Get(), D2D1::RectF(0, 0, W, H));
 
     // 暗色遮罩挖空选区（已合并模式直接铺满暗色底再把合并图亮堂堂浮在上方）
-    ComPtr<ID2D1SolidColorBrush> maskBr;
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.45f), &maskBr);
+    ComPtr<ID2D1SolidColorBrush> maskBr = brushFor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.45f));
     const bool useMultiRender = hasSelection_ && !mergedMode_ && (selRegion_.isMulti() || addingRegion_);
     ComPtr<ID2D1PathGeometry> activeUnionGeo;
     if (mergedMode_) {
@@ -2558,7 +2719,7 @@ void OverlayWindow::render() {
         if ((activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur || activeTool_ == ToolType::SmartErase) && maskBrushMode_ &&
             !textEditing_ && !addingRegion_ && hoverBtnIdx_ < 0 && hoverSlider_ == ActiveSlider::None &&
             pointInSelection(lastMousePt_)) {
-            float r = maskBrushDiameter(activeStrokeWidth_) * 0.5f;
+            float r = maskBrushDiameter(strokeWFor(activeTool_)) * 0.5f;
             D2D1_ELLIPSE el = D2D1::Ellipse(D2D1::Point2F((float)lastMousePt_.x, (float)lastMousePt_.y), r, r);
             ComPtr<ID2D1SolidColorBrush> outerBr, innerBr;
             if (SUCCEEDED(rt_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.60f), &outerBr)) &&
@@ -2584,16 +2745,13 @@ void OverlayWindow::render() {
         float cy = (selRect_.top + selRect_.bottom) * 0.5f;
         float bw = 182.0f * dpi, bh = 34.0f * dpi;
         D2D1_RECT_F br = D2D1::RectF(cx - bw * 0.5f, cy - bh * 0.5f, cx + bw * 0.5f, cy + bh * 0.5f);
-        ComPtr<ID2D1SolidColorBrush> bg, fg;
-        rt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.90f), &bg);
-        rt_->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 1.0f), &fg);
+        ComPtr<ID2D1SolidColorBrush> bg = brushFor(D2D1::ColorF(0x0F172A, 0.90f));
+        ComPtr<ID2D1SolidColorBrush> fg = brushFor(D2D1::ColorF(0x38BDF8, 1.0f));
         rt_->FillRoundedRectangle(D2D1::RoundedRect(br, 8.0f * dpi, 8.0f * dpi), bg.Get());
-        ComPtr<IDWriteTextFormat> fmt;
-        if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                     13.0f * dpi, L"zh-CN", &fmt))) {
-            fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        ComPtr<IDWriteTextFormat> fmt = textFormatFor(L"Microsoft YaHei UI", DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                                      DWRITE_FONT_STYLE_NORMAL, 13.0f * dpi, L"zh-CN",
+                                                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if (fmt) {
             const wchar_t* msg = translateBusy_ ? tr(StrId::StatusTransBusy) : tr(StrId::StatusOcrBusy);
             rt_->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), fmt.Get(), br, fg.Get());
         }
@@ -2623,9 +2781,8 @@ void OverlayWindow::render() {
             }
             float tx = (mon.left + mon.right - tw) * 0.5f;
             float ty = mon.top + 36.0f * dpi;
-            ComPtr<ID2D1SolidColorBrush> bg, fg;
-            rt_->CreateSolidColorBrush(D2D1::ColorF(0x0F172A, 0.92f), &bg);
-            rt_->CreateSolidColorBrush(D2D1::ColorF(0x4ADE80, 1.0f), &fg);
+            ComPtr<ID2D1SolidColorBrush> bg = brushFor(D2D1::ColorF(0x0F172A, 0.92f));
+            ComPtr<ID2D1SolidColorBrush> fg = brushFor(D2D1::ColorF(0x4ADE80, 1.0f));
             D2D1_RECT_F tr = D2D1::RectF(tx, ty, tx + tw, ty + th);
             rt_->FillRoundedRectangle(D2D1::RoundedRect(tr, 8.0f * dpi, 8.0f * dpi), bg.Get());
             rt_->DrawTextW(toastText_.c_str(), static_cast<UINT32>(toastText_.size()), fmt.Get(), tr, fg.Get());
@@ -2705,7 +2862,27 @@ void OverlayWindow::measureActiveText(D2D1_RECT_F& outBox, D2D1_POINT_2F& outCar
     }
 }
 
+D2D1_RECT_F OverlayWindow::activeTextLocalRect() const {
+    // 与 AnnotationDocument::drawItem(Text) 的旋转框使用同一套文字尺寸，保证双击进入/退出编辑不跳动
+    auto sz = AnnotationDocument::textBoundsFor(textBuf_, textFontSize_, textBold_,
+                                                textItalic_, textFontFamily_);
+    return D2D1::RectF(textPos_.x, textPos_.y, textPos_.x + sz.width, textPos_.y + sz.height);
+}
+
+D2D1_POINT_2F OverlayWindow::activeTextLocalPoint(D2D1_POINT_2F worldPt) const {
+    return toLocalPoint(worldPt, rectCenterF(activeTextLocalRect()), textEditAngle_);
+}
+
+D2D1_POINT_2F OverlayWindow::activeTextWorldPoint(D2D1_POINT_2F localPt) const {
+    return toWorldPoint(localPt, rectCenterF(activeTextLocalRect()), textEditAngle_);
+}
+
 size_t OverlayWindow::hitTestActiveTextPos(POINT pt) const {
+    // 旋转编辑态：先把世界坐标点逆旋转回文字局部坐标系再命中字符
+    if (textEditAngle_ != 0.0f) {
+        D2D1_POINT_2F q = activeTextLocalPoint(D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y)));
+        pt = POINT{ static_cast<LONG>(std::lround(q.x)), static_cast<LONG>(std::lround(q.y)) };
+    }
     if (textBuf_.empty() || !gfx().init()) return 0;
     auto layout = AnnotationDocument::createTextLayout(textBuf_, textFontSize_, textBold_, textItalic_, textFontFamily_);
     if (!layout) return textBuf_.size();
@@ -2746,8 +2923,10 @@ void OverlayWindow::updateTextCaret() {
     float lh = textFontSize_ * 1.32f;
     measureActiveText(box, caret, lh);
 
-    int cx = static_cast<int>(std::lround(caret.x));
-    int cy = static_cast<int>(std::lround(caret.y));
+    // 系统 caret / IME 窗口使用屏幕坐标，不随 D2D transform 旋转，需把局部光标点转成世界坐标
+    D2D1_POINT_2F caretW = activeTextWorldPoint(caret);
+    int cx = static_cast<int>(std::lround(caretW.x));
+    int cy = static_cast<int>(std::lround(caretW.y));
     int ilh = std::max(12, static_cast<int>(std::lround(lh)));
 
     SetCaretPos(cx, cy);
@@ -2767,7 +2946,9 @@ void OverlayWindow::updateTextCaret() {
         CANDIDATEFORM cand{};
         cand.dwIndex = 0;
         cand.dwStyle = CFS_CANDIDATEPOS;
-        cand.ptCurrentPos = POINT{ cx, cy + ilh };
+        // 候选条位于光标「局部下方」，同样要跟随文字旋转
+        D2D1_POINT_2F candW = activeTextWorldPoint(D2D1::Point2F(caret.x, caret.y + static_cast<float>(ilh)));
+        cand.ptCurrentPos = POINT{ static_cast<LONG>(std::lround(candW.x)), static_cast<LONG>(std::lround(candW.y)) };
         ImmSetCandidateWindow(himc, &cand);
 
         LOGFONTW lf{};
@@ -2786,6 +2967,9 @@ void OverlayWindow::drawActiveTextEdit(float dpi) {
     D2D1_POINT_2F caret{};
     float lh = textFontSize_ * 1.32f;
     measureActiveText(box, caret, lh);
+
+    // 编辑框 / 文字 / 选区高亮 / 光标 / 右下缩放手柄整体跟随文字旋转（离开作用域自动恢复 transform）
+    ScopedRotation xf(rt_.Get(), textEditAngle_, rectCenterF(activeTextLocalRect()));
 
     // 柔和虚线外框（无底色遮挡，完全所见即所得）
     D2D1_RECT_F frame = D2D1::RectF(box.left - 6.0f * dpi, box.top - 4.0f * dpi,
@@ -2882,12 +3066,14 @@ void OverlayWindow::beginTextEdit(POINT pt, int existingIdx) {
         textOutlineColor_ = a.outlineColorRgb;
         textOutlineWidth_ = a.outlineWidth;
         textPos_ = a.start;
+        textEditAngle_ = a.textAngle;   // 双击已有文字：编辑态沿用其旋转角
         textCaret_ = textBuf_.size();
         textAnchor_ = textCaret_;
     } else {
         textBuf_.clear();
         textCaret_ = 0;
         textAnchor_ = 0;
+        textEditAngle_ = 0.0f;   // 新建文字默认水平
         textFontSize_ = activeFontSize_;
         textFontFamily_ = activeFontFamily_;
         textColor_ = activeColor_;
@@ -2947,6 +3133,7 @@ void OverlayWindow::commitTextEdit(bool keep) {
                 item.outlineWidth = textOutlineWidth_;
                 item.start = textPos_;
                 item.end = textPos_;
+                item.textAngle = textEditAngle_;   // 编辑期间保持的角度写回
                 selectedItem_ = -1;
                 hoverItem_ = -1;
             }
@@ -2964,6 +3151,7 @@ void OverlayWindow::commitTextEdit(bool keep) {
             a.outlineWidth = textOutlineWidth_;
             a.start = textPos_;
             a.end = textPos_;
+            a.textAngle = textEditAngle_;
             a.text = std::move(textBuf_);
             doc_.add(std::move(a));
             selectedItem_ = -1;
@@ -3234,6 +3422,8 @@ void OverlayWindow::applySubSliderFromX(float x) {
     float span = subSliderTrack_.right - subSliderTrack_.left;
     if (span <= 1.0f) return;
     float t = std::clamp((x - subSliderTrack_.left) / span, 0.0f, 1.0f);
+    // 1A 一并解耦：有选中图元时滑块只改选中项，无选中时才写当前工具默认值
+    const bool hasSel = (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()));
 
     if (subSliderIsFont_) {
         float val = std::clamp(std::round(kMinFontSize + t * (kMaxFontSize - kMinFontSize)), kMinFontSize, kMaxFontSize);
@@ -3246,7 +3436,7 @@ void OverlayWindow::applySubSliderFromX(float x) {
             }
             return;
         }
-        activeFontSize_ = val;
+        if (!hasSel) activeFontSize_ = val;
         if (textEditing_) {
             textFontSize_ = val;
             updateTextCaret();
@@ -3260,7 +3450,7 @@ void OverlayWindow::applySubSliderFromX(float x) {
         }
     } else if (subSliderIsZoom_) {
         float val = std::clamp(std::round((kMinZoom + t * (kMaxZoom - kMinZoom)) * 10.0f) * 0.1f, kMinZoom, kMaxZoom);
-        activeZoom_ = val;
+        if (!hasSel) activeZoom_ = val;
         if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
             doc_.items()[selectedItem_].type == ToolType::Magnifier) {
             if (!sliderUndoPushed_) {
@@ -3270,8 +3460,9 @@ void OverlayWindow::applySubSliderFromX(float x) {
             doc_.itemsMut()[selectedItem_].zoom = val;
         }
     } else {
-        float val = std::clamp(std::round(kMinStrokeW + t * (kMaxStrokeW - kMinStrokeW)), kMinStrokeW, kMaxStrokeW);
-        activeStrokeWidth_ = val;
+        const float maxSw = subSliderIsMask_ ? kMaxMaskStrength : kMaxStrokeW;
+        float val = std::clamp(std::round(kMinStrokeW + t * (maxSw - kMinStrokeW)), kMinStrokeW, maxSw);
+        if (!hasSel) strokeWFor(activeTool_) = val;
         if (angleWaitingSecondArm_ && hasDraft_ && draftItem_.type == ToolType::Angle) {
             draftItem_.strokeWidth = val;
         }
@@ -3281,7 +3472,9 @@ void OverlayWindow::applySubSliderFromX(float x) {
                 doc_.pushUndoSnapshot();
                 sliderUndoPushed_ = true;
             }
-            doc_.itemsMut()[selectedItem_].strokeWidth = val;
+            auto& it = doc_.itemsMut()[selectedItem_];
+            if (it.type == ToolType::Mosaic || it.type == ToolType::Blur) it.maskStrength = val;
+            else it.strokeWidth = val;
         }
     }
 }
@@ -4586,15 +4779,21 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             measureActiveText(tb, tc, tlh);
             D2D1_RECT_F outer = D2D1::RectF(tb.left - 8.0f * dpi, tb.top - 6.0f * dpi,
                                             tb.right + 10.0f * dpi, tb.bottom + 6.0f * dpi);
-            if (std::hypot(pt.x - outer.right, pt.y - outer.bottom) <= 10.0f * dpi) {
+            // 旋转编辑态：把鼠标世界点逆旋转回文字局部坐标系再命中框 / 缩放手柄
+            POINT q = pt;
+            if (textEditAngle_ != 0.0f) {
+                D2D1_POINT_2F localPt = activeTextLocalPoint(D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y)));
+                q = POINT{ static_cast<LONG>(std::lround(localPt.x)), static_cast<LONG>(std::lround(localPt.y)) };
+            }
+            if (std::hypot(q.x - outer.right, q.y - outer.bottom) <= 10.0f * dpi) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
                 return TRUE;
             }
-            if (pointInRectF(pt, tb)) {
+            if (pointInRectF(q, tb)) {
                 SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
                 return TRUE;
             }
-            if (pointInRectF(pt, outer)) {
+            if (pointInRectF(q, outer)) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                 return TRUE;
             }
@@ -4603,18 +4802,106 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             selectedItem_ < static_cast<int>(doc_.items().size()) &&
             doc_.items()[selectedItem_].type == ToolType::Angle) {
             const auto& a = doc_.items()[selectedItem_];
-            for (D2D1_POINT_2F hp : { a.start, a.end, a.angleEnd }) {
+            const D2D1_POINT_2F arcH = angleArcHandlePos(a.start, a.end, a.angleEnd,
+                                                          a.angleRange, 1.0f, a.angleArcR);
+            for (D2D1_POINT_2F hp : { a.start, a.end, a.angleEnd, arcH }) {
                 if (std::hypot(pt.x - hp.x, pt.y - hp.y) <= 10.0f * dpi) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
                     return TRUE;
                 }
             }
         }
+        // 测量：起终点两个端点手柄，命中给手型（无中间点、无整体缩放）
         if (hasSelection_ && !textEditing_ && selectedItem_ >= 0 &&
             selectedItem_ < static_cast<int>(doc_.items().size()) &&
-            doc_.items()[selectedItem_].type == ToolType::Text) {
-            auto b = doc_.boundsOf(doc_.items()[selectedItem_]);
-            if (std::hypot(pt.x - (b.right + 4.0f), pt.y - (b.bottom + 4.0f)) <= 10.0f * dpi) {
+            doc_.items()[selectedItem_].type == ToolType::Distance) {
+            const auto& a = doc_.items()[selectedItem_];
+            for (D2D1_POINT_2F hp : { a.start, a.end }) {
+                if (std::hypot(pt.x - hp.x, pt.y - hp.y) <= 10.0f * dpi) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+            }
+        }
+        // 三角形：所有顶点 + 每段中点拖出柄（含闭合边），命中给手型
+        if (hasSelection_ && !textEditing_ && selectedItem_ >= 0 &&
+            selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Triangle) {
+            const auto& a = doc_.items()[selectedItem_];
+            const auto v = triangleVertices(a.start, a.end, a.points);
+            for (const auto& hp : v)
+                if (std::hypot(pt.x - hp.x, pt.y - hp.y) <= 10.0f * dpi) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE;
+                }
+            for (const auto& hp : polygonMidHandles(v))
+                if (std::hypot(pt.x - hp.x, pt.y - hp.y) <= 10.0f * dpi) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE;
+                }
+        }
+        if (hasSelection_ && !textEditing_ && selectedItem_ >= 0 &&
+            selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Arrow) {
+            const auto& a = doc_.items()[selectedItem_];
+            const D2D1_POINT_2F m = arrowMidPoint(a.start, a.end, a.arrowMid, a.arrowKind);
+            for (D2D1_POINT_2F hp : { a.start, a.end, m }) {
+                if (std::hypot(pt.x - hp.x, pt.y - hp.y) <= 10.0f * dpi) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+            }
+        }
+        // 直线：所有锚点 + 每段中点拖出柄，命中给手型（与按下判定同一套几何）
+        if (hasSelection_ && !textEditing_ && selectedItem_ >= 0 &&
+            selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Line) {
+            const auto& a = doc_.items()[selectedItem_];
+            const auto anchors = lineAnchorPoints(a.start, a.end, a.points);
+            const auto handles = lineMidHandles(anchors, a.arrowKind == ArrowKind::Curved);
+            for (const auto& hp : anchors)
+                if (std::hypot(pt.x - hp.x, pt.y - hp.y) <= 10.0f * dpi) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE;
+                }
+            for (const auto& hp : handles)
+                if (std::hypot(pt.x - hp.x, pt.y - hp.y) <= 10.0f * dpi) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE;
+                }
+        }
+        if (hasSelection_ && !textEditing_ && selectedItem_ >= 0 &&
+            selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            isRotatableToolOrdinal(static_cast<int>(doc_.items()[selectedItem_].type))) {
+            const auto& a = doc_.items()[selectedItem_];
+            const D2D1_RECT_F lr = rotatableLocalRect(a, 4.0f);
+            // 顶部旋转手柄：鼠标移上去给手型，与按下命中用同一套通用几何
+            D2D1_POINT_2F hp = rotateHandlePos(lr, a.textAngle, 18.0f);
+            if (std::hypot(pt.x - hp.x, pt.y - hp.y) <= 10.0f * dpi) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            // 右下缩放手柄：旋转后角点（与按下命中一致，不再用 AABB 右下角）
+            D2D1_POINT_2F corner = rotatedCorner(lr, a.textAngle);
+            if (std::hypot(pt.x - corner.x, pt.y - corner.y) <= 10.0f * dpi) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
+                return TRUE;
+            }
+            // 方形：四角内部圆角柄，鼠标移上去给手型
+            if (a.type == ToolType::Rect) {
+                for (const auto& hp2 : cornerHandlePositions(makeNormRectF(a.start, a.end), 24.0f, a.textAngle)) {
+                    if (std::hypot(pt.x - hp2.x, pt.y - hp2.y) <= 10.0f * dpi) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
+            }
+        }
+        // 右下角整体缩放圆点：序号/放大镜/遮挡/画笔/角度 选中后命中给斜向缩放光标
+        // 矩形/椭圆（可旋转）已在上方用 rotatedCorner 处理，这里排除，避免用 AABB 角点误命中
+        if (hasSelection_ && !textEditing_ && selectedItem_ >= 0 &&
+            selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            hasCornerResize(doc_.items()[selectedItem_].type) &&
+            !isRotatableToolOrdinal(static_cast<int>(doc_.items()[selectedItem_].type))) {
+            const auto& a = doc_.items()[selectedItem_];
+            D2D1_POINT_2F hdl = cornerResizeHandlePos(doc_.boundsOf(a), D2D1::Point2F(), 4.0f);
+            if (std::hypot(pt.x - hdl.x, pt.y - hdl.y) <= 10.0f * dpi) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
                 return TRUE;
             }
@@ -4641,19 +4928,19 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             stepHoverAnim();
             return 0;
         }
+        if (wp == kTimerRepaint) {
+            KillTimer(hwnd_, kTimerRepaint);
+            repaintPending_ = false;
+            lastRepaintTick_ = GetTickCount64();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
         break;
 
     case WM_SMART_HIT: {
-        uint32_t seq = static_cast<uint32_t>(wp);
-        if (smartSelectEnabled_ && !hasSelection_ && dragMode_ == DragMode::None && seq == smartQuerySeq_ && !hoverLevelManual_) {
-            std::vector<RECT> chain;
-            if (smartSelector_.fetchResult(seq, chain) && !chain.empty()) {
-                hoverChain_ = std::move(chain);
-                hoverChainIdx_ = 0;
-                applyHoverTarget(hoverChain_[0], false);
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
-        }
+        // 后台查询完成：用当前鼠标点重取一次（命中缓存，主线程零阻塞）
+        if (!smartSelectEnabled_ || hasSelection_ || dragMode_ != DragMode::None) return 0;
+        updateHoverWindow(lastMousePt_);
         return 0;
     }
 
@@ -4667,7 +4954,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         if (textEditing_) {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
-            textFontSize_ = std::clamp(textFontSize_ + (delta > 0 ? 2.0f : -2.0f), 12.0f, 120.0f);
+            textFontSize_ = wheelScaleStep(textFontSize_, delta, 2.0f, 12.0f, 120.0f);
             updateTextCaret();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
@@ -4676,9 +4963,72 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             doc_.items()[selectedItem_].type == ToolType::Text) {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
             auto& a = doc_.itemsMut()[selectedItem_];
-            a.fontSize = std::clamp(a.fontSize + (delta > 0 ? 2.0f : -2.0f), 12.0f, 120.0f);
+            a.fontSize = wheelScaleStep(a.fontSize, delta, 2.0f, 12.0f, 120.0f);
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
+        }
+        if (hasSelection_) {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            // 水印工具：滚轮调字号（与二级栏字号滑块同一份默认值；选中其它图元时不抢滚轮）
+            if (activeTool_ == ToolType::Watermark && selectedItem_ < 0) {
+                activeWmFontSize_ = wheelScaleStep(activeWmFontSize_, delta, 2.0f, kMinFontSize, kMaxFontSize);
+                doc_.pushUndoSnapshot();
+                if (ensureWatermarkItem(false) >= 0) syncWatermarkToDoc();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size())) {
+                auto& a = doc_.itemsMut()[selectedItem_];
+                // 滚轮 = 操作工具条滑动条；选中图元只改它自己，不写回当前工具默认值。
+                // 遮挡强度与大小已拆成两个字段：马赛克/模糊只改强度（块/半径），笔刷直径与几何不动；
+                // 智能橡皮擦没有强度参数，滚轮不反应；其余工具仍改 strokeWidth（线宽/画笔粗细）
+                if (a.type == ToolType::Mosaic || a.type == ToolType::Blur) {
+                    a.maskStrength = wheelScaleStep(a.maskStrength, delta, 1.0f, kMinStrokeW, kMaxMaskStrength);
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                if (a.type == ToolType::SmartErase) return 0;
+                if (a.type == ToolType::Arrow || a.type == ToolType::Line ||
+                    a.type == ToolType::Step || a.type == ToolType::Pen ||
+                    a.type == ToolType::Highlighter || a.type == ToolType::Angle ||
+                    a.type == ToolType::Distance || a.type == ToolType::Triangle ||
+                    a.type == ToolType::Rect || a.type == ToolType::Ellipse) {
+                    a.strokeWidth = wheelScaleStep(a.strokeWidth, delta, 1.0f, kMinStrokeW, kMaxStrokeW);
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                if (a.type == ToolType::Magnifier) {
+                    // 3.C：放大镜滚轮维持只改内部放大倍率，尺寸交给右下角圆点
+                    const float z = std::clamp(
+                        std::round((a.zoom + (delta > 0 ? 0.2f : -0.2f)) * 10.0f) * 0.1f,
+                        kMinZoom, kMaxZoom);
+                    a.zoom = z;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            // 未选中具体图元：按当前工具调默认值（绘制新标注前的粗细与倍率）
+            if (activeTool_ == ToolType::Arrow || activeTool_ == ToolType::Line ||
+                activeTool_ == ToolType::Step || activeTool_ == ToolType::Mosaic ||
+                activeTool_ == ToolType::Blur ||
+                activeTool_ == ToolType::SmartErase || activeTool_ == ToolType::Pen ||
+                activeTool_ == ToolType::Highlighter || activeTool_ == ToolType::Angle ||
+                activeTool_ == ToolType::Distance || activeTool_ == ToolType::Triangle ||
+                activeTool_ == ToolType::Rect || activeTool_ == ToolType::Ellipse) {
+                const bool maskTool = (activeTool_ == ToolType::Mosaic || activeTool_ == ToolType::Blur ||
+                                       activeTool_ == ToolType::SmartErase);
+                strokeWFor(activeTool_) = wheelScaleStep(strokeWFor(activeTool_), delta, 1.0f, kMinStrokeW,
+                                                    maskTool ? kMaxMaskStrength : kMaxStrokeW);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (activeTool_ == ToolType::Magnifier) {
+                activeZoom_ = std::clamp(
+                    std::round((activeZoom_ + (delta > 0 ? 0.2f : -0.2f)) * 10.0f) * 0.1f,
+                    kMinZoom, kMaxZoom);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
         }
         break;
 
@@ -5014,14 +5364,20 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             measureActiveText(tb, tc, tlh);
             D2D1_RECT_F outer = D2D1::RectF(tb.left - 8.0f * dpi, tb.top - 6.0f * dpi,
                                             tb.right + 10.0f * dpi, tb.bottom + 6.0f * dpi);
-            if (std::hypot(pt.x - outer.right, pt.y - outer.bottom) <= 10.0f * dpi) {
+            // 框 / 手柄判定用局部点；hitTestActiveTextPos 内部已自带逆旋转，仍传世界点
+            POINT q = pt;
+            if (textEditAngle_ != 0.0f) {
+                D2D1_POINT_2F localPt = activeTextLocalPoint(D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y)));
+                q = POINT{ static_cast<LONG>(std::lround(localPt.x)), static_cast<LONG>(std::lround(localPt.y)) };
+            }
+            if (std::hypot(q.x - outer.right, q.y - outer.bottom) <= 10.0f * dpi) {
                 textResizingBox_ = true;
                 resizeStartFontSize_ = textFontSize_;
                 resizeStartBaseH_ = std::max(16.0f, outer.bottom - textPos_.y);
                 SetCapture(hwnd_);
                 return 0;
             }
-            if (pointInRectF(pt, tb)) {
+            if (pointInRectF(q, tb)) {
                 size_t pos = hitTestActiveTextPos(pt);
                 textCaret_ = pos;
                 if (!(GetKeyState(VK_SHIFT) & 0x8000)) {
@@ -5033,7 +5389,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
-            if (pointInRectF(pt, outer)) {
+            if (pointInRectF(q, outer)) {
                 textMovingBox_ = true;
                 SetCapture(hwnd_);
                 return 0;
@@ -5136,12 +5492,13 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
 
-        // 检测是否点中已选中角度标注的 3 个圆点端点手柄（直接拖拽微调顶点/任意一边）
+        // 检测是否点中已选中角度标注的 3 个端点手柄 + 弧中点半径手柄（端点优先）
         if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
             doc_.items()[selectedItem_].type == ToolType::Angle) {
             const auto& a = doc_.items()[selectedItem_];
-            D2D1_POINT_2F pts[3] = { a.start, a.end, a.angleEnd };
-            for (int k = 0; k < 3; ++k) {
+            D2D1_POINT_2F pts[4] = { a.start, a.end, a.angleEnd,
+                angleArcHandlePos(a.start, a.end, a.angleEnd, a.angleRange, 1.0f, a.angleArcR) };
+            for (int k = 0; k < 4; ++k) {
                 if (std::hypot(pt.x - pts[k].x, pt.y - pts[k].y) <= 10.0f * dpi) {
                     angleDragHandle_ = k;
                     movedAnnotation_ = false;
@@ -5152,16 +5509,181 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
         }
 
+        // 测量：命中起/终端点手柄 → 拖动改距离（无中间点、无整体缩放）
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Distance) {
+            const auto& a = doc_.items()[selectedItem_];
+            D2D1_POINT_2F pts[2] = { a.start, a.end };
+            for (int k = 0; k < 2; ++k) {
+                if (std::hypot(pt.x - pts[k].x, pt.y - pts[k].y) <= 10.0f * dpi) {
+                    distDragHandle_ = k;
+                    movedAnnotation_ = false;
+                    dragMode_ = DragMode::DragDistHandle;
+                    SetCapture(hwnd_);
+                    return 0;
+                }
+            }
+        }
+
+        // 三角形：命中已有顶点 → 拖动改位置；命中段中点柄 → 拖一次新增一个顶点（顶点优先）
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Triangle) {
+            const auto& a = doc_.items()[selectedItem_];
+            const auto v = triangleVertices(a.start, a.end, a.points);
+            for (size_t k = 0; k < v.size(); ++k) {
+                if (std::hypot(pt.x - v[k].x, pt.y - v[k].y) <= 10.0f * dpi) {
+                    triAnchorIdx_ = static_cast<int>(k);
+                    triSegIdx_ = -1;
+                    movedAnnotation_ = false;
+                    dragMode_ = DragMode::DragTriAnchor;
+                    SetCapture(hwnd_);
+                    return 0;
+                }
+            }
+            const auto handles = polygonMidHandles(v);
+            for (size_t k = 0; k < handles.size(); ++k) {
+                if (std::hypot(pt.x - handles[k].x, pt.y - handles[k].y) <= 10.0f * dpi) {
+                    triSegIdx_ = static_cast<int>(k);
+                    triAnchorIdx_ = -1;
+                    triSegPendingAdd_ = true;
+                    movedAnnotation_ = false;
+                    dragMode_ = DragMode::DragTriMidHandle;
+                    SetCapture(hwnd_);
+                    return 0;
+                }
+            }
+        }
+
+        // 直线：命中已有锚点 → 拖动改位置；命中段中点柄 → 拖一次新增一个锚点（锚点优先）
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Line) {
+            const auto& a = doc_.items()[selectedItem_];
+            const auto anchors = lineAnchorPoints(a.start, a.end, a.points);
+            for (size_t k = 0; k < anchors.size(); ++k) {
+                if (std::hypot(pt.x - anchors[k].x, pt.y - anchors[k].y) <= 10.0f * dpi) {
+                    lineAnchorIdx_ = static_cast<int>(k);
+                    movedAnnotation_ = false;
+                    dragMode_ = DragMode::DragLineAnchor;
+                    SetCapture(hwnd_);
+                    return 0;
+                }
+            }
+            const auto handles = lineMidHandles(anchors, a.arrowKind == ArrowKind::Curved);
+            for (size_t k = 0; k < handles.size(); ++k) {
+                if (std::hypot(pt.x - handles[k].x, pt.y - handles[k].y) <= 10.0f * dpi) {
+                    lineSegIdx_ = static_cast<int>(k);
+                    lineSegPendingAdd_ = true;
+                    movedAnnotation_ = false;
+                    dragMode_ = DragMode::DragLineMidHandle;
+                    SetCapture(hwnd_);
+                    return 0;
+                }
+            }
+        }
+
+        // 检测是否点中已选中箭头标注的头 / 中 / 尾三个控制点
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            doc_.items()[selectedItem_].type == ToolType::Arrow) {
+            const auto& a = doc_.items()[selectedItem_];
+            const D2D1_POINT_2F m = arrowMidPoint(a.start, a.end, a.arrowMid, a.arrowKind);
+            DragMode hitMode = DragMode::None;
+            if (std::hypot(pt.x - a.end.x, pt.y - a.end.y) <= 10.0f * dpi) hitMode = DragMode::DragArrowHead;
+            else if (std::hypot(pt.x - a.start.x, pt.y - a.start.y) <= 10.0f * dpi) hitMode = DragMode::DragArrowTail;
+            else if (std::hypot(pt.x - m.x, pt.y - m.y) <= 10.0f * dpi) hitMode = DragMode::DragArrowMid;
+            if (hitMode != DragMode::None) {
+                movedAnnotation_ = false;
+                dragMode_ = hitMode;
+                SetCapture(hwnd_);
+                return 0;
+            }
+        }
+
+        // 可旋转标注（文字 / 矩形 / 椭圆）的选中手柄：四角圆角柄 > 顶部旋转手柄 > 右下缩放手柄
+        if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            isRotatableToolOrdinal(static_cast<int>(doc_.items()[selectedItem_].type))) {
+            const auto& a = doc_.items()[selectedItem_];
+            const D2D1_RECT_F lr = rotatableLocalRect(a, 4.0f);
+            const D2D1_POINT_2F c = rectCenterF(lr);
+            const D2D1_RECT_F baseRc = (a.type == ToolType::Text) ? lr : makeNormRectF(a.start, a.end);
+            // 方形：四角内部控制点（优先，避免与右下缩放圆点抢命中）
+            if (a.type == ToolType::Rect) {
+                const auto handles = cornerHandlePositions(baseRc, 24.0f, a.textAngle);
+                for (int k = 0; k < 4; ++k) {
+                    if (std::hypot(pt.x - handles[k].x, pt.y - handles[k].y) <= 10.0f * dpi) {
+                        cornerDragIdx_ = k;
+                        cornerDragShift_ = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                        cornerDragStartR_ = a.cornerRadii;
+                        cornerDragStartProj_ = cornerRadiusProjection(
+                            baseRc, k,
+                            toLocalPoint(D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y)),
+                                         rectCenterF(baseRc), a.textAngle));
+                        movedAnnotation_ = false;
+                        dragMode_ = DragMode::DragCornerRadius;
+                        SetCapture(hwnd_);
+                        return 0;
+                    }
+                }
+            }
+            // 顶部旋转手柄（拖拽绕局部矩形中心旋转）
+            D2D1_POINT_2F hp = rotateHandlePos(lr, a.textAngle, 18.0f);
+            if (std::hypot(pt.x - hp.x, pt.y - hp.y) <= 10.0f * dpi) {
+                rotateLastPointer_ = static_cast<float>(std::atan2(pt.y - c.y, pt.x - c.x) * 180.0 / 3.14159265358979323846);
+                movedAnnotation_ = false;
+                dragMode_ = DragMode::RotateTextAnnotation;
+                SetCapture(hwnd_);
+                return 0;
+            }
+            // 矩形 / 椭圆：旋转后的右下角 → 几何整体缩放（文字走下面的字号缩放专用分支）
+            if (a.type != ToolType::Text) {
+                D2D1_POINT_2F corner = rotatedCorner(lr, a.textAngle);
+                if (std::hypot(pt.x - corner.x, pt.y - corner.y) <= 10.0f * dpi) {
+                    resizeItemSnapshot_ = a;
+                    resizeItemCenter_ = rectCenterF(baseRc);
+                    resizeItemBaseDist_ = std::max(1.0f, std::hypot(corner.x - resizeItemCenter_.x,
+                                                                     corner.y - resizeItemCenter_.y));
+                    movedAnnotation_ = false;
+                    dragMode_ = DragMode::ResizeItem;
+                    SetCapture(hwnd_);
+                    return 0;
+                }
+            }
+        }
+
         // 检测是否点中已选中文字标注的右下角缩放手柄（拉大拉小字号）
         if (selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
             doc_.items()[selectedItem_].type == ToolType::Text) {
             const auto& a = doc_.items()[selectedItem_];
-            auto b = doc_.boundsOf(a);
-            if (std::hypot(pt.x - (b.right + 4.0f), pt.y - (b.bottom + 4.0f)) <= 10.0f * dpi) {
+            auto sz = AnnotationDocument::textBoundsFor(a.text, a.fontSize, a.bold, a.italic, a.fontFamily);
+            D2D1_RECT_F lr = D2D1::RectF(a.start.x - 4.0f, a.start.y - 4.0f,
+                                         a.start.x + sz.width + 4.0f, a.start.y + sz.height + 4.0f);
+            D2D1_POINT_2F c{ (lr.left + lr.right) * 0.5f, (lr.top + lr.bottom) * 0.5f };
+            D2D1_POINT_2F corner = rotateAroundPoint(D2D1::Point2F(lr.right, lr.bottom), c, a.textAngle);
+            if (std::hypot(pt.x - corner.x, pt.y - corner.y) <= 10.0f * dpi) {
                 resizeStartFontSize_ = a.fontSize;
-                resizeStartBaseH_ = std::max(16.0f, (b.bottom + 4.0f) - a.start.y);
+                resizeStartBaseH_ = std::max(16.0f, lr.bottom - a.start.y);
                 movedAnnotation_ = false;
                 dragMode_ = DragMode::ResizeTextAnnotation;
+                SetCapture(hwnd_);
+                return 0;
+            }
+        }
+
+        // 右下角整体缩放圆点：按下存快照 + 固定中心 + 初始距，拖拽时按累计 factor 从快照重算
+        // 矩形/椭圆（可旋转）已在上方用 rotatedCorner 命中，这里排除以免重复命中
+        if (hasSelection_ && !textEditing_ && selectedItem_ >= 0 &&
+            selectedItem_ < static_cast<int>(doc_.items().size()) &&
+            hasCornerResize(doc_.items()[selectedItem_].type) &&
+            !isRotatableToolOrdinal(static_cast<int>(doc_.items()[selectedItem_].type))) {
+            const auto& a = doc_.items()[selectedItem_];
+            D2D1_RECT_F bb = doc_.boundsOf(a);
+            D2D1_POINT_2F c = rectCenterF(bb);
+            D2D1_POINT_2F hdl = cornerResizeHandlePos(bb, D2D1::Point2F(), 4.0f);
+            if (std::hypot(pt.x - hdl.x, pt.y - hdl.y) <= 10.0f * dpi) {
+                resizeItemSnapshot_ = a;
+                resizeItemCenter_ = c;
+                resizeItemBaseDist_ = std::max(1.0f, std::hypot(hdl.x - c.x, hdl.y - c.y));
+                movedAnnotation_ = false;
+                dragMode_ = DragMode::ResizeItem;
                 SetCapture(hwnd_);
                 return 0;
             }
@@ -5193,6 +5715,8 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         // 未命中已有图元时，执行当前标注工具的新建绘制（水印为一键满铺模式，无需拖拽新建）
         if (activeTool_ != ToolType::None && activeTool_ != ToolType::Watermark && pointInSelection(pt)) {
             if (activeTool_ == ToolType::Text) {
+                selectedItem_ = -1;
+                hoverItem_ = -1;
                 beginTextEdit(pt, -1);
                 return 0;
             }
@@ -5201,7 +5725,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 Annotation a;
                 a.type = ToolType::Step;
                 a.colorRgb = activeColor_;
-                a.strokeWidth = activeStrokeWidth_;
+                a.strokeWidth = strokeWFor(activeTool_);
                 a.stepNumber = doc_.nextStepNumber();
                 a.start = D2D1::Point2F((float)pt.x, (float)pt.y);
                 a.end = a.start;
@@ -5217,7 +5741,8 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             draftItem_ = Annotation{};
             draftItem_.type = activeTool_;
             draftItem_.colorRgb = activeColor_;
-            draftItem_.strokeWidth = activeStrokeWidth_;
+            draftItem_.strokeWidth = strokeWFor(activeTool_);
+            draftItem_.maskStrength = std::min(strokeWFor(activeTool_), kMaxMaskStrength);
             draftItem_.zoom = activeZoom_;
             draftItem_.magnifierRect = magnifierRectMode_;
             draftItem_.distUnit = activeDistUnit_;
@@ -5317,7 +5842,9 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
         if (textResizingBox_ && textEditing_) {
-            float curH = std::max(12.0f, static_cast<float>(pt.y) - textPos_.y);
+            // 缩放按文字局部坐标的垂直距离算，旋转态下先逆旋转鼠标点
+            D2D1_POINT_2F localPt = activeTextLocalPoint(D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y)));
+            float curH = std::max(12.0f, localPt.y - textPos_.y);
             textFontSize_ = std::clamp(resizeStartFontSize_ * (curH / resizeStartBaseH_), 12.0f, 120.0f);
             updateTextCaret();
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -5428,7 +5955,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         } else if (dragMode_ == DragMode::DrawAnnotation && hasDraft_) {
             float ex = static_cast<float>(pt.x);
             float ey = static_cast<float>(pt.y);
-            // 按住 Shift 锁定正方形/正圆，或锁定直线/箭头为 0°/45°/90° 方向
+            // 按住 Shift 锁定正方形/正圆，或锁定直线/距离为 0°/45°/90° 方向（箭头改用 Shift 判尾部尖）
             if (GetKeyState(VK_SHIFT) & 0x8000) {
                 float ddx = ex - draftItem_.start.x;
                 float ddy = ey - draftItem_.start.y;
@@ -5438,7 +5965,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     float side = std::max(std::abs(ddx), std::abs(ddy));
                     ex = draftItem_.start.x + (ddx >= 0 ? side : -side);
                     ey = draftItem_.start.y + (ddy >= 0 ? side : -side);
-                } else if (draftItem_.type == ToolType::Line || draftItem_.type == ToolType::Arrow ||
+                } else if (draftItem_.type == ToolType::Line ||
                            draftItem_.type == ToolType::Distance || draftItem_.type == ToolType::Angle) {
                     float len = std::hypot(ddx, ddy);
                     if (len > 1.0f) {
@@ -5450,6 +5977,10 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
             }
             draftItem_.end = D2D1::Point2F(ex, ey);
+            // 箭头绘制时 Shift 判「尾部尖 Tapered」，不再锁定 45° 方向（1.A）
+            if (draftItem_.type == ToolType::Arrow) {
+                draftItem_.arrowTapered = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            }
             if (draftItem_.type == ToolType::Pen || draftItem_.type == ToolType::Highlighter ||
                 ((draftItem_.type == ToolType::Mosaic || draftItem_.type == ToolType::Blur || draftItem_.type == ToolType::SmartErase) && !draftItem_.points.empty())) {
                 const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -5480,7 +6011,12 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             float ex = static_cast<float>(pt.x);
             float ey = static_cast<float>(pt.y);
-            if ((GetKeyState(VK_SHIFT) & 0x8000) && (angleDragHandle_ == 1 || angleDragHandle_ == 2)) {
+            if (angleDragHandle_ == 3) {
+                // 弧中点半径拖柄：只改弧半径，不动两条边与角度数值；上限为较短边，弧端点不得越界
+                const float maxR = angleArcMaxRadius(a.start, a.end, a.angleEnd);
+                a.angleArcR = std::clamp(std::hypot(ex - a.start.x, ey - a.start.y),
+                                         std::min(12.0f, maxR), maxR);
+            } else if ((GetKeyState(VK_SHIFT) & 0x8000) && (angleDragHandle_ == 1 || angleDragHandle_ == 2)) {
                 float ddx = ex - a.start.x;
                 float ddy = ey - a.start.y;
                 float len = std::hypot(ddx, ddy);
@@ -5496,6 +6032,104 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (angleDragHandle_ == 0) a.start = D2D1::Point2F(ex, ey);
             else if (angleDragHandle_ == 1) a.end = D2D1::Point2F(ex, ey);
             else if (angleDragHandle_ == 2) a.angleEnd = D2D1::Point2F(ex, ey);
+        } else if (dragMode_ == DragMode::DragDistHandle && distDragHandle_ >= 0 &&
+                   selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+                   doc_.items()[selectedItem_].type == ToolType::Distance) {
+            auto& a = doc_.itemsMut()[selectedItem_];
+            if (!movedAnnotation_) {
+                doc_.pushUndoSnapshot();
+                movedAnnotation_ = true;
+            }
+            const D2D1_POINT_2F cur = D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y));
+            if (distDragHandle_ == 0) a.start = cur;
+            else a.end = cur;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else if ((dragMode_ == DragMode::DragTriAnchor || dragMode_ == DragMode::DragTriMidHandle) &&
+                   selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+                   doc_.items()[selectedItem_].type == ToolType::Triangle) {
+            auto& a = doc_.itemsMut()[selectedItem_];
+            if (!movedAnnotation_) {
+                doc_.pushUndoSnapshot();
+                movedAnnotation_ = true;
+            }
+            const D2D1_POINT_2F cur = D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y));
+            // 首次操作先把派生 3 顶点固化进 points，之后形状完全由顶点序列决定
+            if (a.points.empty()) a.points = triangleVertices(a.start, a.end, a.points);
+            if (dragMode_ == DragMode::DragTriMidHandle) {
+                if (triSegPendingAdd_) {
+                    a.points.insert(a.points.begin() + triSegIdx_ + 1, cur);
+                    triSegPendingAdd_ = false;
+                    triAnchorIdx_ = triSegIdx_ + 1; // 后续持续更新这个新顶点
+                } else if (triAnchorIdx_ >= 0 && triAnchorIdx_ < static_cast<int>(a.points.size())) {
+                    a.points[triAnchorIdx_] = cur;
+                }
+            } else if (triAnchorIdx_ >= 0 && triAnchorIdx_ < static_cast<int>(a.points.size())) {
+                a.points[triAnchorIdx_] = cur;
+            }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else if ((dragMode_ == DragMode::DragLineAnchor || dragMode_ == DragMode::DragLineMidHandle) &&
+                   selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+                   doc_.items()[selectedItem_].type == ToolType::Line) {
+            auto& a = doc_.itemsMut()[selectedItem_];
+            if (!movedAnnotation_) {
+                doc_.pushUndoSnapshot();
+                movedAnnotation_ = true;
+            }
+            const D2D1_POINT_2F cur = D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y));
+            const bool fine = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (dragMode_ == DragMode::DragLineMidHandle) {
+                // 首次移动把新锚点插到该段中间，之后持续更新它 → 一段变两段，锚点 +1
+                if (lineSegPendingAdd_) {
+                    a.points.insert(a.points.begin() + lineSegIdx_, cur);
+                    lineSegPendingAdd_ = false;
+                } else {
+                    a.points[lineSegIdx_] = cur;
+                }
+                a.arrowKind = fine ? ArrowKind::Curved : ArrowKind::Elbow;
+            } else {
+                // 锚点索引：0=起点、末位=终点，中间是 a.points[k-1]
+                if (lineAnchorIdx_ == 0) a.start = cur;
+                else if (lineAnchorIdx_ == static_cast<int>(a.points.size()) + 1) a.end = cur;
+                else a.points[lineAnchorIdx_ - 1] = cur;
+            }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else if ((dragMode_ == DragMode::DragArrowHead || dragMode_ == DragMode::DragArrowTail ||
+                    dragMode_ == DragMode::DragArrowMid) &&
+                   selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+                   doc_.items()[selectedItem_].type == ToolType::Arrow) {
+            auto& a = doc_.itemsMut()[selectedItem_];
+            if (!movedAnnotation_) {
+                doc_.pushUndoSnapshot();
+                movedAnnotation_ = true;
+            }
+            const D2D1_POINT_2F cur = D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y));
+            const bool fine = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (dragMode_ == DragMode::DragArrowMid) {
+                // 拖中间点：不按 Shift 成折线、按 Shift 成曲线（曲线始终经过中间点）
+                a.arrowMid = cur;
+                a.arrowKind = fine ? ArrowKind::Curved : ArrowKind::Elbow;
+            } else {
+                // 头/尾端点：另一端与中间点都不动，只把当前端点跟到鼠标；2.B 取消 Shift 15° 吸附，全程自由角度不卡顿
+                if (dragMode_ == DragMode::DragArrowHead) a.end = cur;
+                else a.start = cur;
+            }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else if (dragMode_ == DragMode::RotateTextAnnotation && selectedItem_ >= 0 &&
+                   selectedItem_ < static_cast<int>(doc_.items().size())) {
+            auto& a = doc_.itemsMut()[selectedItem_];
+            if (!movedAnnotation_) {
+                doc_.pushUndoSnapshot();
+                movedAnnotation_ = true;
+            }
+            const D2D1_RECT_F lr = rotatableLocalRect(a, 4.0f);
+            D2D1_POINT_2F c = rectCenterF(lr);
+            float pointer = static_cast<float>(std::atan2(pt.y - c.y, pt.x - c.x) * 180.0 / 3.14159265358979323846);
+            float delta = pointer - rotateLastPointer_;
+            if (delta > 180.0f) delta -= 360.0f;
+            if (delta < -180.0f) delta += 360.0f;
+            // Shift 不再是 15° 吸附：改为 ×0.1 精细微调，指针极角保持连续，避免临界抖动
+            a.textAngle += rotationStep(delta, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+            rotateLastPointer_ = pointer;
         } else if (dragMode_ == DragMode::ResizeTextAnnotation && selectedItem_ >= 0 &&
                    selectedItem_ < static_cast<int>(doc_.items().size())) {
             auto& a = doc_.itemsMut()[selectedItem_];
@@ -5505,6 +6139,53 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             float curH = std::max(12.0f, static_cast<float>(pt.y) - a.start.y);
             a.fontSize = std::clamp(resizeStartFontSize_ * (curH / resizeStartBaseH_), 12.0f, 120.0f);
+        } else if (dragMode_ == DragMode::DragCornerRadius && cornerDragIdx_ >= 0 &&
+                   selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
+                   doc_.items()[selectedItem_].type == ToolType::Rect) {
+            // 方形四角圆角柄：鼠标逆旋转回局部后按角平分线投影增量改半径（按下不动不跳变）
+            auto& a = doc_.itemsMut()[selectedItem_];
+            if (!movedAnnotation_) {
+                doc_.pushUndoSnapshot();
+                movedAnnotation_ = true;
+            }
+            const D2D1_RECT_F rc = makeNormRectF(a.start, a.end);
+            const D2D1_POINT_2F localPt = toLocalPoint(
+                D2D1::Point2F(static_cast<float>(pt.x), static_cast<float>(pt.y)),
+                rectCenterF(rc), a.textAngle);
+            const float delta = cornerRadiusProjection(rc, cornerDragIdx_, localPt) - cornerDragStartProj_;
+            const float lim = cornerRadiusLimit(rc);
+            if (cornerDragShift_) {
+                for (int k = 0; k < 4; ++k)
+                    a.cornerRadii[k] = std::clamp(cornerDragStartR_[k] + delta, 0.0f, lim);
+            } else {
+                a.cornerRadii[cornerDragIdx_] = std::clamp(
+                    cornerDragStartR_[cornerDragIdx_] + delta, 0.0f, lim);
+            }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else if (dragMode_ == DragMode::ResizeItem && selectedItem_ >= 0 &&
+                   selectedItem_ < static_cast<int>(doc_.items().size())) {
+            // 右下角圆点整体缩放：按「当前鼠标到固定中心距离 / 初始距离」算累计 factor，
+            // 每帧从按下时快照重算，避免逐帧累积误差；中心固定不动，圆点不会跑。
+            if (!movedAnnotation_) {
+                doc_.pushUndoSnapshot();
+                movedAnnotation_ = true;
+            }
+            const float d = std::hypot(static_cast<float>(pt.x) - resizeItemCenter_.x,
+                                      static_cast<float>(pt.y) - resizeItemCenter_.y);
+            const float rawFactor = d / resizeItemBaseDist_;
+            const float factor = std::clamp(rawFactor, 0.15f, 6.0f); // 几何缩放仍 6 倍封顶
+            auto& a = doc_.itemsMut()[selectedItem_];
+            a = resizeItemSnapshot_;
+            const bool isAngle = (a.type == ToolType::Angle);
+            scaleItemGeometry(resizeItemCenter_, factor, a.start, a.end, a.points,
+                              isAngle ? &a.angleEnd : nullptr,
+                              isAngle ? &a.angleArcR : nullptr,
+                              (a.type == ToolType::Rect) ? &a.cornerRadii : nullptr);
+            // 序号圆圈半径由 strokeWidth 派生；宽度用未截断的比值，一次拖动即可到上限（几何仍 6 倍）
+            if (a.type == ToolType::Step)
+                a.strokeWidth = scaleClamped(resizeItemSnapshot_.strokeWidth, rawFactor,
+                                             kMinStrokeW, kMaxStrokeW);
+            InvalidateRect(hwnd_, nullptr, FALSE);
         } else if (dragMode_ == DragMode::PendingSelect) {
             float moved = std::hypot(static_cast<float>(pt.x - dragStartPt_.x),
                                      static_cast<float>(pt.y - dragStartPt_.y));
@@ -5514,6 +6195,8 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     if (pendingSelectIdx_ >= 0 && pendingSelectIdx_ < static_cast<int>(doc_.items().size())) {
                         selectedItem_ = pendingSelectIdx_;
                         hoverItem_ = selectedItem_;
+                        adoptSelectedTool(doc_.items()[selectedItem_].type, activeTool_,
+                                          lastShapeTool_, lastBrushTool_, lastMaskTool_);
                         pendingSelectIdx_ = -1;
                         dragMode_ = DragMode::MoveAnnotation;
                         doc_.pushUndoSnapshot();
@@ -5537,7 +6220,8 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     draftItem_ = Annotation{};
                     draftItem_.type = activeTool_;
                     draftItem_.colorRgb = activeColor_;
-                    draftItem_.strokeWidth = activeStrokeWidth_;
+                    draftItem_.strokeWidth = strokeWFor(activeTool_);
+                    draftItem_.maskStrength = std::min(strokeWFor(activeTool_), kMaxMaskStrength);
                     draftItem_.zoom = activeZoom_;
             draftItem_.magnifierRect = magnifierRectMode_;
             draftItem_.distUnit = activeDistUnit_;
@@ -5643,7 +6327,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
         }
 
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        requestRepaint();
         return 0;
     }
 
@@ -5730,6 +6414,8 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (pendingSelectIdx_ >= 0 && pendingSelectIdx_ < static_cast<int>(doc_.items().size())) {
                 selectedItem_ = pendingSelectIdx_;
                 hoverItem_ = selectedItem_;
+                adoptSelectedTool(doc_.items()[selectedItem_].type, activeTool_,
+                                  lastShapeTool_, lastBrushTool_, lastMaskTool_);
             }
             pendingSelectIdx_ = -1;
         } else if (dragMode_ == DragMode::MoveAnnotation) {
@@ -5789,6 +6475,11 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             dragMode_ = DragMode::None;
             resizeHandle_ = -1;
             angleDragHandle_ = -1;
+            distDragHandle_ = -1;
+            cornerDragIdx_ = -1;
+            triAnchorIdx_ = -1;
+            triSegIdx_ = -1;
+            triSegPendingAdd_ = false;
             ReleaseCapture();
             if (finishedMode == DragMode::PendingSelect || finishedMode == DragMode::DrawAnnotation ||
                 finishedMode == DragMode::AddRegion) {
@@ -5903,6 +6594,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 hoverRegionIdx_ = -1;
                 doc_.clear();
                 selectedItem_ = -1;
+                hoverChain_.clear();   // 清链后下一次必定回最细一级（链不同 → 索引归零）
                 updateHoverWindow(pt);
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -6050,12 +6742,13 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         // 取色放大镜显示期间：按 Shift 一键切换 HEX / RGB 格式，按 C 复制当前格式色值
         const bool magVisible = !hasSelection_ || addingRegion_ || dragMode_ == DragMode::NewSelection || dragMode_ == DragMode::ResizeSelection;
         if (!hasSelection_ && dragMode_ == DragMode::None && wp == VK_TAB && hoverChain_.size() > 1) {
-            int n = static_cast<int>(hoverChain_.size());
-            int step = shift ? -1 : 1;
-            hoverChainIdx_ = (hoverChainIdx_ + step + n) % n;
-            hoverLevelManual_ = true;
-            applyHoverTarget(hoverChain_[static_cast<size_t>(hoverChainIdx_)], false);
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            const int n = static_cast<int>(hoverChain_.size());
+            const int next = hoverChainIdx_ + (shift ? -1 : 1);
+            if (next < 0 || next >= n) return 0;   // 到头停，不再循环回弹
+            hoverChainIdx_ = next;
+            // 智能选区保留缓动动画；普通选区维持原本 0 动画的瞬切手感
+            applyHoverTarget(hoverChain_[static_cast<size_t>(hoverChainIdx_)], !smartSelectEnabled_);
+            requestRepaint();
             return 0;
         }
         if (magVisible && wp == VK_SHIFT && ((lp & 0x40000000) == 0)) {

@@ -81,7 +81,7 @@ namespace {
 
 struct EnumCtx {
     RECT virtualBounds;
-    DWORD selfPid;
+    const std::vector<HWND>* exclude = nullptr;
     std::vector<WindowCandidate> out;
 };
 
@@ -89,9 +89,12 @@ BOOL CALLBACK enumWinProc(HWND hwnd, LPARAM lp) {
     auto* ctx = reinterpret_cast<EnumCtx*>(lp);
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
 
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == ctx->selfPid) return TRUE;
+    // 只跳过调用方指定的自身浮层（截图/录像遮罩、工具条）；同进程的普通窗口照常参与
+    if (ctx->exclude) {
+        for (HWND e : *ctx->exclude) {
+            if (e && e == hwnd) return TRUE;
+        }
+    }
 
     // 排除 UWP 隐藏（Cloaked）窗口
     DWORD cloaked = 0;
@@ -288,10 +291,11 @@ bool encodeImageToWicStream(const ImageBuffer& img, REFGUID containerFormat, ISt
 
 } // namespace
 
-std::vector<WindowCandidate> enumerateTopWindows(const RECT& virtualBounds) {
+std::vector<WindowCandidate> enumerateTopWindows(const RECT& virtualBounds,
+                                                 const std::vector<HWND>& exclude) {
     EnumCtx ctx{};
     ctx.virtualBounds = virtualBounds;
-    ctx.selfPid = GetCurrentProcessId();
+    ctx.exclude = &exclude;
     EnumWindows(enumWinProc, reinterpret_cast<LPARAM>(&ctx));
     return ctx.out;
 }
@@ -461,6 +465,47 @@ bool loadImageFromFile(const std::wstring& path, ImageBuffer& outImg) {
                                       static_cast<UINT>(outImg.pixels.size()), outImg.pixels.data()));
 }
 
+bool loadImageFromPngResource(int resId, ImageBuffer& outImg) {
+    if (!gfx().init()) return false;
+    HRSRC res = FindResourceW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(resId), MAKEINTRESOURCEW(10) /*RT_RCDATA*/);
+    if (!res) return false;
+    const DWORD size = SizeofResource(GetModuleHandleW(nullptr), res);
+    HGLOBAL mem = LoadResource(GetModuleHandleW(nullptr), res);
+    if (size == 0 || !mem) return false;
+    const void* data = LockResource(mem);
+    if (!data) return false;
+
+    // CreateStreamOnHGlobal(TRUE) 让流自己复制一份数据，EXE 资源内存无需长期锁定
+    ComPtr<IStream> stream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, stream.GetAddressOf())) || !stream) return false;
+    ULONG written = 0;
+    if (FAILED(stream->Write(data, size, &written)) || written != size) return false;
+    LARGE_INTEGER zero{};
+    stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+
+    ComPtr<IWICBitmapDecoder> dec;
+    if (FAILED(gfx().wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad,
+                                                  dec.GetAddressOf())) || !dec) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(dec->GetFrame(0, frame.GetAddressOf())) || !frame) return false;
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(gfx().wic->CreateFormatConverter(conv.GetAddressOf())) || !conv) return false;
+    if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA,
+                                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+    UINT w = 0, h = 0;
+    if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0) return false;
+    if (static_cast<uint64_t>(w) * h > kMaxImagePixels) return false; // 病态尺寸直接拒绝，避免 GB 级分配崩掉进程
+    outImg.width = static_cast<int>(w);
+    outImg.height = static_cast<int>(h);
+    outImg.pixels.resize(static_cast<size_t>(w) * h * 4);
+    return SUCCEEDED(conv->CopyPixels(nullptr, static_cast<UINT>(w * 4),
+                                      static_cast<UINT>(outImg.pixels.size()), outImg.pixels.data()));
+}
+
 bool pickSaveImagePath(HWND owner, std::wstring& outPath) {
     std::time_t now = std::time(nullptr);
     std::tm tmNow{};
@@ -512,6 +557,7 @@ bool decodeWicStreamToBuffer(IStream* stream, ImageBuffer& outImg) {
 
     UINT w = 0, h = 0;
     if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0) return false;
+    if (static_cast<uint64_t>(w) * h > kMaxImagePixels) return false; // 病态尺寸直接拒绝，避免 GB 级分配崩掉进程
     outImg.width = static_cast<int>(w);
     outImg.height = static_cast<int>(h);
     outImg.pixels.resize(static_cast<size_t>(w) * h * 4);
@@ -597,10 +643,12 @@ bool readClipboardImageOrText(ImageBuffer& outImg) {
                 HGLOBAL copy = GlobalAlloc(GMEM_MOVEABLE, sz);
                 if (copy) {
                     void* dst = GlobalLock(copy);
-                    std::memcpy(dst, p, sz);
-                    GlobalUnlock(copy);
+                    if (dst) {
+                        std::memcpy(dst, p, sz);
+                        GlobalUnlock(copy);
+                    }
                     ComPtr<IStream> st;
-                    if (SUCCEEDED(CreateStreamOnHGlobal(copy, TRUE, &st))) {
+                    if (dst && SUCCEEDED(CreateStreamOnHGlobal(copy, TRUE, &st))) {
                         if (decodeWicStreamToBuffer(st.Get(), outImg)) {
                             GlobalUnlock(h);
                             CloseClipboard();
@@ -619,7 +667,8 @@ bool readClipboardImageOrText(ImageBuffer& outImg) {
     if (IsClipboardFormatAvailable(CF_BITMAP)) {
         auto hBmp = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
         BITMAP bm{};
-        if (hBmp && GetObjectW(hBmp, sizeof(bm), &bm) > 0 && bm.bmWidth > 0 && bm.bmHeight > 0) {
+        if (hBmp && GetObjectW(hBmp, sizeof(bm), &bm) > 0 && bm.bmWidth > 0 && bm.bmHeight > 0 &&
+            static_cast<uint64_t>(bm.bmWidth) * bm.bmHeight <= kMaxImagePixels) {
             HDC hdc = GetDC(nullptr);
             BITMAPINFO bmi{};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
