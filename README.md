@@ -11,15 +11,19 @@
 
 **YGShot** 是一款基于 **C++20 / Win32 / Direct3D 11 / Direct2D 1.1 / DirectComposition / DirectWrite / Media Foundation** 原生开发的 Windows 绿色便携一体化工具：**屏幕录制、视频剪辑、截图标注、演示画布、60FPS 滚动长截图、离线 OCR、离线中英互译、桌面贴图与截图收藏管理**，全部收在一个 exe 里。
 
+设计理念：
+免费，绿色，低占用，高性能
+拒绝繁琐的设置界面，拒绝上面一大堆东西看的眼花缭乱！（对， 我就是点名snow-shot）
+
 静态链接 MSVC 运行时（`/MT`），无需安装、不写脏目录，**单文件 `YGShot.exe`（约 13.7 MB，已内置离线 PP-OCRv6 Tiny 模型）** 开箱即用；所有配置与数据 100% 存储于程序同目录。
 
 ## 本版新增（1.3）
 
-1.3 是一次**能力扩容**版本，核心是把「录」这条腿补齐：
+1.3 是一次**能力扩容**版本，核心是把「录制，剪辑」这条腿补齐：
 
 - **屏幕录制**：DXGI / WGC / GDI 三路采集，Media Foundation H.264 硬件编码，系统声 + 麦克风双路混音，摄像头画中画，MP4 / GIF 双格式
-- **视频剪辑**：录完自动进剪辑器 —— 裁剪、删中间段、`0.25x~4x` 变速、贝塞尔运镜、点击波纹与按键 OSD 叠加；无剪辑走压缩样本直拷，**零重编码秒出**
-- 截图、演示画布、长截图、OCR / 翻译、贴图、收藏夹等原有能力全部保留，并与录制链路复用同一套读帧器、Direct2D 自绘控件与 Toast
+- **视频剪辑**：录完自动进剪辑器 —— 裁剪、删中间段、`0.25x~4x` 变速、自动运镜、点击波纹与按键 OSD 叠加；无剪辑走压缩样本直拷，**零重编码秒出**
+- 截图、演示画布、长截图、OCR / 翻译、贴图、收藏夹等原有能力全部保留，并在原有基础上全部细节优化！ 
 
 ---
 
@@ -70,7 +74,7 @@
 - 后台 **Latest-Wins 异步 Scrubbing** 解码线程 + GPU 硬件源矩形，**60fps 零卡顿实时运镜预览**，可顺滑停在删减段内预览
 - 录制期间已预采样 32 张胶片缩略图（96×54，< 660KB），进入剪辑界面 **0ms 秒出**，无需等待解码
 
-### 非线性贝塞尔运镜
+### 自动运镜
 - **自动运镜**（由 `Alt + Z` 打点与鼠标轨迹生成）+ **手动运镜**（紫色 4 角放大选区框，焦点定位与倍率滑块双向联动）
 - 三档缓动：**三次平滑 / 五次电影 / 弹簧**
 - 相邻镜头**直连平移平滑衔接**；跟随鼠标**阻尼 `0 ~ 100%`**；运镜**运动模糊 `0 ~ 100%`**
@@ -187,16 +191,6 @@ dist/
    ```
 3. 成品输出到 `dist\YGShot.exe`
 
-### 内置 CLI 自测
-```powershell
-.\dist\YGShot.exe --record-test    # 录屏内核 + MF 编解码像素往返（含 NV12 步长/2D 锁定）
-.\dist\YGShot.exe --scroll-test    # 长截图三场景压力测试（固定顶底栏 / 底部渐变+悬浮按钮 / 超速失配回滚）
-.\dist\YGShot.exe --history-test   # 收藏夹持久化、标签分组与多关键词检索
-.\dist\YGShot.exe --region-test    # 选区合并与异形透明合成
-.\dist\YGShot.exe --bench-capture  # DXGI vs GDI 抓屏耗时基准
-```
-
----
 
 ## 项目源码结构
 
@@ -262,11 +256,22 @@ YGShot/
 
 YGShot 在设计、交互质感与推理管线上参考或集成了下列项目与组件，特此致谢：
 
-- **[Snow Shot](https://github.com/mg-chao/snow-shot)** —— 原图覆盖式 OCR / 划线翻译交互与截图工具条界面质感的直接灵感来源。本项目的覆盖层排版、悬浮胶囊提示、设置中心布局都向它致敬，特此鸣谢。
-- **sniplite**（MrTangLuyao/sniplite）—— 截图管线与标注工具交互参考。
+这里列的不是客套致谢，而是**真实落到代码里的实现**，逐条可核对（详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)）：
+
+- **[Snow Shot](https://github.com/mg-chao/snow-shot)**（GPL-3.0-or-later）—— 截图智能选区的框体缓动时长、窗口 / UI 控件层级吸附与视觉补盲、选区紧凑合并、OKLab 主背景色提取、倾斜校正；覆盖层排版与悬浮胶囊提示的交互质感也向它致敬。
+- **[Recordly](https://github.com/webadderallorg/Recordly)**（AGPL-3.0）—— 剪辑器运镜弹簧曲线与 240Hz 预采样、时间轴分段模型、相邻镜头 900ms 直连、自动缩放聚类阈值、定向运动模糊。
+- **[PastePlus](https://github.com/k7airos/PastePlus)**（GPL-3.0）—— 录屏 WASAPI 音频双路径采集、`IAudioClient` 二次初始化规避、QPC 按音频包尾换算期望帧号。
+- **[FoxRec](https://github.com/uinaqx/FoxRec)**（MIT）—— 运镜贝塞尔求解器（先 7 次牛顿迭代、不收敛退回 18 次二分）与三 / 五次贝塞尔控制点。
+- **[openscreen](https://github.com/getopenscreen/openscreen)**（MIT）—— 录屏丢帧时以 `devicePosition` 间隔检测补帧的回退思路。
+- **sniplite**（MrTangLuyao/sniplite，MIT）—— PP-OCRv6 Tiny 推理管线、表格还原、长截图拼接与无边框 OCR 面板。
 - **SnowAir**（CM-idea/SnowAir）—— 设置中心热键分类与配置项组织方式参考。
 - **ONNX Runtime** / **PaddleOCR** —— 离线 OCR 推理引擎与 PP-OCRv6 Tiny 检测识别模型。
 - **Bergamot Translator** / **Mozilla Firefox Translations** —— 离线中英翻译模型与推理管线。
 - **[quirc](https://github.com/dlbeer/quirc)**（dlbeer/quirc）—— 纯 C 二维码解码库，ISC 许可。
 
-完整开源许可与版权声明请参阅 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+## 开源许可
+
+本项目以 **GNU Affero General Public License v3.0（AGPL-3.0）** 发布。你可以自由使用、修改、分发，也可以商业销售，但**分发时必须一并提供完整对应源码**，且不得附加额外限制。
+
+- 许可全文：[LICENSE](./LICENSE)
+- 第三方组件、版权与用途清单：[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)

@@ -21,3 +21,6 @@ assets/translate_zh_en.zip
 *.user
 Thumbs.db
 Desktop.ini
+
+# 仅作实现参考的上游仓库源码，不得入库（snow-shot 为 GPL-3.0-or-later）
+third_party/snow-shot/

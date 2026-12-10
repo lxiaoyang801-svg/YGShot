@@ -2006,7 +2006,7 @@ void renderSettingsWindow(SettingsWinState* st) {
                      D2D1::RectF(innerL, innerT, innerR, innerT + 24.0f * d), kColTextPrimary);
 
         float cardTop = innerT + 38.0f * d;
-        float cardH = 172.0f * d;
+        float cardH = 196.0f * d;
         D2D1_RECT_F infoCard = D2D1::RectF(innerL, cardTop, innerR, cardTop + cardH);
         rt->FillRoundedRectangle(D2D1::RoundedRect(infoCard, 11.0f * d, 11.0f * d), setBrush(st, 0xFAFBFC));
         rt->DrawRoundedRectangle(D2D1::RoundedRect(infoCard, 11.0f * d, 11.0f * d), setBrush(st, kColBorder), 1.0f * d);
@@ -2072,6 +2072,11 @@ void renderSettingsWindow(SettingsWinState* st) {
                      D2D1::RectF(tx, iy + 34.0f * d, std::max(tx + 40.0f * d, trR), iy + 58.0f * d), kColAccent);
         drawTextFast(st, st->fmtSmall.Get(), L"免费、简洁、高效、极速",
                      D2D1::RectF(tx, iy + 62.0f * d, std::max(tx + 40.0f * d, trR), iy + 82.0f * d), kColTextSecond);
+
+        // 开源许可标注（卡片底部一行，11dp 单行，宽度已按 innerR 收敛，不换行不溢出）
+        drawTextFast(st, st->fmtSmall.Get(), L"开源许可：GNU AGPL-3.0 · 第三方声明见 THIRD_PARTY_NOTICES.md",
+                     D2D1::RectF(ix, cardTop + 168.0f * d, innerR - 24.0f * d, cardTop + 186.0f * d),
+                     kColTextSecond);
 
         // 底部 GitHub 仓库按钮（点击默认浏览器打开）
         bool hovGh = st->hoverAboutGithub;
