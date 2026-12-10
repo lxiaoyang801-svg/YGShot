@@ -7,6 +7,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%207%20SP1%20%2F%2010%20%2F%2011%20x64-0284c7.svg)](https://github.com/lxiaoyang801-svg/YGShot)
 [![Language](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://github.com/lxiaoyang801-svg/YGShot)
 [![Portable](https://img.shields.io/badge/Portable-Single%20EXE-16a34a.svg)](https://github.com/lxiaoyang801-svg/YGShot)
+[![License](https://img.shields.io/badge/License-AGPL--3.0-orange.svg)](./LICENSE)
 [![QQ Group](https://img.shields.io/badge/QQ%E4%BA%A4%E6%B5%81%E7%BE%A4-1136968890-12b7f5.svg)](#-加入-qq-交流群)
 
 **YGShot** 是一款基于 **C++20 / Win32 / Direct3D 11 / Direct2D 1.1 / DirectComposition / DirectWrite / Media Foundation** 原生开发的 Windows 绿色便携一体化工具：**屏幕录制、视频剪辑、截图标注、演示画布、60FPS 滚动长截图、离线 OCR、离线中英互译、桌面贴图与截图收藏管理**，全部收在一个 exe 里。
@@ -254,9 +255,7 @@ YGShot/
 
 ## 致谢与第三方声明
 
-YGShot 在设计、交互质感与推理管线上参考或集成了下列项目与组件，特此致谢：
-
-这里列的不是客套致谢，而是**真实落到代码里的实现**，逐条可核对（详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)）：
+YGShot 在设计、交互与推理管线上移植或集成了下列项目，**这里列的不是客套致谢，而是真实落到代码里的实现**，逐条可核对（详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)）：
 
 - **[Snow Shot](https://github.com/mg-chao/snow-shot)**（GPL-3.0-or-later）—— 截图智能选区的框体缓动时长、窗口 / UI 控件层级吸附与视觉补盲、选区紧凑合并、OKLab 主背景色提取、倾斜校正；覆盖层排版与悬浮胶囊提示的交互质感也向它致敬。
 - **[Recordly](https://github.com/webadderallorg/Recordly)**（AGPL-3.0）—— 剪辑器运镜弹簧曲线与 240Hz 预采样、时间轴分段模型、相邻镜头 900ms 直连、自动缩放聚类阈值、定向运动模糊。
@@ -269,9 +268,13 @@ YGShot 在设计、交互质感与推理管线上参考或集成了下列项目�
 - **Bergamot Translator** / **Mozilla Firefox Translations** —— 离线中英翻译模型与推理管线。
 - **[quirc](https://github.com/dlbeer/quirc)**（dlbeer/quirc）—— 纯 C 二维码解码库，ISC 许可。
 
+---
+
 ## 开源许可
 
 本项目以 **GNU Affero General Public License v3.0（AGPL-3.0）** 发布。你可以自由使用、修改、分发，也可以商业销售，但**分发时必须一并提供完整对应源码**，且不得附加额外限制。
+
+Copyright (C) 2026 YGShot contributors（https://github.com/lxiaoyang801-svg/YGShot）
 
 - 许可全文：[LICENSE](./LICENSE)
 - 第三方组件、版权与用途清单：[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)
