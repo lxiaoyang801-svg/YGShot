@@ -9,7 +9,6 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <strmif.h>
-#include <codecapi.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <ksmedia.h>
@@ -1900,18 +1899,6 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                     MFSetAttributeRatio(iv.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
                     if (FAILED(w->SetInputMediaType(vs, iv.Get(), nullptr))) return false;
 
-                    auto tryTuneSpeed = [&]() {
-                        if (!fastTuning) return;
-                        ComPtr<ICodecAPI> codecApi;
-                        if (SUCCEEDED(w->GetServiceForStream(vs, GUID_NULL, IID_PPV_ARGS(&codecApi))) && codecApi) {
-                            VARIANT v{};
-                            v.vt = VT_UI4;
-                            v.ulVal = 25; // 偏向高编码吞吐速度（0最快~100最慢），驱动不支持时静默忽略绝不报错
-                            (void)codecApi->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
-                        }
-                    };
-                    tryTuneSpeed();
-
                     if (hasAnyAudio) {
                         ComPtr<IMFMediaType> oa, ia;
                         MFCreateMediaType(oa.GetAddressOf());
@@ -1934,7 +1921,6 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                         }
                     }
                     if (FAILED(w->BeginWriting())) return false;
-                    tryTuneSpeed();
                     return true;
                 };
 

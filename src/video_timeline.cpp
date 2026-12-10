@@ -2105,4 +2105,163 @@ int runRecordSelfTestCli() {
     return 0;
 }
 
+// CLI 导出像素闸门（YGShot.exe --export-pixel-test）
+// 目的：后续任何"导出提速"若动了像素/色彩，必须在编译阶段被这里拦住，而不是靠人工肉眼比对。
+// 覆盖导出共用的三处：convertBgraTopDownToNv12 的 601 系数、H.264/NV12 编码配置、MfVideoFrameReader。
+// 边界：不直接调用 VideoEditorWindow::exportWorker（窗口私有成员，端到端化需大重构，本轮不做）。
+int runExportPixelTestCli() {
+    constexpr int TW = 320, TH = 240, TFPS = 30;
+    const size_t pxCount = static_cast<size_t>(TW) * TH;
+    const size_t stride = static_cast<size_t>(TW) * 4;
+
+    // 1) 高信息量测试图：上半四象限纯色（测色彩）+ 高频竖条纹（测糊）+ 灰阶（测范围）
+    std::vector<uint8_t> src(pxCount * 4, 255);
+    for (int y = 0; y < TH; ++y) {
+        for (int x = 0; x < TW; ++x) {
+            uint8_t* p = src.data() + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4;
+            if (y < TH / 2) {
+                if (x < TW / 2) { p[0] = 20;  p[1] = 20;  p[2] = 235; }  // 红
+                else            { p[0] = 20;  p[1] = 220; p[2] = 20;  }  // 绿
+            } else if (y < TH * 3 / 4) {
+                const uint8_t v = ((x / 2) & 1) ? 235 : 20;               // 每 2px 黑白跳变
+                p[0] = p[1] = p[2] = v;
+            } else {
+                p[0] = p[1] = p[2] = static_cast<uint8_t>(x * 255 / (TW - 1));
+            }
+            p[3] = 255;
+        }
+    }
+
+    // 2) 锁死 601 系数：取纯红块内部 2x2，Y/U/V 必须等于 BT.601 Studio 的定点结果。
+    //    上轮"脱色"就是把这里换成 709；任何人改系数都会在这里直接 return 70。
+    std::vector<uint8_t> nv12(pxCount * 3 / 2);
+    convertBgraTopDownToNv12(src.data(), TW, TH, nv12.data());
+    {
+        const uint8_t* uv = nv12.data() + pxCount;
+        const int yv = nv12[10 * TW + 10];
+        const int u  = uv[5 * TW + 10];
+        const int v  = uv[5 * TW + 11];
+        // Y=((66R+129G+25B+128)>>8)+16=89, U=((-38R-74G+112B+128)>>8)+128=97, V=((112R-94G-18B+128)>>8)+128=222
+        if (std::abs(yv - 89) > 2 || std::abs(u - 97) > 2 || std::abs(v - 222) > 2) return 70;
+    }
+
+    // 3) 与导出同款的 H.264/NV12 配置编码，再用产品读帧器解回 BGRA
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
+        if (SUCCEEDED(coHr)) CoUninitialize();
+        return 71;
+    }
+    wchar_t tmpDir[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmpDir);
+    const std::wstring mp4 = std::wstring(tmpDir) + L"ygshot_export_pixel_test.mp4";
+    DeleteFileW(mp4.c_str());
+
+    int err = 0;
+    {
+        ComPtr<IMFSinkWriter> w;
+        DWORD vs = 0;
+        if (FAILED(MFCreateSinkWriterFromURL(mp4.c_str(), nullptr, nullptr, w.GetAddressOf())) || !w) {
+            err = 72;
+        } else {
+            ComPtr<IMFMediaType> ov, iv;
+            MFCreateMediaType(ov.GetAddressOf());
+            ov->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            ov->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+            ov->SetUINT32(MF_MT_AVG_BITRATE, 2000000);
+            ov->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            MFSetAttributeSize(ov.Get(), MF_MT_FRAME_SIZE, TW, TH);
+            MFSetAttributeRatio(ov.Get(), MF_MT_FRAME_RATE, TFPS, 1);
+            MFSetAttributeRatio(ov.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+            MFCreateMediaType(iv.GetAddressOf());
+            iv->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            iv->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+            iv->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            iv->SetUINT32(MF_MT_DEFAULT_STRIDE, TW);
+            MFSetAttributeSize(iv.Get(), MF_MT_FRAME_SIZE, TW, TH);
+            MFSetAttributeRatio(iv.Get(), MF_MT_FRAME_RATE, TFPS, 1);
+            MFSetAttributeRatio(iv.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+            if (FAILED(w->AddStream(ov.Get(), &vs)) ||
+                FAILED(w->SetInputMediaType(vs, iv.Get(), nullptr)) ||
+                FAILED(w->BeginWriting())) {
+                err = 73;
+            } else {
+                const LONGLONG fDur = 10000000LL / TFPS;
+                for (int f = 0; f < 10; ++f) {
+                    ComPtr<IMFMediaBuffer> b;
+                    MFCreateMemoryBuffer(static_cast<DWORD>(nv12.size()), b.GetAddressOf());
+                    BYTE* dst = nullptr;
+                    b->Lock(&dst, nullptr, nullptr);
+                    std::memcpy(dst, nv12.data(), nv12.size());
+                    b->Unlock();
+                    b->SetCurrentLength(static_cast<DWORD>(nv12.size()));
+                    ComPtr<IMFSample> s;
+                    MFCreateSample(s.GetAddressOf());
+                    s->AddBuffer(b.Get());
+                    s->SetSampleTime(f * fDur);
+                    s->SetSampleDuration(fDur);
+                    w->WriteSample(vs, s.Get());
+                }
+                if (FAILED(w->Finalize())) err = 74;
+            }
+        }
+    }
+
+    std::vector<uint8_t> dec;
+    if (err == 0) {
+        MfVideoFrameReader reader;
+        if (!reader.open(mp4, false) || reader.width() != TW || reader.height() != TH) err = 75;
+        else if (!reader.readFrameAt(0, dec) || dec.size() != pxCount * 4) err = 76;
+        reader.close();
+    }
+    DeleteFileW(mp4.c_str());
+    MFShutdown();
+    if (SUCCEEDED(coHr)) CoUninitialize();
+    if (err) return err;
+
+    // 4) 保真度：全帧平均通道差 + 高频区细节保留率
+    auto meanAbs = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) -> double {
+        double s = 0;
+        for (size_t i = 0; i < pxCount; ++i) {
+            const uint8_t* p = a.data() + i * 4;
+            const uint8_t* q = b.data() + i * 4;
+            s += std::abs(int(p[0]) - int(q[0])) + std::abs(int(p[1]) - int(q[1])) + std::abs(int(p[2]) - int(q[2]));
+        }
+        return s / (static_cast<double>(pxCount) * 3.0);
+    };
+    auto detail = [&](const std::vector<uint8_t>& a) -> double {
+        double s = 0; int n = 0;
+        for (int y = TH / 2; y < TH * 3 / 4; ++y) {
+            for (int x = 1; x < TW; ++x) {
+                const uint8_t* p = a.data() + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4;
+                s += std::abs(int(p[1]) - int(p[-3]));   // 前一像素 G
+                ++n;
+            }
+        }
+        return n ? s / n : 0.0;
+    };
+    const double good = meanAbs(src, dec);
+    const double ratio = detail(src) > 0.01 ? detail(dec) / detail(src) : 0.0;
+    if (good > 25.0) return 77;      // 编码链路整体偏色/花屏
+    if (ratio < 0.40) return 78;     // 高频细节被抹掉（降质/降码率/降质量预设）
+
+    // 5) 负向灵敏度自检：人为注入"整体脱色"与"右半段落跳色"，证明上面的度量确实能抓到色彩事故。
+    //    纯算术、不依赖硬件，跨机器结果一致。
+    std::vector<uint8_t> tinted = dec;
+    for (size_t i = 0; i < pxCount; ++i) {
+        tinted[i * 4 + 0] = static_cast<uint8_t>(tinted[i * 4 + 0] * 0.85);
+        tinted[i * 4 + 1] = static_cast<uint8_t>(tinted[i * 4 + 1] * 0.85);
+        tinted[i * 4 + 2] = static_cast<uint8_t>(tinted[i * 4 + 2] * 0.85);
+    }
+    if (meanAbs(dec, tinted) < 8.0) return 79;          // 度量对整体脱色不灵敏 → 闸门失效
+
+    std::vector<uint8_t> half = dec;
+    for (int y = 0; y < TH; ++y)
+        for (int x = TW / 2; x < TW; ++x)
+            half[static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4 + 2] =
+                static_cast<uint8_t>(half[static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4 + 2] * 0.80);
+    if (meanAbs(dec, half) < 2.0) return 80;            // 度量对局部段落跳色不灵敏 → 闸门失效
+
+    return 0;
+}
+
 } // namespace yg
