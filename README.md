@@ -1,8 +1,9 @@
-# YGShot 1.2
+# YGShot 1.3
 
 > **最牛逼的截图画布工具**  
 > 遥遥领先！！！
 > 这么好的工具你咋不告诉我？
+> 
 [![Platform](https://img.shields.io/badge/Platform-Windows%207%20SP1%20%2F%2010%20%2F%2011%20x64-0284c7.svg)](https://github.com/lxiaoyang801-svg/YGShot)
 [![Language](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://github.com/lxiaoyang801-svg/YGShot)
 [![Portable](https://img.shields.io/badge/Portable-Single%20EXE-16a34a.svg)](https://github.com/lxiaoyang801-svg/YGShot)
