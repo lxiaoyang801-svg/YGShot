@@ -1923,7 +1923,7 @@ void OverlayWindow::drawToolbar(float dpi) {
         bool curItalic  = textEditing_ ? textItalic_  : (selIsText ? doc_.items()[selectedItem_].italic  : activeItalic_);
         bool curOutline = textEditing_ ? textOutline_ : (selIsText ? doc_.items()[selectedItem_].outline : activeOutline_);
         uint32_t curCol = (activeTool_ == ToolType::Watermark) ? activeWmColor_
-                        : (textEditing_ ? textColor_ : (hasSel ? doc_.items()[selectedItem_].colorRgb : activeColor_));
+                        : (textEditing_ ? textColor_ : (hasSel ? doc_.items()[selectedItem_].colorRgb : colorFor(activeTool_)));
 
         auto drawCustomColorWheel = [&](float cx, float cy, float r, uint32_t selectedRgb, bool isCustomSelected) {
             // 四色象限色环 + 中心显示当前色，直观辨识“自选颜色”
@@ -3076,7 +3076,7 @@ void OverlayWindow::beginTextEdit(POINT pt, int existingIdx) {
         textEditAngle_ = 0.0f;   // 新建文字默认水平
         textFontSize_ = activeFontSize_;
         textFontFamily_ = activeFontFamily_;
-        textColor_ = activeColor_;
+        textColor_ = colorFor(ToolType::Text);
         textBold_ = activeBold_;
         textItalic_ = activeItalic_;
         textOutline_ = activeOutline_;
@@ -3997,16 +3997,16 @@ void OverlayWindow::handleButtonClick(ActionId id) {
                     doc_.itemsMut()[wi].colorRgb = activeWmColor_;
                 }
             } else {
-                activeColor_ = kPalette[idx];
-                if (textEditing_) textColor_ = activeColor_;
-                applyColorToSelected(activeColor_);
+                colorFor(activeTool_) = kPalette[idx];
+                if (textEditing_) textColor_ = colorFor(activeTool_);
+                applyColorToSelected(colorFor(activeTool_));
             }
         }
         break;
     }
     case ActionId::CustomColor: {
         uint32_t initC = (activeTool_ == ToolType::Watermark) ? activeWmColor_
-                       : (textEditing_ ? textColor_ : activeColor_);
+                       : (textEditing_ ? textColor_ : colorFor(activeTool_));
         uint32_t picked = initC;
         if (pickCustomColor(initC, picked)) {
             if (activeTool_ == ToolType::Watermark) {
@@ -4017,7 +4017,7 @@ void OverlayWindow::handleButtonClick(ActionId id) {
                     doc_.itemsMut()[wi].colorRgb = picked;
                 }
             } else {
-                activeColor_ = picked;
+                colorFor(activeTool_) = picked;
                 if (textEditing_) textColor_ = picked;
                 applyColorToSelected(picked);
             }
@@ -4885,7 +4885,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             // 方形：四角内部圆角柄，鼠标移上去给手型
             if (a.type == ToolType::Rect) {
-                for (const auto& hp2 : cornerHandlePositions(makeNormRectF(a.start, a.end), 24.0f, a.textAngle)) {
+                for (const auto& hp2 : cornerHandlePositions(makeNormRectF(a.start, a.end), 24.0f, a.cornerRadii, a.textAngle)) {
                     if (std::hypot(pt.x - hp2.x, pt.y - hp2.y) <= 10.0f * dpi) {
                         SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
@@ -5607,7 +5607,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             const D2D1_RECT_F baseRc = (a.type == ToolType::Text) ? lr : makeNormRectF(a.start, a.end);
             // 方形：四角内部控制点（优先，避免与右下缩放圆点抢命中）
             if (a.type == ToolType::Rect) {
-                const auto handles = cornerHandlePositions(baseRc, 24.0f, a.textAngle);
+                const auto handles = cornerHandlePositions(baseRc, 24.0f, a.cornerRadii, a.textAngle);
                 for (int k = 0; k < 4; ++k) {
                     if (std::hypot(pt.x - handles[k].x, pt.y - handles[k].y) <= 10.0f * dpi) {
                         cornerDragIdx_ = k;
@@ -5724,7 +5724,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 doc_.pushUndoSnapshot();
                 Annotation a;
                 a.type = ToolType::Step;
-                a.colorRgb = activeColor_;
+                a.colorRgb = colorFor(activeTool_);
                 a.strokeWidth = strokeWFor(activeTool_);
                 a.stepNumber = doc_.nextStepNumber();
                 a.start = D2D1::Point2F((float)pt.x, (float)pt.y);
@@ -5740,7 +5740,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             shiftAnchorIdx_ = 0;
             draftItem_ = Annotation{};
             draftItem_.type = activeTool_;
-            draftItem_.colorRgb = activeColor_;
+            draftItem_.colorRgb = colorFor(activeTool_);
             draftItem_.strokeWidth = strokeWFor(activeTool_);
             draftItem_.maskStrength = std::min(strokeWFor(activeTool_), kMaxMaskStrength);
             draftItem_.zoom = activeZoom_;
@@ -6154,12 +6154,14 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 rectCenterF(rc), a.textAngle);
             const float delta = cornerRadiusProjection(rc, cornerDragIdx_, localPt) - cornerDragStartProj_;
             const float lim = cornerRadiusLimit(rc);
+            cornerDragShift_ = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const float newR = std::clamp(
+                cornerDragStartR_[cornerDragIdx_] + delta, 0.0f, lim);
             if (cornerDragShift_) {
                 for (int k = 0; k < 4; ++k)
-                    a.cornerRadii[k] = std::clamp(cornerDragStartR_[k] + delta, 0.0f, lim);
+                    a.cornerRadii[k] = newR;
             } else {
-                a.cornerRadii[cornerDragIdx_] = std::clamp(
-                    cornerDragStartR_[cornerDragIdx_] + delta, 0.0f, lim);
+                a.cornerRadii[cornerDragIdx_] = newR;
             }
             InvalidateRect(hwnd_, nullptr, FALSE);
         } else if (dragMode_ == DragMode::ResizeItem && selectedItem_ >= 0 &&
@@ -6219,7 +6221,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     shiftAnchorIdx_ = 0;
                     draftItem_ = Annotation{};
                     draftItem_.type = activeTool_;
-                    draftItem_.colorRgb = activeColor_;
+                    draftItem_.colorRgb = colorFor(activeTool_);
                     draftItem_.strokeWidth = strokeWFor(activeTool_);
                     draftItem_.maskStrength = std::min(strokeWFor(activeTool_), kMaxMaskStrength);
                     draftItem_.zoom = activeZoom_;

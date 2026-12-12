@@ -62,8 +62,6 @@ struct AppSettings {
     bool recSysAudio = true;
     bool recMicAudio = true;
     bool recCamera = false;
-    std::wstring recSysDeviceId; // 空=系统默认输出设备（回环采集系统声音）
-    std::wstring recMicDeviceId; // 空=系统默认麦克风
     std::wstring recCamDeviceId; // 空=默认首台
     int recCamStyle = 0;         // 0=矩形, 1=圆形, 2=方形
     bool recCamMirror = true;    // 摄像头画中画左右镜像

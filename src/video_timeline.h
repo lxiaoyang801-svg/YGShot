@@ -264,4 +264,8 @@ void convertBgraTopDownToNv12(const uint8_t* bgra, int w, int h, uint8_t* nv12Ou
 // CLI 自动化自测入口（YGShot.exe --record-test）
 int runRecordSelfTestCli();
 
+// CLI 导出像素闸门（YGShot.exe --export-pixel-test）
+// 锁死导出像素链路的 601 系数与编解码保真度，任何"提速改动"破坏效果时在此 return 非 0。
+int runExportPixelTestCli();
+
 } // namespace yg

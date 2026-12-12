@@ -667,6 +667,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
     if (args.find(L"--region-test") != std::wstring::npos) {
         return yg::runRegionSelfTestCli();
     }
+    if (args.find(L"--export-pixel-test") != std::wstring::npos) {
+        return yg::runExportPixelTestCli();
+    }
     if (args.find(L"--record-test") != std::wstring::npos) {
         return yg::runRecordSelfTestCli();
     }

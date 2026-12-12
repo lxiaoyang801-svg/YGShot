@@ -1722,7 +1722,7 @@ void AnnotationDocument::drawItem(ID2D1RenderTarget* rt, const ImageBuffer& full
                 rt->DrawEllipse(rh, selBrush.Get(), 1.8f);
                 if (a.type == ToolType::Rect) {
                     // 在旋转变换内部用「未旋转的局部位置」绘制，transform 自动把它们转到世界坐标
-                    for (const auto& hp : cornerHandlePositions(localRc, 24.0f, 0.0f)) {
+                    for (const auto& hp : cornerHandlePositions(localRc, 24.0f, a.cornerRadii, 0.0f)) {
                         D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f, 5.0f);
                         rt->FillEllipse(hdl, whiteBr.Get());
                         rt->DrawEllipse(hdl, selBrush.Get(), 1.8f);

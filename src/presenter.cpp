@@ -1955,7 +1955,7 @@ void PresenterSession::beginTextEdit(POINT localPt, int editIdx) {
         const auto& it = items_[editIdx];
         textPos_ = it.start;
         textBuf_ = it.text;
-        activeColor_ = it.colorRgb;
+        colorFor(Tool::Text) = it.colorRgb;
         activeFontSize_ = it.fontSize;
         activeFontFamily_ = it.fontFamily.empty() ? L"Microsoft YaHei UI" : it.fontFamily;
         activeBold_ = it.bold;
@@ -1991,7 +1991,7 @@ void PresenterSession::commitTextEdit(bool save) {
         pushUndo();
         PresItem it;
         it.tool = Tool::Text;
-        it.colorRgb = activeColor_;
+        it.colorRgb = colorFor(Tool::Text);
         it.start = textPos_;
         it.end = textPos_;
         it.text = textBuf_;
@@ -3284,7 +3284,7 @@ void PresenterSession::renderCanvas() {
                     rt->DrawEllipse(rh, selBr.Get(), 1.8f * dpi_);
                     if (sel.tool == Tool::Rect) {
                         // 在旋转变换内部用「未旋转的局部位置」绘制，transform 自动把它们转到世界坐标
-                        for (const auto& hp : cornerHandlePositions(localRc, 24.0f * dpi_, 0.0f)) {
+                        for (const auto& hp : cornerHandlePositions(localRc, 24.0f * dpi_, sel.cornerRadii, 0.0f)) {
                             D2D1_ELLIPSE hdl = D2D1::Ellipse(hp, 5.0f * dpi_, 5.0f * dpi_);
                             rt->FillEllipse(hdl, whiteBr.Get());
                             rt->DrawEllipse(hdl, selBr.Get(), 1.8f * dpi_);
@@ -3407,7 +3407,7 @@ void PresenterSession::renderCanvas() {
         ComPtr<ID2D1SolidColorBrush> boxBd, selBg, caretBr, whiteBr;
         if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.90f), &boxBd)) &&
             SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 0.38f), &selBg)) &&
-            SUCCEEDED(rt->CreateSolidColorBrush(colorFromRGB(activeColor_, 1.0f), &caretBr)) &&
+            SUCCEEDED(rt->CreateSolidColorBrush(colorFromRGB(colorFor(Tool::Text), 1.0f), &caretBr)) &&
             SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr))) {
             rt->DrawRectangle(box, boxBd.Get(), 1.2f * dpi_, dashStyle);
             // 右下角缩放手柄（与截图模式一致）
@@ -3437,7 +3437,7 @@ void PresenterSession::renderCanvas() {
                 }
                 if (!textBuf_.empty()) {
                     AnnotationDocument::drawStyledText(rt, layout.Get(), textPos_,
-                                                       activeColor_, activeOutline_, activeOutlineColor_, activeOutlineWidth_ * dpi_);
+                                                       colorFor(Tool::Text), activeOutline_, activeOutlineColor_, activeOutlineWidth_ * dpi_);
                 }
                 if (((now - textBlinkBase_) / 530) % 2 == 0) {
                     float cx = 0.0f, cy = 0.0f;
@@ -4082,7 +4082,7 @@ void PresenterSession::drawSubBar(HDC dc) {
         const bool inLaser = showingLaserProps();
         const bool inWm = !inLaser && !textEditing_ && !hasSel && tool_ == Tool::Watermark;
         const Tool effTool = hasSel ? items_[selectedItem_].tool : tool_;
-        const uint32_t curCol = inLaser ? laserColor_ : (inWm ? activeWmColor_ : (hasSel ? items_[selectedItem_].colorRgb : activeColor_));
+        const uint32_t curCol = inLaser ? laserColor_ : (inWm ? activeWmColor_ : (hasSel ? items_[selectedItem_].colorRgb : colorFor(tool_)));
         const bool curBold    = textEditing_ ? activeBold_    : (selIsText ? items_[selectedItem_].bold    : activeBold_);
         const bool curItalic  = textEditing_ ? activeItalic_  : (selIsText ? items_[selectedItem_].italic  : activeItalic_);
         const bool curOutline = textEditing_ ? activeOutline_ : (selIsText ? items_[selectedItem_].outline : activeOutline_);
@@ -4931,7 +4931,7 @@ void PresenterSession::onSubButtonClick(SubBtnId id) {
             syncWatermarkToItems(true);
             return;
         }
-        activeColor_ = rgb;
+        colorFor(tool_) = rgb;
         if (angleWaitingSecondArm_ && draftItem_.tool == Tool::Angle) {
             draftItem_.colorRgb = rgb;
         }
@@ -5115,7 +5115,7 @@ void PresenterSession::onSubButtonClick(SubBtnId id) {
         bool nextOut = !(selIsText ? items_[selectedItem_].outline : activeOutline_);
         activeOutline_ = nextOut;
         if (nextOut) {
-            uint32_t baseCol = selIsText ? items_[selectedItem_].colorRgb : activeColor_;
+            uint32_t baseCol = selIsText ? items_[selectedItem_].colorRgb : colorFor(tool_);
             int lum = ((baseCol >> 16) & 255) * 299 + ((baseCol >> 8) & 255) * 587 + (baseCol & 255) * 114;
             if (activeOutlineColor_ == baseCol) {
                 activeOutlineColor_ = (lum > 180000) ? 0x111827 : 0xFFFFFF;
@@ -5139,7 +5139,7 @@ void PresenterSession::onSubButtonClick(SubBtnId id) {
         break;
     }
     case SubBtnId::CustomColor: {
-        uint32_t init = showingLaserProps() ? laserColor_ : (inWm ? activeWmColor_ : (hasSel ? items_[selectedItem_].colorRgb : activeColor_));
+        uint32_t init = showingLaserProps() ? laserColor_ : (inWm ? activeWmColor_ : (hasSel ? items_[selectedItem_].colorRgb : colorFor(tool_)));
         uint32_t picked = init;
         if (pickCustomColor(init, picked)) applyColor(picked);
         break;
@@ -5702,7 +5702,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 // 方形：四角内部圆角柄，鼠标移上去给手型
                 if (a.tool == Tool::Rect) {
                     for (const auto& hp2 : cornerHandlePositions(makeNormRectF(a.start, a.end),
-                                                                 24.0f * dpi_, a.textAngle)) {
+                                                                 24.0f * dpi_, a.cornerRadii, a.textAngle)) {
                         if (std::hypot(lpPt.x - hp2.x, lpPt.y - hp2.y) <= 10.0f * dpi_) {
                             SetCursor(LoadCursorW(nullptr, IDC_HAND));
                             return TRUE;
@@ -6080,7 +6080,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             const D2D1_RECT_F baseRc = (a.tool == Tool::Text) ? lr : makeNormRectF(a.start, a.end);
             // 方形：四角内部控制点（优先，避免与右下缩放圆点抢命中）
             if (a.tool == Tool::Rect) {
-                const auto handles = cornerHandlePositions(baseRc, 24.0f * dpi_, a.textAngle);
+                const auto handles = cornerHandlePositions(baseRc, 24.0f * dpi_, a.cornerRadii, a.textAngle);
                 for (int k = 0; k < 4; ++k) {
                     if (std::hypot(pt.x - handles[k].x, pt.y - handles[k].y) <= 10.0f * dpi_) {
                         cornerDragIdx_ = k;
@@ -6203,7 +6203,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             pushUndo();
             PresItem st;
             st.tool = Tool::Step;
-            st.colorRgb = activeColor_;
+            st.colorRgb = colorFor(tool_);
             st.width = strokeWFor(tool_);
             st.stepNumber = nextStepNumber();
             st.start = D2D1::Point2F((float)pt.x, (float)pt.y);
@@ -6226,7 +6226,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             shiftAnchorIdx_ = 0;
             draftItem_ = PresItem{};
             draftItem_.tool = tool_;
-            draftItem_.colorRgb = activeColor_;
+            draftItem_.colorRgb = colorFor(tool_);
             draftItem_.width = strokeWFor(tool_);
             draftItem_.maskStrength = std::min(strokeWFor(tool_), kMaxMaskStrength);
             draftItem_.zoom = activeZoom_;
@@ -6494,12 +6494,14 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 rectCenterF(rc), a.textAngle);
             const float delta = cornerRadiusProjection(rc, cornerDragIdx_, localPt) - cornerDragStartProj_;
             const float lim = cornerRadiusLimit(rc);
+            cornerDragShift_ = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const float newR = std::clamp(
+                cornerDragStartR_[cornerDragIdx_] + delta, 0.0f, lim);
             if (cornerDragShift_) {
                 for (int k = 0; k < 4; ++k)
-                    a.cornerRadii[k] = std::clamp(cornerDragStartR_[k] + delta, 0.0f, lim);
+                    a.cornerRadii[k] = newR;
             } else {
-                a.cornerRadii[cornerDragIdx_] = std::clamp(
-                    cornerDragStartR_[cornerDragIdx_] + delta, 0.0f, lim);
+                a.cornerRadii[cornerDragIdx_] = newR;
             }
             dirty_ = true;
             renderCanvas();
@@ -6574,7 +6576,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     shiftAnchorIdx_ = 0;
                     draftItem_ = PresItem{};
                     draftItem_.tool = tool_;
-                    draftItem_.colorRgb = activeColor_;
+                    draftItem_.colorRgb = colorFor(tool_);
                     draftItem_.width = strokeWFor(tool_);
                     draftItem_.maskStrength = std::min(strokeWFor(tool_), kMaxMaskStrength);
                     draftItem_.zoom = activeZoom_;

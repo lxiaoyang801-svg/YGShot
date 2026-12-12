@@ -1467,8 +1467,6 @@ void RecorderSession::startRecording() {
     cfg.exportAsGif = (settings_.recFormat == 1);
     cfg.enableSysAudio = settings_.recSysAudio;
     cfg.enableMicAudio = settings_.recMicAudio;
-    cfg.sysDeviceId = settings_.recSysDeviceId;
-    cfg.micDeviceId = settings_.recMicDeviceId;
     cfg.zoomMarkHotkey = settings_.hkZoomMark;
     HWND barH = barHwnd_;
     cfg.onZoomMarked = [barH]() {
@@ -2190,75 +2188,14 @@ LRESULT RecorderSession::handleBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (hit == TbSysAudio) {
-                if (recorder_.isRecording()) {
-                    // 录制中直接秒切实时静音/恢复
-                    settings_.recSysAudio = !settings_.recSysAudio;
-                    recorder_.setSysAudioEnabled(settings_.recSysAudio);
-                    persistSettings();
-                } else {
-                    auto devs = enumerateRenderDevices();
-                    std::vector<std::wstring> opts;
-                    opts.push_back(tr(StrId::RecSysAudioOff));
-                    opts.push_back(tr(StrId::RecSysDefault));
-                    int cur = settings_.recSysAudio ? 1 : 0;
-                    for (size_t k = 0; k < devs.size(); ++k) {
-                        opts.push_back(devs[k].name);
-                        if (settings_.recSysAudio && !settings_.recSysDeviceId.empty() && devs[k].id == settings_.recSysDeviceId) {
-                            cur = static_cast<int>(k + 2);
-                        }
-                    }
-                    D2D1_RECT_F br = barButtonRectF(TbSysAudio);
-                    POINT sp{ static_cast<LONG>(br.left), static_cast<LONG>(br.bottom + 4.0f * dpi_) };
-                    ClientToScreen(hwnd, &sp);
-                    int sel = showModernPopupMenu(hwnd, sp, opts, cur, dpi_, true, static_cast<int>(std::lround(190.0f * dpi_)), false);
-                    if (sel == 0) {
-                        settings_.recSysAudio = false;
-                        persistSettings();
-                    } else if (sel == 1) {
-                        settings_.recSysAudio = true;
-                        settings_.recSysDeviceId.clear();
-                        persistSettings();
-                    } else if (sel >= 2 && static_cast<size_t>(sel - 2) < devs.size()) {
-                        settings_.recSysAudio = true;
-                        settings_.recSysDeviceId = devs[static_cast<size_t>(sel - 2)].id;
-                        persistSettings();
-                    }
-                }
+                settings_.recSysAudio = !settings_.recSysAudio;
+                if (recorder_.isRecording()) recorder_.setSysAudioEnabled(settings_.recSysAudio);
+                persistSettings();
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (hit == TbMicAudio) {
-                if (recorder_.isRecording()) {
-                    settings_.recMicAudio = !settings_.recMicAudio;
-                    recorder_.setMicAudioEnabled(settings_.recMicAudio);
-                    persistSettings();
-                } else {
-                    auto devs = enumerateMicDevices();
-                    std::vector<std::wstring> opts;
-                    opts.push_back(tr(StrId::RecMicAudioOff));
-                    opts.push_back(tr(StrId::RecSysDefault));
-                    int cur = settings_.recMicAudio ? 1 : 0;
-                    for (size_t k = 0; k < devs.size(); ++k) {
-                        opts.push_back(devs[k].name);
-                        if (settings_.recMicAudio && !settings_.recMicDeviceId.empty() && devs[k].id == settings_.recMicDeviceId) {
-                            cur = static_cast<int>(k + 2);
-                        }
-                    }
-                    D2D1_RECT_F br = barButtonRectF(TbMicAudio);
-                    POINT sp{ static_cast<LONG>(br.left), static_cast<LONG>(br.bottom + 4.0f * dpi_) };
-                    ClientToScreen(hwnd, &sp);
-                    int sel = showModernPopupMenu(hwnd, sp, opts, cur, dpi_, true, static_cast<int>(std::lround(190.0f * dpi_)), false);
-                    if (sel == 0) {
-                        settings_.recMicAudio = false;
-                        persistSettings();
-                    } else if (sel == 1) {
-                        settings_.recMicAudio = true;
-                        settings_.recMicDeviceId.clear();
-                        persistSettings();
-                    } else if (sel >= 2 && static_cast<size_t>(sel - 2) < devs.size()) {
-                        settings_.recMicAudio = true;
-                        settings_.recMicDeviceId = devs[static_cast<size_t>(sel - 2)].id;
-                        persistSettings();
-                    }
-                }
+                settings_.recMicAudio = !settings_.recMicAudio;
+                if (recorder_.isRecording()) recorder_.setMicAudioEnabled(settings_.recMicAudio);
+                persistSettings();
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (hit == TbCamera) {
                 settings_.recCamera = !settings_.recCamera;
@@ -2287,7 +2224,6 @@ void RecorderSession::openSettingsDialog() {
     if (setHwnd_) { SetForegroundWindow(setHwnd_); return; }
     if (!gfx().init()) return;
 
-    micDevices_ = enumerateMicDevices();
     camDevices_ = enumerateCameraDevices();
 
     const int sw = px(560.0f);
@@ -2496,15 +2432,10 @@ void RecorderSession::drawSettingsDialog() {
     drawDropdown(rightX, y, tr(StrId::RecGifFps), std::to_wstring(settings_.gifFps), rcSetGifFps_, 6);
 
     y = 356.0f * d;
-    std::wstring micLabel = tr(StrId::RecSysDefault);
-    for (const auto& m : micDevices_) {
-        if (!settings_.recMicDeviceId.empty() && m.id == settings_.recMicDeviceId) { micLabel = m.name; break; }
-    }
     std::wstring camLabel = camDevices_.empty() ? tr(StrId::RecNoCamera) : camDevices_[0].name;
     for (const auto& c : camDevices_) {
         if (!settings_.recCamDeviceId.empty() && c.id == settings_.recCamDeviceId) { camLabel = c.name; break; }
     }
-    drawDropdown(leftX, y, tr(StrId::RecMicDevice), micLabel, rcSetMic_, 7);
     drawDropdown(rightX, y, tr(StrId::RecCamDevice), camLabel, rcSetCam_, 8);
 
     y = 426.0f * d;
@@ -2662,7 +2593,6 @@ LRESULT RecorderSession::handleSettingsMsg(HWND hwnd, UINT msg, WPARAM wp, LPARA
         else if (ptInF(pt, rcSetApi_)) nh = 4;
         else if (ptInF(pt, rcSetGifRes_)) nh = 5;
         else if (ptInF(pt, rcSetGifFps_)) nh = 6;
-        else if (ptInF(pt, rcSetMic_)) nh = 7;
         else if (ptInF(pt, rcSetCam_)) nh = 8;
         else if (ptInF(pt, rcSetCamStyle_[0])) nh = 9;
         else if (ptInF(pt, rcSetCamStyle_[1])) nh = 10;
@@ -2738,21 +2668,6 @@ LRESULT RecorderSession::handleSettingsMsg(HWND hwnd, UINT msg, WPARAM wp, LPARA
             int cur = (settings_.gifFps == 15) ? 1 : (settings_.gifFps == 20 ? 2 : 0);
             int sel = popupFor(rcSetGifFps_, { L"10", L"15", L"20" }, cur);
             if (sel >= 0) { settings_.gifFps = vals[sel]; persistSettings(); InvalidateRect(hwnd, nullptr, FALSE); }
-            return 0;
-        }
-        if (ptInF(pt, rcSetMic_)) {
-            std::vector<std::wstring> opts{ tr(StrId::RecSysDefault) };
-            int cur = 0;
-            for (size_t i = 0; i < micDevices_.size(); ++i) {
-                opts.push_back(micDevices_[i].name);
-                if (micDevices_[i].id == settings_.recMicDeviceId) cur = static_cast<int>(i + 1);
-            }
-            int sel = popupFor(rcSetMic_, opts, cur);
-            if (sel >= 0) {
-                settings_.recMicDeviceId = (sel == 0) ? L"" : micDevices_[static_cast<size_t>(sel - 1)].id;
-                persistSettings();
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
             return 0;
         }
         if (ptInF(pt, rcSetCam_) && !camDevices_.empty()) {

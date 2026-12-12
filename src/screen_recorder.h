@@ -57,8 +57,6 @@ struct RecordedSessionResult {
 };
 
 // 枚举本机活动系统输出设备（扬声器/耳机）、麦克风与摄像头设备（按需延迟加载 WASAPI / MF）
-std::vector<MediaDeviceInfo> enumerateRenderDevices();
-std::vector<MediaDeviceInfo> enumerateMicDevices();
 std::vector<MediaDeviceInfo> enumerateCameraDevices();
 
 // 摄像头画中画浮窗（支持矩形 / 圆形 / 方形三种风格，可拖拽移动与滚轮调大小，正常入镜）

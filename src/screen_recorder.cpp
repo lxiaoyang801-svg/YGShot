@@ -321,51 +321,6 @@ ScreenRecorder* gActiveRecorder = nullptr;
 
 // ==================== 设备枚举 ====================
 
-static std::vector<MediaDeviceInfo> enumerateAudioEndpointsByFlow(EDataFlow flow) {
-    std::vector<MediaDeviceInfo> out;
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                IID_PPV_ARGS(enumerator.GetAddressOf()))) || !enumerator) {
-        return out;
-    }
-    ComPtr<IMMDeviceCollection> col;
-    if (FAILED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, col.GetAddressOf())) || !col) {
-        return out;
-    }
-    UINT count = 0;
-    col->GetCount(&count);
-    for (UINT i = 0; i < count; ++i) {
-        ComPtr<IMMDevice> dev;
-        if (FAILED(col->Item(i, dev.GetAddressOf())) || !dev) continue;
-        LPWSTR idStr = nullptr;
-        if (FAILED(dev->GetId(&idStr)) || !idStr) continue;
-        MediaDeviceInfo info;
-        info.id = idStr;
-        CoTaskMemFree(idStr);
-
-        ComPtr<IPropertyStore> props;
-        if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, props.GetAddressOf())) && props) {
-            PROPVARIANT pv{};
-            PropVariantInit(&pv);
-            if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
-                info.name = pv.pwszVal;
-            }
-            PropVariantClear(&pv);
-        }
-        if (info.name.empty()) info.name = info.id;
-        out.push_back(std::move(info));
-    }
-    return out;
-}
-
-std::vector<MediaDeviceInfo> enumerateRenderDevices() {
-    return enumerateAudioEndpointsByFlow(eRender);
-}
-
-std::vector<MediaDeviceInfo> enumerateMicDevices() {
-    return enumerateAudioEndpointsByFlow(eCapture);
-}
-
 std::vector<MediaDeviceInfo> enumerateCameraDevices() {
     std::vector<MediaDeviceInfo> out;
     bool mfStarted = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));

@@ -52,7 +52,7 @@ private:
         DragArrowMid,
         DragLineAnchor,      // 直线：拖动已有锚点（含起终点），只改位置不新增
         DragLineMidHandle,   // 直线：拖段中点柄，松手后该段一分为二（锚点 +1，可无限细分）
-        DragCornerRadius,    // 方形：拖四角内部控制点改该角圆角半径（Shift 四角联动）
+        DragCornerRadius,    // 方形：拖四角内部控制点改该角圆角半径（Shift 四角统一为被拖角弧度）
         ResizeItem,          // 右下角圆点整体等比缩放（序号/放大镜/遮挡/画笔/角度/三角形/矩形/椭圆）
     };
 
@@ -258,7 +258,14 @@ private:
     bool shiftLineActive_ = false;
     size_t shiftAnchorIdx_ = 0;
 
-    uint32_t activeColor_ = 0xEF4444;
+    // 每个标注工具各自记住自己的颜色默认值（索引 = ToolType 枚举序号，None..Watermark 共 17 项）。
+    // 替换原先所有工具共用的 activeColor_，避免文字工具选了白色后切到别的工具也默认是白。
+    std::array<uint32_t, 17> toolColor_ = [] {
+        std::array<uint32_t, 17> a{};
+        a.fill(0xEF4444);
+        return a;
+    }();
+    uint32_t& colorFor(ToolType t) { return toolColor_[static_cast<int>(t)]; }
     // 每个标注工具各自记住自己的粗细默认值（索引 = ToolType 枚举序号，None..Watermark 共 17 项）。
     // 替换原先所有工具共用的 activeStrokeWidth_，避免序号调到 40 后切到别的工具也被带到 40。
     std::array<float, 17> toolStrokeW_ = [] {
@@ -285,7 +292,7 @@ private:
     int lineSegIdx_ = -1;          // 直线：正在拖的中点柄所在段索引（0..n）
     bool lineSegPendingAdd_ = false; // 中点柄首次移动时才插入新锚点，避免按下未动就多点
     int cornerDragIdx_ = -1;               // 方形：正在拖的圆角柄（0..3 = TL,TR,BR,BL）；-1=无
-    bool cornerDragShift_ = false;         // 按下时 Shift：true=四角加同一增量
+    bool cornerDragShift_ = false;         // 拖动中实时 Shift：true=四角统一为被拖角弧度
     std::array<float, 4> cornerDragStartR_{}; // 按下时四角半径快照（相对增量从这个基准重算）
     float cornerDragStartProj_ = 0.0f;     // 按下时鼠标在该角对角线上的投影
     float activeFontSize_ = 24.0f;

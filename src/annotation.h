@@ -127,15 +127,19 @@ inline D2D1_RECT_F expandRectF(D2D1_RECT_F r, float pad) {
 inline float cornerRadiusLimit(D2D1_RECT_F r) {
     return std::max(0.0f, std::min(r.right - r.left, r.bottom - r.top) * 0.5f);
 }
-// 四角内部控制点：沿 45° 对角线向内固定 inset，再随整体旋转映射到世界坐标（顺序 TL,TR,BR,BL）
-inline std::array<D2D1_POINT_2F, 4> cornerHandlePositions(D2D1_RECT_F localRc, float inset, float angleDeg) {
-    const float d = inset * 0.70710678f;
+// 四角内部控制点：沿 45° 对角线向内 inset + 该角圆角半径，再随整体旋转映射到世界坐标（顺序 TL,TR,BR,BL）
+inline std::array<D2D1_POINT_2F, 4> cornerHandlePositions(D2D1_RECT_F localRc, float inset,
+                                                          const std::array<float, 4>& radii, float angleDeg) {
     const D2D1_POINT_2F c = rectCenterF(localRc);
+    const float d[4] = {
+        (inset + radii[0]) * 0.70710678f, (inset + radii[1]) * 0.70710678f,
+        (inset + radii[2]) * 0.70710678f, (inset + radii[3]) * 0.70710678f
+    };
     return {
-        toWorldPoint(D2D1::Point2F(localRc.left + d, localRc.top + d), c, angleDeg),
-        toWorldPoint(D2D1::Point2F(localRc.right - d, localRc.top + d), c, angleDeg),
-        toWorldPoint(D2D1::Point2F(localRc.right - d, localRc.bottom - d), c, angleDeg),
-        toWorldPoint(D2D1::Point2F(localRc.left + d, localRc.bottom - d), c, angleDeg)
+        toWorldPoint(D2D1::Point2F(localRc.left + d[0], localRc.top + d[0]), c, angleDeg),
+        toWorldPoint(D2D1::Point2F(localRc.right - d[1], localRc.top + d[1]), c, angleDeg),
+        toWorldPoint(D2D1::Point2F(localRc.right - d[2], localRc.bottom - d[2]), c, angleDeg),
+        toWorldPoint(D2D1::Point2F(localRc.left + d[3], localRc.bottom - d[3]), c, angleDeg)
     };
 }
 // 鼠标（局部坐标）沿某个角的内向对角线投影：供「相对增量」拖动换算半径
