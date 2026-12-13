@@ -25,7 +25,7 @@ constexpr int kFinalizeStallMs = 5000;
 // 欠帧背压：openscreen FrameSlotClock 精神（不让帧挤成突发），判据用其 finalize 看门狗同款
 // GetStatistics；水位取 1 个 GOP（= fps 帧，与 openscreen CODECAPI_AVEncMPVGOPSize = fps 一致）。
 // 等待上限 50 * 2ms = 100ms，超时仍继续写，由既有重试/续段链兜底，绝不卡死导出。
-constexpr int kBackpressureMaxWaits = 50;
+constexpr int kBackpressureMaxWaits = 0;
 int gExportInjectFailFrame = -1;
 
 void diagLine(const char* s) {

@@ -45,6 +45,196 @@ static_assert(mixAudioSample(0.9001f, 0.0f, true, false) - mixAudioSample(0.9f, 
 static_assert(mixAudioSample(1.0f, 1.0f, true, true) == 32767,
               "dual-path average must not clip");
 
+// ==================== 帧同步光标合成（参考 snow-shot snow-capture）====================
+// 旧实现把光标交给 GDI DrawIconEx 画到 DIB 上，再直接从同一块 DIB 读像素做缩放/NV12，
+// 中间没有 GdiFlush（GDI 批处理，画完可能还没落盘），而且光标位置取自另一条时间线的
+// GetCursorPos/钩子轨迹，与桌面帧不同刻 —— 表现就是指针「有但在跳/瞬移」。
+// 现在改为：位置与形状直接取 DXGI 每帧自带的 PointerPosition / GetFramePointerShape
+// （与画面严格同一时刻），再用 CPU 按 snow-shot cursor_compositor 的语义合成。
+enum class CursorBlendMode { AlphaBlend, MaskedColor };
+
+struct CursorShapeData {
+    int width = 0;
+    int height = 0;
+    int hotX = 0;
+    int hotY = 0;
+    CursorBlendMode mode = CursorBlendMode::AlphaBlend;
+    std::vector<uint8_t> bgra; // width*height*4，直通 alpha（MaskedColor 时 alpha 只作不透明标记）
+    bool valid() const {
+        return width > 0 && height > 0 &&
+               bgra.size() == static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+    }
+};
+
+// DXGI 每帧的指针信息：Position 是「指针位图左上角」而不是热点（snow-shot 同款坑位说明），
+// 绘制时直接用左上角贴图，避免热点换算引入错位。
+struct FrameCursor {
+    bool updated = false;   // 本帧是否带指针信息
+    bool visible = false;
+    int imgX = 0;           // 屏幕绝对坐标（位图左上角）
+    int imgY = 0;
+    bool changed = false;   // 位置/可见性/形状相对上一帧是否变化
+};
+
+bool decodeDxgiColorShape(const uint8_t* buf, size_t bufLen,
+                          const DXGI_OUTDUPL_POINTER_SHAPE_INFO& info, CursorShapeData& out) {
+    const size_t rowBytes = static_cast<size_t>(info.Width) * 4;
+    const size_t pitch = info.Pitch;
+    if (info.Width == 0 || info.Height == 0 || pitch < rowBytes ||
+        bufLen < pitch * static_cast<size_t>(info.Height)) {
+        return false;
+    }
+    out.width = static_cast<int>(info.Width);
+    out.height = static_cast<int>(info.Height);
+    out.hotX = std::max(0, static_cast<int>(info.HotSpot.x));
+    out.hotY = std::max(0, static_cast<int>(info.HotSpot.y));
+    // DXGI 颜色指针本身就是 BGRA 直通 alpha，逐行按 pitch 拷（只去对齐 padding，不换通道）
+    out.bgra.assign(static_cast<size_t>(out.width) * out.height * 4, 0);
+    for (int y = 0; y < out.height; ++y) {
+        std::memcpy(out.bgra.data() + static_cast<size_t>(y) * rowBytes,
+                    buf + static_cast<size_t>(y) * pitch, rowBytes);
+    }
+    return true;
+}
+
+// 单色光标：DXGI 的 Height 是 AND/XOR 两个 1bpp 平面的堆叠高度（AND 在上），
+// 直接当可见高度会把所有单色光标（I 型文本光标、老式箭头）判成非法并留下上一帧残影。
+bool decodeDxgiMonoShape(const uint8_t* buf, size_t bufLen,
+                         const DXGI_OUTDUPL_POINTER_SHAPE_INFO& info, CursorShapeData& out) {
+    const uint32_t stacked = info.Height;
+    const size_t pitch = info.Pitch;
+    if (info.Width == 0 || stacked < 2 || (stacked & 1u) != 0 ||
+        pitch < (static_cast<size_t>(info.Width) + 7) / 8) {
+        return false;
+    }
+    const int w = static_cast<int>(info.Width);
+    const int h = static_cast<int>(stacked / 2);
+    const size_t halfLen = pitch * static_cast<size_t>(h);
+    if (bufLen < halfLen * 2) return false;
+
+    auto maskBit = [](const uint8_t* plane, size_t pitchBytes, int y, int x) {
+        const uint8_t byte = plane[static_cast<size_t>(y) * pitchBytes + static_cast<size_t>(x / 8)];
+        return (byte & (0x80u >> (x & 7))) != 0;
+    };
+
+    out.width = w;
+    out.height = h;
+    out.hotX = std::max(0, static_cast<int>(info.HotSpot.x));
+    out.hotY = std::max(0, static_cast<int>(info.HotSpot.y));
+    out.mode = CursorBlendMode::MaskedColor;
+    out.bgra.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4, 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const bool andSet = maskBit(buf, pitch, y, x);
+            const bool xorSet = maskBit(buf + halfLen, pitch, y, x);
+            uint8_t b = 0, g = 0, r = 0, a = 0;
+            if (!andSet && !xorSet)      { a = 0; }                    // 透明（蒙版 0/0 由合成器按 XOR 色处理）
+            else if (!andSet && xorSet)  { r = g = b = 255; a = 0; }    // 写白
+            else if (andSet && !xorSet)  { a = 255; }                  // 不动（保留屏幕）
+            else                         { r = g = b = 255; a = 255; }  // 反色
+            const size_t off = (static_cast<size_t>(y) * w + x) * 4;
+            out.bgra[off + 0] = b;
+            out.bgra[off + 1] = g;
+            out.bgra[off + 2] = r;
+            out.bgra[off + 3] = a;
+        }
+    }
+    return true;
+}
+
+bool decodeDxgiPointerShape(const uint8_t* buf, size_t bufLen,
+                            const DXGI_OUTDUPL_POINTER_SHAPE_INFO& info, CursorShapeData& out) {
+    switch (info.Type) {
+    case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR:
+        out.mode = CursorBlendMode::AlphaBlend;
+        return decodeDxgiColorShape(buf, bufLen, info, out);
+    case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR:
+        out.mode = CursorBlendMode::MaskedColor;
+        if (!decodeDxgiColorShape(buf, bufLen, info, out)) return false;
+        // MASKED_COLOR：alpha=0 的像素表示「直接写色」，alpha=255 表示「与屏幕异或」
+        return true;
+    case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME:
+        return decodeDxgiMonoShape(buf, bufLen, info, out);
+    default:
+        return false;
+    }
+}
+
+// 把光标贴到 BGRA 缓冲（left/top 为位图左上角，dstW/dstH 为目标缓冲尺寸，越界自动裁切）。
+// alpha 语义照 snow-shot cursor_compositor.cpp：AlphaBlend 走直通 alpha 混合，
+// MaskedColor 走「透明/写色/不动/异或」四态。
+bool compositeCursorBgra(uint8_t* dst, int dstW, int dstH,
+                         const CursorShapeData& shape, int left, int top) {
+    if (!dst || !shape.valid() || dstW <= 0 || dstH <= 0) return false;
+    const int x0 = std::max(0, left);
+    const int y0 = std::max(0, top);
+    const int x1 = std::min(dstW, left + shape.width);
+    const int y1 = std::min(dstH, top + shape.height);
+    if (x0 >= x1 || y0 >= y1) return false;
+
+    bool touched = false;
+    for (int dy = y0; dy < y1; ++dy) {
+        const uint8_t* srow = shape.bgra.data() +
+            (static_cast<size_t>(dy - top) * shape.width + (x0 - left)) * 4;
+        uint8_t* drow = dst + (static_cast<size_t>(dy) * dstW + x0) * 4;
+        for (int dx = x0; dx < x1; ++dx, srow += 4, drow += 4) {
+            const uint8_t sa = srow[3];
+            if (shape.mode == CursorBlendMode::AlphaBlend) {
+                if (sa == 0) continue;
+                if (sa == 255) {
+                    drow[0] = srow[0]; drow[1] = srow[1]; drow[2] = srow[2];
+                } else {
+                    const unsigned inv = 255u - sa;
+                    drow[0] = static_cast<uint8_t>((srow[0] * sa + drow[0] * inv) / 255);
+                    drow[1] = static_cast<uint8_t>((srow[1] * sa + drow[1] * inv) / 255);
+                    drow[2] = static_cast<uint8_t>((srow[2] * sa + drow[2] * inv) / 255);
+                }
+            } else if (sa == 0) {
+                drow[0] = srow[0]; drow[1] = srow[1]; drow[2] = srow[2]; // 蒙版 0：写 XOR 色
+            } else if (srow[0] == 0 && srow[1] == 0 && srow[2] == 0) {
+                continue; // 掩码格：保留屏幕
+            } else {
+                drow[0] ^= srow[0]; drow[1] ^= srow[1]; drow[2] ^= srow[2]; // 反色
+            }
+            drow[3] = 255;
+            touched = true;
+        }
+    }
+    return touched;
+}
+
+// 采集热路径与自测共用的「脏矩形光标合成」：画面更新才整帧拷底图；画面没变时只把上一次
+// 贴过光标的那一小块从底图恢复，再贴新光标。1080p 下省掉一次整帧拷贝（约 0.5~1ms/帧）。
+// 返回值只表示本次是否真的贴上了光标。
+bool composeCursorDirty(uint8_t* work, const uint8_t* clean, int w, int h,
+                        const CursorShapeData* shape, int left, int top,
+                        bool contentNew, bool& workReady, bool& hasCursor,
+                        int& lastL, int& lastT, int& lastW, int& lastH) {
+    if (contentNew || !workReady) {
+        std::memcpy(work, clean, static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+        workReady = true;
+        hasCursor = false;
+    } else if (hasCursor) {
+        for (int y = 0; y < lastH; ++y) {
+            const size_t off = (static_cast<size_t>(lastT + y) * static_cast<size_t>(w) + lastL) * 4;
+            std::memcpy(work + off, clean + off, static_cast<size_t>(lastW) * 4);
+        }
+        hasCursor = false;
+    }
+    if (!shape || !compositeCursorBgra(work, w, h, *shape, left, top)) return false;
+    // 按目标缓冲裁切后记录实际改动矩形，下次就从底图恢复这一块
+    const int x0 = std::max(0, left);
+    const int y0 = std::max(0, top);
+    const int x1 = std::min(w, left + shape->width);
+    const int y1 = std::min(h, top + shape->height);
+    lastL = x0;
+    lastT = y0;
+    lastW = std::max(0, x1 - x0);
+    lastH = std::max(0, y1 - y0);
+    hasCursor = lastW > 0 && lastH > 0;
+    return true;
+}
+
 // 独立轻量 DXGI Desktop Duplication 捕获器（专供录屏线程使用，绝不与截图主线程争用设备）
 class RecorderDxgiHelper {
 public:
@@ -129,8 +319,10 @@ public:
 
     enum GrabStatus { GrabOk, GrabStale, GrabNeedGdiOnce, GrabFatalLost };
 
-    GrabStatus grab(uint8_t* dstBgra, int dstW, int dstH, bool* outChanged = nullptr) {
+    GrabStatus grab(bool* outChanged = nullptr,
+                    FrameCursor* outCursor = nullptr) {
         if (outChanged) *outChanged = false;
+        if (outCursor) *outCursor = FrameCursor{};
         if (!dup_ || !staging_ || !ctx_) return GrabFatalLost;
 
         DXGI_OUTDUPL_FRAME_INFO fi{};
@@ -138,6 +330,9 @@ public:
         HRESULT hr = dup_->AcquireNextFrame(hasFrame_ ? 0 : 16, &fi, res.GetAddressOf());
         bool gotNewFrame = false;
         if (SUCCEEDED(hr)) {
+            // 指针信息必须在这里取（Acquire 与 Release 之间），它是与这一帧严格同一时刻的
+            // 光标位置与形状；桌面内容没变但鼠标动了时 DXGI 同样会交付一帧（LastPresentTime=0）。
+            if (outCursor) capturePointerLocked(fi, *outCursor);
             if (fi.LastPresentTime.QuadPart != 0) {
                 ComPtr<ID3D11Texture2D> tex;
                 if (SUCCEEDED(res.As(&tex))) {
@@ -165,32 +360,23 @@ public:
 
         if (!hasFrame_) return GrabNeedGdiOnce;
         // 桌面完全没有新帧：不做整帧拷贝（1080p 每帧 8MB，静态画面下纯属白烧内存带宽），
-        // 由调用方复用上一帧或按需调用 copyLastCropTo() 补拷贝。
+        // 由调用方复用上一帧的 cleanBase。
         if (!gotNewFrame) return GrabStale;
 
         if (outChanged) *outChanged = true;
-        copyLastCropTo(dstBgra, dstW, dstH);
+        // P0：这里原来会把 lastCrop_ 再逐行拷进调用方的 DIB，调用方随后又拷进 cleanBase、
+        // 再拷进 workBgra —— 同一帧 1080p 画面白拷三遍（约 4ms/帧、25MB 内存带宽）。
+        // 现在直接由调用方从 lastCrop_ 拷一次，帧预算从 12ms 降到约 9ms。
         return GrabOk;
     }
 
+    // 最近一次真实抓取到的原始 BGRA 帧（自顶向下、cropW_×cropH_，无 RowPitch 填充）。
+    // 内容有效直到下一次 grab() 成功返回 GrabOk。
+    const uint8_t* lastCropData() const { return lastCrop_.empty() ? nullptr : lastCrop_.data(); }
+    int lastCropW() const { return cropW_; }
+    int lastCropH() const { return cropH_; }
+
     // 把最近一次真实抓取的原始帧拷到目标缓冲（供"画面未变但光标移动"时重建底图）
-    bool copyLastCropTo(uint8_t* dstBgra, int dstW, int dstH) const {
-        if (lastCrop_.empty() || !dstBgra || dstW <= 0 || dstH <= 0) return false;
-        const int cw = std::min(dstW, cropW_);
-        const int ch = std::min(dstH, cropH_);
-        const size_t srcStride = static_cast<size_t>(cropW_) * 4;
-        const size_t dstStride = static_cast<size_t>(dstW) * 4;
-        if (cw == cropW_ && cw == dstW && ch == dstH) {
-            std::memcpy(dstBgra, lastCrop_.data(), srcStride * static_cast<size_t>(ch));
-        } else {
-            for (int y = 0; y < ch; ++y) {
-                std::memcpy(dstBgra + static_cast<size_t>(y) * dstStride,
-                            lastCrop_.data() + static_cast<size_t>(y) * srcStride,
-                            static_cast<size_t>(cw) * 4);
-            }
-        }
-        return true;
-    }
 
     void release() {
         dup_.Reset();
@@ -200,9 +386,43 @@ public:
         lastCrop_.clear();
         lastCrop_.shrink_to_fit();
         hasFrame_ = false;
+        shapeBuf_.clear();
+        shapeBuf_.shrink_to_fit();
+        shapeCache_ = CursorShapeData{};
+        hasLastCursor_ = false;
     }
 
 private:
+    // 读取本帧指针位置与形状（形状只在 DXGI 报告变更时重解码，未变更沿用缓存）
+    void capturePointerLocked(const DXGI_OUTDUPL_FRAME_INFO& fi, FrameCursor& out) {
+        out.updated = true;
+        out.visible = fi.PointerPosition.Visible != FALSE;
+        out.imgX = monRc_.left + fi.PointerPosition.Position.x;
+        out.imgY = monRc_.top + fi.PointerPosition.Position.y;
+        bool shapeChanged = false;
+        if (fi.PointerShapeBufferSize > 0) {
+            shapeBuf_.resize(fi.PointerShapeBufferSize);
+            DXGI_OUTDUPL_POINTER_SHAPE_INFO si{};
+            UINT required = 0;
+            if (SUCCEEDED(dup_->GetFramePointerShape(static_cast<UINT>(shapeBuf_.size()),
+                                                     shapeBuf_.data(), &required, &si))) {
+                CursorShapeData decoded;
+                if (decodeDxgiPointerShape(shapeBuf_.data(), shapeBuf_.size(), si, decoded)) {
+                    shapeCache_ = std::move(decoded);
+                    ++shapeGen_;
+                    shapeChanged = true;
+                }
+            }
+        }
+        out.changed = shapeChanged || !hasLastCursor_ ||
+                      out.visible != lastCursorVisible_ ||
+                      out.imgX != lastCursorX_ || out.imgY != lastCursorY_;
+        lastCursorVisible_ = out.visible;
+        lastCursorX_ = out.imgX;
+        lastCursorY_ = out.imgY;
+        hasLastCursor_ = true;
+    }
+
     ComPtr<ID3D11Device> dev_;
     ComPtr<ID3D11DeviceContext> ctx_;
     ComPtr<IDXGIOutputDuplication> dup_;
@@ -216,16 +436,64 @@ private:
     int cropH_ = 0;
     std::vector<uint8_t> lastCrop_;
     bool hasFrame_ = false;
+    std::vector<uint8_t> shapeBuf_;
+    CursorShapeData shapeCache_;
+    uint64_t shapeGen_ = 0;
+    bool hasLastCursor_ = false;
+    bool lastCursorVisible_ = false;
+    int lastCursorX_ = 0;
+    int lastCursorY_ = 0;
+
+public:
+    // 最近一次解码成功的光标形状（供采集线程合成用，避免每帧拷贝一份位图）
+    const CursorShapeData& cursorShape() const { return shapeCache_; }
+    uint64_t cursorShapeGeneration() const { return shapeGen_; }
 };
 
+// 按帧 PTS 在高精度轨迹上取光标位置：在覆盖该时刻的相邻两次原始输入之间线性插值。
+// 旧的「取 timeMs<=curMs 的最后一个样本」是零阶保持 + 整数毫秒量化，鼠标报告率(约125Hz)
+// 与 120fps 帧间隔(8.333ms) 不整除时会产生拍频，帧间位移忽大忽小 = 跳跃/折线。
+// trace 按 time100ns 升序；只用已到达的样本，无更晚样本时退回最后位置（等价于旧行为）。
+bool interpolateCursorTraceAt(const std::vector<CursorTracePoint>& trace, int64_t t100ns, POINT& out) {
+    if (trace.empty()) return false;
+    size_t lo = 0, hi = trace.size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (trace[mid].time100ns <= t100ns) lo = mid + 1;
+        else hi = mid;
+    }
+    const size_t next = lo; // 第一个 time100ns > t100ns
+    if (next == 0) {
+        out = POINT{ trace[0].x, trace[0].y };
+        return true;
+    }
+    const CursorTracePoint& a = trace[next - 1];
+    if (next >= trace.size()) {
+        out = POINT{ a.x, a.y };
+        return true;
+    }
+    const CursorTracePoint& b = trace[next];
+    const int64_t span = b.time100ns - a.time100ns;
+    if (span <= 0) {
+        out = POINT{ a.x, a.y };
+        return true;
+    }
+    const double k = static_cast<double>(t100ns - a.time100ns) / static_cast<double>(span);
+    out = POINT{ static_cast<int>(std::lround(a.x + (b.x - a.x) * k)),
+                 static_cast<int>(std::lround(a.y + (b.y - a.y) * k)) };
+    return true;
+}
+
 // 将 GDI 光标合成到抓取画面上（缓存 HCURSOR 热点，绝不每帧反复创建销毁 HBITMAP 内核对象）
-// overridePt 非空时用帧内遥测位置，避免与鼠标报告率/抓帧节拍产生拍频；为空则退回系统瞬时位置
-void drawCursorOnBgra(HDC memDc, const RECT& captureRect, const POINT* overridePt) {
+// 仅作为 GDI 兜底采集路径使用：DXGI/WGC 路径已改为帧同步 PointerPosition + CPU 合成。
+// 画完必须 GdiFlush —— GDI 是批处理的，调用方紧接着就要从这块 DIB 读像素，
+// 不 flush 的话光标可能根本没落盘（旧实现漏了这一步，表现是指针时有时无）。
+bool drawCursorOnBgra(HDC memDc, const RECT& captureRect, const POINT* overridePt) {
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
-    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return;
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return false;
     const POINT pt = overridePt ? *overridePt : ci.ptScreenPos;
-    if (!PtInRect(&captureRect, pt)) return;
+    if (!PtInRect(&captureRect, pt)) return false;
 
     thread_local HCURSOR cachedCur = nullptr;
     thread_local int cachedHotX = 0;
@@ -245,6 +513,8 @@ void drawCursorOnBgra(HDC memDc, const RECT& captureRect, const POINT* overrideP
     DrawIconEx(memDc, pt.x - captureRect.left - cachedHotX,
                pt.y - captureRect.top - cachedHotY,
                ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+    GdiFlush();
+    return true;
 }
 
 void computeTargetVideoSize(int srcW, int srcH, int resMode, int& outW, int& outH) {
@@ -903,7 +1173,8 @@ void ScreenRecorder::pushCursorEvent(POINT screenPt, CursorEventType ev) {
     int rw = std::max(1, rectW(curRc));
     int rh = std::max(1, rectH(curRc));
     CursorSample s;
-    s.timeMs = elapsedMs();
+    const int64_t t100ns = elapsed100ns();
+    s.timeMs = t100ns / 10000LL;
     s.cx = std::clamp(static_cast<float>(screenPt.x - curRc.left) / static_cast<float>(rw), 0.0f, 1.0f);
     s.cy = std::clamp(static_cast<float>(screenPt.y - curRc.top) / static_cast<float>(rh), 0.0f, 1.0f);
     s.eventType = ev;
@@ -932,6 +1203,177 @@ void ScreenRecorder::pushCursorEvent(POINT screenPt, CursorEventType ev) {
         cursorSamples_.swap(compacted);
     }
     cursorSamples_.push_back(s);
+
+    // 抓帧绘制用的高精度轨迹：与上面同源同锁、同样上限抽稀，保持时间轴覆盖。
+    // 只在 Move 时记录；点击样本不参与插值。
+    if (ev == CursorEventType::Move) {
+        if (cursorTrace_.size() >= kMaxCursorSamples) {
+            std::vector<CursorTracePoint> half;
+            half.reserve(cursorTrace_.size() / 2 + 1);
+            for (size_t i = 0; i < cursorTrace_.size(); i += 2) half.push_back(cursorTrace_[i]);
+            cursorTrace_.swap(half);
+        }
+        cursorTrace_.push_back(CursorTracePoint{ t100ns, screenPt.x, screenPt.y });
+    }
+}
+
+// CLI 自测：DXGI 光标形状解码（颜色 / 单色）+ CPU 合成器（alpha / XOR / 边界裁切）。
+// 单色光标是最容易出错的一类（很多 I 型文本光标与老式箭头都是它），必须逐像素断言。
+int ScreenRecorder::runCursorCompositeTest() {
+    // 1) 单色解码：Height 是 AND/XOR 两个 1bpp 平面的堆叠高度
+    {
+        DXGI_OUTDUPL_POINTER_SHAPE_INFO info{};
+        info.Type = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME;
+        info.Width = 8;
+        info.Height = 4; // 可见高度 2
+        info.Pitch = 1;
+        info.HotSpot = POINT{ 3, 2 };
+        // AND 平面两行全 0；XOR 平面第一行全 1、第二行全 0
+        const uint8_t buf[4] = { 0x00, 0x00, 0xFF, 0x00 };
+        CursorShapeData s;
+        if (!decodeDxgiPointerShape(buf, sizeof(buf), info, s)) return 70;
+        if (s.width != 8 || s.height != 2) return 71;
+        if (s.mode != CursorBlendMode::MaskedColor) return 72;
+        if (s.hotX != 3 || s.hotY != 2) return 73;
+        // and=0,xor=1 → 写白（alpha=0 在 MaskedColor 里表示「直接写色」）
+        if (s.bgra[0] != 255 || s.bgra[1] != 255 || s.bgra[2] != 255 || s.bgra[3] != 0) return 74;
+        // and=0,xor=0 → 写黑
+        const size_t row2 = static_cast<size_t>(8) * 4;
+        if (s.bgra[row2 + 0] != 0 || s.bgra[row2 + 1] != 0 || s.bgra[row2 + 2] != 0) return 75;
+        // 奇数高度（非法堆叠）必须拒绝，绝不能把单色形状当成颜色形状
+        DXGI_OUTDUPL_POINTER_SHAPE_INFO bad = info;
+        bad.Height = 3;
+        CursorShapeData s2;
+        if (decodeDxgiPointerShape(buf, sizeof(buf), bad, s2)) return 76;
+    }
+
+    // 2) 颜色解码：按 Pitch 逐行拷贝（去掉对齐 padding），BGRA 通道原样保留
+    {
+        DXGI_OUTDUPL_POINTER_SHAPE_INFO info{};
+        info.Type = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR;
+        info.Width = 2;
+        info.Height = 1;
+        info.Pitch = 12; // 每行 8 字节有效 + 4 字节 padding
+        info.HotSpot = POINT{ 0, 0 };
+        const uint8_t buf[12] = { 10, 20, 30, 200,   40, 50, 60, 255,   0xEE, 0xEE, 0xEE, 0xEE };
+        CursorShapeData s;
+        if (!decodeDxgiPointerShape(buf, sizeof(buf), info, s)) return 77;
+        if (s.mode != CursorBlendMode::AlphaBlend) return 78;
+        if (s.bgra.size() != 8) return 79;
+        if (s.bgra[0] != 10 || s.bgra[1] != 20 || s.bgra[2] != 30 || s.bgra[3] != 200) return 80;
+        if (s.bgra[4] != 40 || s.bgra[5] != 50 || s.bgra[6] != 60 || s.bgra[7] != 255) return 81;
+    }
+
+    // 3) alpha 合成：(100,50,0,128) 叠到 (20,40,60,255) 应为 (9,45,80)
+    {
+        CursorShapeData s;
+        s.width = 1;
+        s.height = 1;
+        s.mode = CursorBlendMode::AlphaBlend;
+        s.bgra = { 0, 50, 100, 128 };
+        uint8_t dst[4] = { 20, 40, 60, 255 };
+        if (!compositeCursorBgra(dst, 1, 1, s, 0, 0)) return 82;
+        if (dst[0] != 9 || dst[1] != 45 || dst[2] != 80 || dst[3] != 255) return 83;
+        // 全透明 alpha 光标不得改动任何像素
+        CursorShapeData t = s;
+        t.bgra = { 0, 50, 100, 0 };
+        uint8_t keep[4] = { 20, 40, 60, 255 };
+        if (compositeCursorBgra(keep, 1, 1, t, 0, 0)) return 84;
+        if (keep[0] != 20 || keep[1] != 40 || keep[2] != 60) return 85;
+    }
+
+    // 4) MaskedColor：透明(a=0)写色 / (a=255 且纯黑)不动 / (a=255 白色)反色
+    {
+        CursorShapeData s;
+        s.width = 3;
+        s.height = 1;
+        s.mode = CursorBlendMode::MaskedColor;
+        s.bgra = { 255, 255, 255, 0,   0, 0, 0, 255,   255, 255, 255, 255 };
+        uint8_t dst[12] = { 10, 20, 30, 255,   40, 50, 60, 255,   0xF0, 0x0F, 0xAA, 255 };
+        if (!compositeCursorBgra(dst, 3, 1, s, 0, 0)) return 86;
+        if (dst[0] != 255 || dst[1] != 255 || dst[2] != 255) return 87;          // 写白
+        if (dst[4] != 40 || dst[5] != 50 || dst[6] != 60) return 88;             // 不动
+        if (dst[8] != 0x0F || dst[9] != 0xF0 || dst[10] != 0x55) return 89;      // 异或
+    }
+
+    // 5) 边界裁切：光标压到画面左上角外，只画可见部分，不得越界写内存
+    {
+        CursorShapeData s;
+        s.width = 2;
+        s.height = 2;
+        s.mode = CursorBlendMode::AlphaBlend;
+        s.bgra.assign(16, 255);
+        uint8_t dst[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        if (!compositeCursorBgra(dst, 2, 2, s, -1, -1)) return 90;
+        // 只有左上角那一像素被覆盖成 255（来自光标位图的 (1,1) 像素）
+        if (dst[0] != 255 || dst[1] != 255 || dst[2] != 255) return 91;
+        // 右下角必须原样保留
+        if (dst[12] != 13 || dst[13] != 14 || dst[14] != 15) return 92;
+        // 完全画在画面外：不得报成功
+        if (compositeCursorBgra(dst, 2, 2, s, 100, 100)) return 93;
+    }
+
+    std::printf("CURSOR-COMPOSITE mono=1 color=1 alpha=1 xor=1 clip=1 ok=1\r\n");
+    return 0;
+}
+
+// CLI 自测：脏矩形光标合成的「零残影」闸门。与采集热路径调用同一个 composeCursorDirty，
+// 任何一次恢复矩形算错（少恢复、错位、漏整帧重建）都会在这里按字节比对失败。
+int ScreenRecorder::runCursorDirtyTest() {
+    const int W = 128, H = 96;
+    std::vector<uint8_t> clean(static_cast<size_t>(W) * H * 4);
+    for (size_t i = 0; i < clean.size(); ++i) clean[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+    std::vector<uint8_t> work(static_cast<size_t>(W) * H * 4, 0);
+    std::vector<uint8_t> ref(static_cast<size_t>(W) * H * 4, 0);
+
+    CursorShapeData shape;
+    shape.mode = CursorBlendMode::AlphaBlend;
+    shape.width = 16;
+    shape.height = 16;
+    shape.bgra.assign(static_cast<size_t>(16) * 16 * 4, 0);
+    for (int i = 0; i < 16 * 16; ++i) {
+        shape.bgra[i * 4 + 0] = 200;
+        shape.bgra[i * 4 + 1] = 60;
+        shape.bgra[i * 4 + 2] = 30;
+        shape.bgra[i * 4 + 3] = (i % 5 == 0) ? 0 : 255; // 混入全透明像素，覆盖 alpha==0 分支
+    }
+
+    bool ready = false, hasCur = false;
+    int l = 0, t = 0, lw = 0, lh = 0;
+    // 参考结果 = 整帧拷底图 + 贴光标（即"理论上应该长什么样"）
+    auto expectOnlyCursorAt = [&](int left, int top) {
+        std::memcpy(ref.data(), clean.data(), clean.size());
+        compositeCursorBgra(ref.data(), W, H, shape, left, top);
+        return std::memcmp(work.data(), ref.data(), ref.size()) == 0;
+    };
+
+    // 1) 画面静止、光标连续移动 20 步：每一步都要与整帧重建结果逐字节一致
+    for (int step = 0; step < 20; ++step) {
+        const int cl = 5 + step * 4;
+        const int ct = 4 + step * 2;
+        composeCursorDirty(work.data(), clean.data(), W, H, &shape, cl, ct, false, ready, hasCur, l, t, lw, lh);
+        if (!expectOnlyCursorAt(cl, ct)) return 81;
+    }
+    // 2) 光标完全移出画面：原位置不能留残影
+    composeCursorDirty(work.data(), clean.data(), W, H, &shape, W + 40, -40, false, ready, hasCur, l, t, lw, lh);
+    if (!expectOnlyCursorAt(W + 40, -40)) return 82;
+    composeCursorDirty(work.data(), clean.data(), W, H, &shape, 10, 10, false, ready, hasCur, l, t, lw, lh);
+    if (!expectOnlyCursorAt(10, 10)) return 83;
+    // 3) 半出界（被裁切）之后移到界内：裁切过的那部分也要恢复干净
+    composeCursorDirty(work.data(), clean.data(), W, H, &shape, -6, H - 6, false, ready, hasCur, l, t, lw, lh);
+    if (!expectOnlyCursorAt(-6, H - 6)) return 84;
+    composeCursorDirty(work.data(), clean.data(), W, H, &shape, 100, 50, false, ready, hasCur, l, t, lw, lh);
+    if (!expectOnlyCursorAt(100, 50)) return 85;
+    // 4) 底图更新：必须整帧重建，不能以为"画布还干净"而漏掉新画面
+    for (auto& b : clean) b = static_cast<uint8_t>(b ^ 0x5A);
+    composeCursorDirty(work.data(), clean.data(), W, H, &shape, 20, 20, true, ready, hasCur, l, t, lw, lh);
+    if (!expectOnlyCursorAt(20, 20)) return 86;
+    // 5) 无光标：必须回到底图，不能留着上次贴上的光标
+    composeCursorDirty(work.data(), clean.data(), W, H, nullptr, 0, 0, false, ready, hasCur, l, t, lw, lh);
+    if (std::memcmp(work.data(), clean.data(), clean.size()) != 0) return 87;
+
+    std::printf("CURSOR-DIRTY seq=20 offscreen=1 clip=1 content=1 nocursor=1 ok=1\r\n");
+    return 0;
 }
 
 int ScreenRecorder::runCursorTelemetryTest() {
@@ -1169,6 +1611,7 @@ bool ScreenRecorder::start(const RecordConfig& cfg) {
     {
         std::lock_guard<std::mutex> lk(cursorMu_);
         cursorSamples_.clear();
+        cursorTrace_.clear();
     }
     {
         std::lock_guard<std::mutex> lk(keyMu_);
@@ -1191,6 +1634,9 @@ bool ScreenRecorder::start(const RecordConfig& cfg) {
     }
 
     recording_.store(true);
+    missedSlots_.store(0);
+    capturedFrames_.store(0);
+    videoFramesWritten_.store(0);
     gActiveRecorder = this;
     // 注意：低级钩子【不在这里装】。start() 跑在后台工作线程上，该线程没有消息泵，
     // 钩子回调无法被及时调度，反而会让整机鼠标键盘一起卡死（详见头文件注释）。
@@ -1289,6 +1735,8 @@ RecordedSessionResult ScreenRecorder::stop() {
     res.width = outW_;
     res.height = outH_;
     res.fps = cfg_.fps;
+    res.videoFrames = videoFramesWritten_.load();
+    res.missedSlots = missedSlots_.load();
     res.durationMs = std::max<int64_t>(200, finalDurationMs_.load());
     res.exportAsGif = cfg_.exportAsGif;
     {
@@ -1307,6 +1755,14 @@ RecordedSessionResult ScreenRecorder::stop() {
         std::lock_guard<std::mutex> lk(thumbMu_);
         res.previewThumbs = std::move(previewThumbs_);
     }
+    // 帧槽缓冲是常驻录制器里最大的一块（1080p NV12 约 3MB/块，池中 2~4 块）。
+    // 录制结束必须还给系统，否则编辑器一直开着就白占十几 MB（PixelBuf 释放即还页）。
+    // 采集线程已在上面的 videoThread_ 里 join 完毕，此处清池不存在竞争。
+    {
+        std::lock_guard<std::mutex> lk(capMu_);
+        capInbox_.clear();
+    }
+    capPool_.clear();
     return res;
 }
 
@@ -1611,6 +2067,388 @@ void ScreenRecorder::audioCaptureLoop(bool isLoopback, std::wstring deviceId) {
     if (SUCCEEDED(coHr)) CoUninitialize();
 }
 
+std::shared_ptr<PixelBuf> ScreenRecorder::acquireCaptureBuffer() {
+    const size_t need = static_cast<size_t>(outW_) * static_cast<size_t>(outH_) * 3 / 2;
+    for (auto& p : capPool_) {
+        if (p.use_count() == 1 && p->size() == need) return p;
+    }
+    auto p = std::make_shared<PixelBuf>(need);
+    if (p->size() != need) return nullptr; // 虚拟内存分配失败：调用方跳过该帧，绝不写空指针
+    capPool_.push_back(p);
+    return p;
+}
+
+void ScreenRecorder::pushCapturedFrame(CapturedFrame&& frame) {
+    {
+        std::lock_guard<std::mutex> lk(capMu_);
+        // 深度 2：输出线程只要最新一帧，更旧的直接交给 shared_ptr 回收，绝不无限堆积。
+        while (capInbox_.size() >= 2) capInbox_.pop_front();
+        capInbox_.push_back(std::move(frame));
+    }
+    capCv_.notify_all();
+}
+
+bool ScreenRecorder::popCapturedFrame(int64_t upto100ns, CapturedFrame& out) {
+    bool got = false;
+    std::lock_guard<std::mutex> lk(capMu_);
+    while (!capInbox_.empty() && capInbox_.front().capture100ns <= upto100ns) {
+        out = std::move(capInbox_.front());
+        capInbox_.pop_front();
+        got = true;
+    }
+    return got;
+}
+
+// 采集线程：抓帧 → 帧同步光标合成 → NV12 → 帧槽。绝不等待编码器。
+// 与输出线程通过深度 2 的帧槽解耦：抓帧慢不会把时间轴拖出空洞，编码慢也不会卡住抓帧。
+void ScreenRecorder::captureThreadMain() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    // 帧率门控需要 1ms 精度：默认 15.625ms tick 会把 30fps 的 33ms 等待睡成 46ms，
+    // 直接掉到 21fps。Windows 的 Begin/End 按调用次数配对，音频线程也做过同样设置，
+    // 析构时必定配平（本函数有多个 return 点，所以用 RAII 而不是手动调用）。
+    struct PeriodGuard {
+        PeriodGuard() { timeBeginPeriod(1); }
+        ~PeriodGuard() { timeEndPeriod(1); }
+    } periodGuard;
+
+    const int srcW = rectW(cfg_.captureRect);
+    const int srcH = rectH(cfg_.captureRect);
+    const bool needScale = (srcW != outW_ || srcH != outH_);
+    const CameraViewRect fullCam = CameraViewRect::full();
+
+    // GDI 兜底路径的 DIB（同时供 BitBlt 与光标绘制）
+    HDC scrDc = GetDC(nullptr);
+    HDC memDc = CreateCompatibleDC(scrDc);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = srcW;
+    bi.bmiHeader.biHeight = -srcH;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* dibBits = nullptr;
+    HBITMAP hBmp = CreateDIBSection(scrDc, &bi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
+    ReleaseDC(nullptr, scrDc);
+    HGDIOBJ oldBmp = (memDc && hBmp) ? SelectObject(memDc, hBmp) : nullptr;
+
+    RecorderDxgiHelper dxgi;
+    WgcWindowCapturer wgcWin;
+    bool useWgcWindow = false;
+    bool useWgcMonitor = false;
+    bool useDxgi = false;
+    auto tryInitWgcMonitor = [&]() -> bool {
+        HMONITOR hMon = MonitorFromRect(&cfg_.captureRect, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{ sizeof(mi) };
+        if (!hMon || !GetMonitorInfoW(hMon, &mi)) return false;
+        // 仅当选区完全位于单个显示器内时使用 WGC 显示器硬件选区捕获（自带硬件光标、双显卡零闪烁！）
+        if (cfg_.captureRect.left < mi.rcMonitor.left || cfg_.captureRect.top < mi.rcMonitor.top ||
+            cfg_.captureRect.right > mi.rcMonitor.right || cfg_.captureRect.bottom > mi.rcMonitor.bottom) {
+            return false;
+        }
+        RECT cropInMon{
+            cfg_.captureRect.left - mi.rcMonitor.left,
+            cfg_.captureRect.top - mi.rcMonitor.top,
+            cfg_.captureRect.right - mi.rcMonitor.left,
+            cfg_.captureRect.bottom - mi.rcMonitor.top
+        };
+        return wgcWin.initForMonitor(hMon, cropInMon);
+    };
+
+    if (cfg_.windowFollow && cfg_.targetWindow) {
+        std::wstring wgcErr;
+        if (wgcWin.init(cfg_.targetWindow, &wgcErr)) {
+            useWgcWindow = true;
+        } else if (cfg_.onWgcFallback) {
+            cfg_.onWgcFallback(wgcErr.empty() ? std::wstring(tr(StrId::RecWinFollowInitFail)) : wgcErr);
+        }
+    }
+    if (!useWgcWindow) {
+        if (cfg_.captureApi == 1) {
+            // 用户显式选择 WGC：优先 WGC 显示器硬件捕获，失败再回退 DXGI
+            useWgcMonitor = tryInitWgcMonitor();
+            if (!useWgcMonitor) useDxgi = dxgi.init(cfg_.captureRect);
+        } else if (cfg_.captureApi == 0) {
+            // 默认 DXGI 选区局部拷贝；若混合双显卡等环境 DXGI 初始化失败，自动升级 WGC 而非掉进慢/闪的 GDI！
+            useDxgi = dxgi.init(cfg_.captureRect);
+            if (!useDxgi) useWgcMonitor = tryInitWgcMonitor();
+        }
+    }
+
+    std::vector<uint8_t> wgcRawBgra;
+    std::vector<uint8_t> wgcFitTmp;
+    // 无光标底图（输出尺寸）：画面没变时只重合成光标，不必重建缩放
+    PixelBuf cleanBase(static_cast<size_t>(outW_) * static_cast<size_t>(outH_) * 4);
+    PixelBuf workBgra(static_cast<size_t>(outW_) * static_cast<size_t>(outH_) * 4);
+    if (!cleanBase || !workBgra) {
+        std::lock_guard<std::mutex> lk(errMu_);
+        lastError_ = L"not enough memory for capture buffers";
+        recordOk_.store(false);
+        stopRequested_.store(true);
+        return;
+    }
+    bool hasCleanBase = false;
+    // workBgra 上次同步过的底图版本 + 上次贴过的光标矩形（用于只恢复那一小块）
+    bool workReady = false;
+    bool workHasCursor = false;
+    int lastCurLeft = 0, lastCurTop = 0, lastCurW = 0, lastCurH = 0;
+    int64_t nextThumbMs = 0;
+    int64_t thumbIntervalMs = 250;
+    // 30/60fps 档按目标帧间隔取帧：1080p 每帧缩放 + NV12 转换约 3~5ms，若按屏幕刷新率
+    // 全速跑，等于白烧近一个核（实测 1080p30 用到 0.92 核）。120fps 不门控——8.33ms 太紧，
+    // 等一次就可能丢槽。时间轴由输出线程按槽位决定，这里只决定每秒做多少次整帧处理。
+    const bool gateByFps = cfg_.fps < 120;
+    const int64_t gateSlot100ns = 10000000LL / std::max(1, cfg_.fps);
+    int64_t gateNext100ns = 0;
+    int64_t prevGate100ns = 0; // 用于识别零点重置（见下）
+
+    {
+        std::lock_guard<std::mutex> lk(capReadyMu_);
+        capReady_ = true;
+    }
+    capReadyCv_.notify_all();
+
+    while (!captureStop_.load()) {
+        if (paused_.load()) {
+            Sleep(10);
+            continue;
+        }
+        const int64_t cur100ns = elapsed100ns();
+        if (gateByFps) {
+            // 输出线程就绪时会把录制零点（startQpc_）重置一次，elapsed100ns 因此回退。
+            // 若不识别这次回退，gateNext 会停留在旧零点的时间上，采集线程白等数百毫秒
+            // （实测录到 0.7 秒才出第一帧、丢掉 23 个槽）。回退即丢弃旧的等待目标。
+            if (cur100ns < prevGate100ns) gateNext100ns = 0;
+            prevGate100ns = cur100ns;
+            if (cur100ns < gateNext100ns) {
+                // 一次睡到"剩余时间"而不是每轮只睡 1ms：逐次 1ms 的累计超时会错过槽边界，
+                // 实测 60fps 会掉到 262/301 帧。上限 16ms 保证停止请求最多延迟这么久。
+                const int64_t waitMs = (gateNext100ns - cur100ns) / 10000LL;
+                Sleep(static_cast<DWORD>(std::max<int64_t>(1, std::min<int64_t>(waitMs, 16))));
+                continue;
+            }
+            // 用「当前时刻 + 槽长」而不是槽边界对齐：Sleep 多睡 1~2ms 时边界对齐会
+            // 直接跳过整个槽（实测掉到 86%），相对间隔只会把这一帧拉长一点点，
+            // 每秒产出帧数仍然守恒，累积漂移每秒不到 1ms，不影响时间轴。
+            gateNext100ns = cur100ns + gateSlot100ns;
+        }
+        const int64_t curMs = cur100ns / 10000LL;
+
+        bool contentNew = false;   // 桌面像素有更新
+        bool cursorMoved = false;  // 指针位置/形状有更新（不需要重抓桌面）
+        bool haveFrame = false;    // 本轮是否产出了一帧
+        const CursorShapeData* cursorShape = nullptr;
+        int cursorLeft = 0;
+        int cursorTop = 0;
+
+        // A) WGC（窗口跟随 / 显示器硬件捕获）：自带硬件光标，不自己做合成
+        if (useWgcWindow || useWgcMonitor) {
+            if (useWgcWindow) {
+                RECT liveWinRc{};
+                if (wgcWin.getTargetWindowRect(liveWinRc)) {
+                    std::lock_guard<std::mutex> lk(liveRectMu_);
+                    liveCaptureRect_ = liveWinRc;
+                }
+            }
+            int ww = 0, wh = 0;
+            bool wgcChanged = false;
+            if (wgcWin.grabLatestFrameBgra(wgcRawBgra, ww, wh, &wgcChanged) && ww > 0 && wh > 0) {
+                if (wgcChanged || !hasCleanBase) {
+                    if (ww == outW_ && wh == outH_) {
+                        std::memcpy(cleanBase.data(), wgcRawBgra.data(), cleanBase.size());
+                    } else {
+                        // 等比自适应缩放：窗口录中改变宽高比时自动等比居中+黑边（Letterbox/Pillarbox），严禁拉伸变形！
+                        const double srcAspect = static_cast<double>(ww) / static_cast<double>(wh);
+                        const double dstAspect = static_cast<double>(outW_) / static_cast<double>(outH_);
+                        if (std::fabs(srcAspect - dstAspect) < 0.005) {
+                            renderCroppedZoomedFrameBgra(wgcRawBgra.data(), ww, wh, fullCam, cleanBase.data(), outW_, outH_);
+                        } else {
+                            const double sc = std::min(static_cast<double>(outW_) / static_cast<double>(ww),
+                                                       static_cast<double>(outH_) / static_cast<double>(wh));
+                            const int fitW = std::clamp(static_cast<int>(std::lround(ww * sc)), 1, outW_);
+                            const int fitH = std::clamp(static_cast<int>(std::lround(wh * sc)), 1, outH_);
+                            const int offX = (outW_ - fitW) / 2;
+                            const int offY = (outH_ - fitH) / 2;
+                            wgcFitTmp.resize(static_cast<size_t>(fitW) * static_cast<size_t>(fitH) * 4);
+                            renderCroppedZoomedFrameBgra(wgcRawBgra.data(), ww, wh, fullCam, wgcFitTmp.data(), fitW, fitH);
+                            // 黑底不透明清屏后居中贴入等比缩放画面
+                            uint32_t* dstPx = reinterpret_cast<uint32_t*>(cleanBase.data());
+                            std::fill_n(dstPx, static_cast<size_t>(outW_) * static_cast<size_t>(outH_), 0xFF000000u);
+                            const size_t rowBytes = static_cast<size_t>(fitW) * 4;
+                            const size_t outRowBytes = static_cast<size_t>(outW_) * 4;
+                            for (int y = 0; y < fitH; ++y) {
+                                std::memcpy(cleanBase.data() + static_cast<size_t>(offY + y) * outRowBytes + static_cast<size_t>(offX) * 4,
+                                            wgcFitTmp.data() + static_cast<size_t>(y) * rowBytes, rowBytes);
+                            }
+                        }
+                    }
+                    hasCleanBase = true;
+                    contentNew = true;
+                }
+                haveFrame = contentNew;
+            } else if (useWgcWindow && !IsWindow(cfg_.targetWindow)) {
+                wgcWin.close();
+                useWgcWindow = false;
+                useDxgi = dxgi.init(cfg_.captureRect);
+                if (!useDxgi) useWgcMonitor = tryInitWgcMonitor();
+            }
+        }
+
+        // B) DXGI：位置与形状取自本帧的 PointerPosition / GetFramePointerShape
+        if (!haveFrame && useDxgi) {
+            FrameCursor fc;
+            bool changed = false;
+            const auto st = dxgi.grab(&changed, &fc);
+            if (st == RecorderDxgiHelper::GrabOk || st == RecorderDxgiHelper::GrabStale) {
+                if (st == RecorderDxgiHelper::GrabOk) {
+                    // 直接消费 lastCrop_，不再经 DIB 中转（省掉两次 1080p 整帧拷贝）
+                    const uint8_t* sp = dxgi.lastCropData();
+                    const int sw = dxgi.lastCropW();
+                    const int sh = dxgi.lastCropH();
+                    if (sp && sw > 0 && sh > 0) {
+                        if (needScale || sw != outW_ || sh != outH_) {
+                            renderCroppedZoomedFrameBgra(sp, sw, sh, fullCam, cleanBase.data(), outW_, outH_);
+                        } else {
+                            std::memcpy(cleanBase.data(), sp, cleanBase.size());
+                        }
+                        hasCleanBase = true;
+                        contentNew = true;
+                    }
+                }
+                if (!hasCleanBase) {
+                    Sleep(1);
+                    continue;
+                }
+                // 指针位置换算到输出尺寸（缩放录制时随画面一起缩放）
+                if (fc.updated && fc.visible && dxgi.cursorShape().valid()) {
+                    cursorShape = &dxgi.cursorShape();
+                    const int relX = fc.imgX - cfg_.captureRect.left;
+                    const int relY = fc.imgY - cfg_.captureRect.top;
+                    cursorLeft = needScale
+                        ? static_cast<int>(std::lround(static_cast<double>(relX) * outW_ / srcW))
+                        : relX;
+                    cursorTop = needScale
+                        ? static_cast<int>(std::lround(static_cast<double>(relY) * outH_ / srcH))
+                        : relY;
+                }
+                cursorMoved = fc.updated && fc.changed;
+                haveFrame = contentNew || cursorMoved;
+            } else if (st == RecorderDxgiHelper::GrabFatalLost) {
+                dxgi.release();
+                useDxgi = false;
+                useWgcMonitor = tryInitWgcMonitor();
+            }
+        }
+
+        // C) GDI 兜底：整屏 BitBlt + DrawIconEx（带 GdiFlush），无变化检测，逐帧全量重画
+        if (!haveFrame && !useDxgi && !useWgcWindow && !useWgcMonitor && dibBits && memDc) {
+            HDC sdc = GetDC(nullptr);
+            if (sdc) {
+                // 严禁使用 CAPTUREBLT！它会触发 DWM 每帧隐藏/重绘硬件光标造成严重鼠标闪烁与卡顿
+                const BOOL ok = BitBlt(memDc, 0, 0, srcW, srcH, sdc, cfg_.captureRect.left, cfg_.captureRect.top, SRCCOPY);
+                ReleaseDC(nullptr, sdc);
+                if (ok) {
+                    POINT drawPt{};
+                    const POINT* overridePt = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lk(cursorMu_);
+                        POINT tracePt{};
+                        if (interpolateCursorTraceAt(cursorTrace_, cur100ns, tracePt)) {
+                            drawPt = tracePt;
+                            overridePt = &drawPt;
+                        }
+                    }
+                    drawCursorOnBgra(memDc, cfg_.captureRect, overridePt);
+                    const uint8_t* sp = static_cast<const uint8_t*>(dibBits);
+                    if (needScale) {
+                        renderCroppedZoomedFrameBgra(sp, srcW, srcH, fullCam, cleanBase.data(), outW_, outH_);
+                    } else {
+                        std::memcpy(cleanBase.data(), sp, cleanBase.size());
+                    }
+                    hasCleanBase = true;
+                    contentNew = true;
+                    haveFrame = true;
+                }
+            }
+        }
+
+        if (!haveFrame || !hasCleanBase) {
+            // 静态画面且光标未动：整帧复用，0% 转换开销，让出 CPU 给编码线程
+            Sleep(1);
+            continue;
+        }
+
+        // 光标合成：底图 → 工作缓冲，再把光标贴上去（DXGI 路径唯一的光标来源）。
+        // 画面没变时只恢复上一帧贴过光标的那一小块，不做整帧拷贝。
+        composeCursorDirty(workBgra.data(), cleanBase.data(), outW_, outH_, cursorShape,
+                           cursorLeft, cursorTop, contentNew,
+                           workReady, workHasCursor, lastCurLeft, lastCurTop, lastCurW, lastCurH);
+
+        // 胶片缩略图（96x54，<0.05ms；超过 32 张自动倍增抽稀保持全片均匀覆盖，<660KB）
+        if (curMs >= nextThumbMs) {
+            constexpr int kTw = 96;
+            constexpr int kTh = 54;
+            ImageBuffer tb;
+            tb.width = kTw;
+            tb.height = kTh;
+            tb.pixels.resize(static_cast<size_t>(kTw) * kTh * 4);
+            const size_t sStride = static_cast<size_t>(outW_) * 4;
+            for (int ty = 0; ty < kTh; ++ty) {
+                const int sy = (ty * outH_) / kTh;
+                const uint8_t* srow = workBgra.data() + static_cast<size_t>(sy) * sStride;
+                uint8_t* drow = tb.pixels.data() + static_cast<size_t>(ty) * kTw * 4;
+                for (int tx = 0; tx < kTw; ++tx) {
+                    const int sx = (tx * outW_) / kTw;
+                    const uint8_t* sp = srow + static_cast<size_t>(sx) * 4;
+                    uint8_t* dp = drow + static_cast<size_t>(tx) * 4;
+                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(thumbMu_);
+                previewThumbs_.push_back(std::move(tb));
+                if (previewThumbs_.size() >= 32) {
+                    std::vector<ImageBuffer> compacted;
+                    compacted.reserve(16);
+                    for (size_t k = 0; k < previewThumbs_.size(); k += 2) {
+                        compacted.push_back(std::move(previewThumbs_[k]));
+                    }
+                    previewThumbs_.swap(compacted);
+                    thumbIntervalMs *= 2;
+                }
+            }
+            nextThumbMs = curMs + thumbIntervalMs;
+        }
+
+        auto nv12 = acquireCaptureBuffer();
+        if (!nv12) {
+            // 虚拟内存分配失败（系统内存不足）：明确失败收尾，绝不把空指针交给编码器
+            {
+                std::lock_guard<std::mutex> lk(errMu_);
+                if (lastError_.empty()) lastError_ = L"not enough memory for capture buffers";
+            }
+            recordOk_.store(false);
+            stopRequested_.store(true);
+            break;
+        }
+        convertBgraTopDownToNv12(workBgra.data(), outW_, outH_, nv12->data());
+        CapturedFrame frame;
+        frame.capture100ns = cur100ns;
+        frame.nv12 = nv12; // shared_ptr<PixelBuf> → shared_ptr<const PixelBuf>
+        pushCapturedFrame(std::move(frame));
+        capturedFrames_.fetch_add(1);
+    }
+
+    wgcWin.close();
+    dxgi.release();
+    if (memDc) {
+        if (oldBmp) SelectObject(memDc, oldBmp);
+        DeleteDC(memDc);
+    }
+    if (hBmp) DeleteObject(hBmp);
+    if (SUCCEEDED(coHr)) CoUninitialize();
+}
+
 void ScreenRecorder::recordThreadMain() {
     // 采集/编码线程主动降一档优先级：工具条（UI 线程保持 NORMAL）永远先被调度。
     // 这样即使启动瞬间 D3D11 设备创建、显存分配、硬编 MFT 加载把 CPU/GPU 吃满，
@@ -1740,73 +2578,7 @@ void ScreenRecorder::recordThreadMain() {
     // 立刻把 CPU 让给 UI 一次：D3D11 设备创建前后最容易和工具条的 D2D 绘制抢 GPU。
     Sleep(0);
 
-    const int srcW = rectW(cfg_.captureRect);
-    const int srcH = rectH(cfg_.captureRect);
-    const bool needScale = (srcW != outW_ || srcH != outH_);
-
-    // GDI 抓取复用 DIB（既作为 GDI/兜底抓取，也用来将光标清晰绘到 DXGI 画面上）
-    HDC scrDc = GetDC(nullptr);
-    HDC memDc = CreateCompatibleDC(scrDc);
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = srcW;
-    bi.bmiHeader.biHeight = -srcH;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void* dibBits = nullptr;
-    HBITMAP hBmp = CreateDIBSection(scrDc, &bi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
-    ReleaseDC(nullptr, scrDc);
-    HGDIOBJ oldBmp = (memDc && hBmp) ? SelectObject(memDc, hBmp) : nullptr;
-
-    RecorderDxgiHelper dxgi;
-    WgcWindowCapturer wgcWin;
-    bool useWgcWindow = false;
-    bool useWgcMonitor = false;
-    // D3D11 设备创建 + Desktop Duplication 初始化是启动阶段最重的一步（驱动内部工作量大），
-    // 先让出时间片，让工具条的「启动中」动画抢先刷一帧，避免这一下顶在窗口上。
-    // 这里给足一整个帧周期：D2D 提交到 DWM 合成需要时间，只让出 0ms 挡不住 GPU 抢占。
-    Sleep(16);
-    auto tryInitWgcMonitor = [&]() -> bool {
-        HMONITOR hMon = MonitorFromRect(&cfg_.captureRect, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{ sizeof(mi) };
-        if (!hMon || !GetMonitorInfoW(hMon, &mi)) return false;
-        // 仅当选区完全位于单个显示器内时使用 WGC 显示器硬件选区捕获（自带硬件光标、双显卡零闪烁！）
-        if (cfg_.captureRect.left < mi.rcMonitor.left || cfg_.captureRect.top < mi.rcMonitor.top ||
-            cfg_.captureRect.right > mi.rcMonitor.right || cfg_.captureRect.bottom > mi.rcMonitor.bottom) {
-            return false;
-        }
-        RECT cropInMon{
-            cfg_.captureRect.left - mi.rcMonitor.left,
-            cfg_.captureRect.top - mi.rcMonitor.top,
-            cfg_.captureRect.right - mi.rcMonitor.left,
-            cfg_.captureRect.bottom - mi.rcMonitor.top
-        };
-        return wgcWin.initForMonitor(hMon, cropInMon);
-    };
-
-    if (cfg_.windowFollow && cfg_.targetWindow) {
-        std::wstring wgcErr;
-        if (wgcWin.init(cfg_.targetWindow, &wgcErr)) {
-            useWgcWindow = true;
-        } else if (cfg_.onWgcFallback) {
-            cfg_.onWgcFallback(wgcErr.empty() ? std::wstring(tr(StrId::RecWinFollowInitFail)) : wgcErr);
-        }
-    }
-    bool useDxgi = false;
-    if (!useWgcWindow) {
-        if (cfg_.captureApi == 1) {
-            // 用户显式选择 WGC：优先 WGC 显示器硬件捕获，失败再回退 DXGI
-            useWgcMonitor = tryInitWgcMonitor();
-            if (!useWgcMonitor) useDxgi = dxgi.init(cfg_.captureRect);
-        } else if (cfg_.captureApi == 0) {
-            // 默认 DXGI 选区局部拷贝；若混合双显卡等环境 DXGI 初始化失败，自动升级 WGC 硬件捕获而非掉进慢/闪的 GDI！
-            useDxgi = dxgi.init(cfg_.captureRect);
-            if (!useDxgi) useWgcMonitor = tryInitWgcMonitor();
-        }
-    }
-
-    // 独立摄像头画中画轻量编码流（320x240，与主画面共用 curMs 时间戳，绝不被运镜放大裁糊）
+    // 独立摄像头画中画轻量编码流（320x240，与主画面共用 pts，绝不被运镜放大裁糊）
     constexpr int kCamW = 320;
     constexpr int kCamH = 240;
     ComPtr<IMFSinkWriter> camWriter;
@@ -1847,14 +2619,29 @@ void ScreenRecorder::recordThreadMain() {
         }
     }
 
-    std::vector<uint8_t> wgcRawBgra;
-    std::vector<uint8_t> wgcFitTmp;
-    std::vector<uint8_t> scaledBuf(static_cast<size_t>(outW_) * static_cast<size_t>(outH_) * 4);
-    std::vector<uint8_t> nv12Buf(static_cast<size_t>(outW_) * static_cast<size_t>(outH_) * 3 / 2);
-    const CameraViewRect fullCam = CameraViewRect::full();
+    // 采集线程负责 DXGI/WGC 初始化、抓帧、光标合成与 NV12；它回报就绪后我们才敢说「可以录了」。
+    {
+        std::lock_guard<std::mutex> lk(capReadyMu_);
+        capReady_ = false;
+    }
+    captureStop_.store(false);
+    captureThread_ = std::thread(&ScreenRecorder::captureThreadMain, this);
+    {
+        std::unique_lock<std::mutex> lk(capReadyMu_);
+        // 采集线程可能在就绪前就退出（内存不足 / DXGI 初始化异常）。绝不允许无限等待：
+        // 否则用户只看到「录制中」却永远没有画面，还得手动点停止才知道失败。
+        if (!capReadyCv_.wait_for(lk, std::chrono::seconds(10), [this] { return capReady_; })) {
+            {
+                std::lock_guard<std::mutex> elk(errMu_);
+                if (lastError_.empty()) lastError_ = L"capture did not start";
+            }
+            recordOk_.store(false);
+            stopRequested_.store(true);
+        }
+    }
 
-    // 走到这里：编码器、采集器（DXGI / WGC / GDI 兜底）、全部帧缓冲、音频块缓冲都已就绪，
-    // 此刻上报「可录制」才是诚实的。UI 侧在此期间一直显示「启动中…」且工具条全程可交互。
+    // 走到这里：编码器与采集器（DXGI / WGC / GDI 兜底）都已就绪，此刻上报「可录制」才是诚实的。
+    // UI 侧在此期间一直显示「启动中…」且工具条全程可交互。
     sysRing_.clear();
     micRing_.clear();
     {
@@ -1865,311 +2652,149 @@ void ScreenRecorder::recordThreadMain() {
     signalStart(1);
 
     const LONGLONG frameDur100ns = 10000000LL / cfg_.fps;
+    const int64_t fps = std::max(1, cfg_.fps);
+    const CameraViewRect fullCam = CameraViewRect::full();
     const size_t audioChunkFrames = kAudioSampleRate / 50; // 20ms = 960 frames
     std::vector<float> sysChunk(audioChunkFrames * kAudioChannels);
     std::vector<float> micChunk(audioChunkFrames * kAudioChannels);
     std::vector<int16_t> mixPcm(audioChunkFrames * kAudioChannels);
 
-    int64_t nextVideo100ns = 0;
-    int64_t nextThumbMs = 0;
-    int64_t thumbIntervalMs = 250;
+    int64_t nextSlot = 0;
     int64_t writtenAudioFrames = 0;
     int64_t videoFramesWritten = 0;
-    bool hasValidNv12 = false;
-    POINT lastDrawnCurPt{ -99999, -99999 };
-    HCURSOR lastDrawnCurShape = nullptr;
+    CapturedFrame current;
+    bool hasCurrent = false;
 
+    // 3) 留 60ms 温和防欠载缓冲后按主时钟追平写入混音 20ms AAC 音频包（彻底消除欠载补零噼啪杂音）
+    auto flushAudioUpToMs = [&](int64_t uptoMs) {
+        if (aStream == static_cast<DWORD>(-1) || uptoMs <= 0) return;
+        const int64_t targetAudioFrames = (uptoMs * kAudioSampleRate) / 1000LL;
+        while (writtenAudioFrames + static_cast<int64_t>(audioChunkFrames) <= targetAudioFrames) {
+            sysRing_.popSmooth(sysChunk.data(), sysChunk.size());
+            micRing_.popSmooth(micChunk.data(), micChunk.size());
+            const bool sOn = sysAudioOn_.load();
+            const bool mOn = micAudioOn_.load();
+            for (size_t i = 0; i < mixPcm.size(); ++i) {
+                mixPcm[i] = mixAudioSample(sysChunk[i], micChunk[i], sOn, mOn);
+            }
+
+            const DWORD pcmBytes = static_cast<DWORD>(mixPcm.size() * sizeof(int16_t));
+            ComPtr<IMFMediaBuffer> abuf;
+            if (SUCCEEDED(MFCreateMemoryBuffer(pcmBytes, abuf.GetAddressOf())) && abuf) {
+                BYTE* dst = nullptr;
+                if (SUCCEEDED(abuf->Lock(&dst, nullptr, nullptr)) && dst) {
+                    std::memcpy(dst, mixPcm.data(), pcmBytes);
+                    abuf->Unlock();
+                    abuf->SetCurrentLength(pcmBytes);
+
+                    ComPtr<IMFSample> asamp;
+                    if (SUCCEEDED(MFCreateSample(asamp.GetAddressOf())) && asamp) {
+                        asamp->AddBuffer(abuf.Get());
+                        LONGLONG apts = (writtenAudioFrames * 10000000LL) / kAudioSampleRate;
+                        LONGLONG adur = (static_cast<LONGLONG>(audioChunkFrames) * 10000000LL) / kAudioSampleRate;
+                        asamp->SetSampleTime(apts);
+                        asamp->SetSampleDuration(adur);
+                        writer->WriteSample(aStream, asamp.Get());
+                    }
+                }
+            }
+            writtenAudioFrames += static_cast<int64_t>(audioChunkFrames);
+        }
+    };
+
+    // 输出循环：按槽位时间出帧（参考 snow-shot output_schedule.rs）。
+    // 关键不变量：PTS 只由槽位下标决定 = ceil(slot × 10000000/fps)，与采集到达时刻、
+    // 系统调度抖动、编码耗时彻底无关 —— 所以时间轴永远不会出现 8/9ms 交替或空洞；
+    // 落后时直接跳到当前槽位并把差额记进 missedSlots_，绝不补帧爆发。
     while (!stopRequested_.load()) {
         if (paused_.load()) {
             Sleep(15);
             continue;
         }
-        const int64_t cur100ns = elapsed100ns();
-        const int64_t curMs = cur100ns / 10000LL;
-        if (cur100ns < nextVideo100ns) {
-            Sleep(static_cast<DWORD>(std::min<int64_t>(8, (nextVideo100ns - cur100ns) / 10000LL)));
+        const int64_t now = elapsed100ns();
+        const int64_t slotIdx = (now * fps) / 10000000LL;
+        if (slotIdx < nextSlot) {
+            const int64_t slotAt = (nextSlot * 10000000LL + fps - 1) / fps;
+            const int64_t waitMs = (slotAt - now) / 10000LL;
+            Sleep(static_cast<DWORD>(std::clamp<int64_t>(waitMs, 0, 10)));
             continue;
         }
-
-        // 抓取循环只读光标位置供「静态画面零开销复用」判定；
-        // 轨迹遥测已由 WH_MOUSE_LL 钩子按原始输入频率独立采集，不再按帧率轮询。
-        POINT curPt{};
-        bool hasCurPos = (GetCursorPos(&curPt) != FALSE);
-        CURSORINFO ciNow{ sizeof(ciNow) };
-        HCURSOR curShapeNow = (GetCursorInfo(&ciNow) && (ciNow.flags & CURSOR_SHOWING)) ? ciNow.hCursor : nullptr;
-
-        // 光标绘制位置取钩子遥测在本帧时刻之前的最后一个移动点：与 cursorChanged
-        // 判定同源，消除 GetCursorPos(判定) 与 GetCursorInfo(绘制) 时序不同造成的
-        // GrabStale 漏帧；无遥测数据时静默退回系统瞬时位置（R8 兜底）。
-        const RECT telemetryRc = currentCaptureRect(); // 锁外取，避免与 cursorMu_ 锁顺序反转
-        POINT drawPt = curPt;
-        bool hasTelemetryPt = false;
-        {
-            std::lock_guard<std::mutex> lk(cursorMu_);
-            for (auto it = cursorSamples_.rbegin(); it != cursorSamples_.rend(); ++it) {
-                if (it->timeMs > curMs || it->eventType != CursorEventType::Move) continue;
-                drawPt.x = telemetryRc.left + static_cast<int>(std::lround(it->cx * rectW(telemetryRc)));
-                drawPt.y = telemetryRc.top + static_cast<int>(std::lround(it->cy * rectH(telemetryRc)));
-                hasTelemetryPt = true;
-                break;
-            }
+        const int64_t slotAt = (slotIdx * 10000000LL + fps - 1) / fps;
+        // 取「采集完成时刻 ≤ 本槽位时间」的最新一帧（保留未来帧，不丢更新）
+        CapturedFrame picked;
+        if (popCapturedFrame(slotAt, picked)) {
+            current = std::move(picked);
+            hasCurrent = true;
         }
-        const POINT* overridePt = hasTelemetryPt ? &drawPt : nullptr;
-        bool cursorChanged = (!hasCurPos || drawPt.x != lastDrawnCurPt.x || drawPt.y != lastDrawnCurPt.y || curShapeNow != lastDrawnCurShape);
-
-        // 1) 抓取视频帧：优先 WGC 单窗口 / WGC 显示器硬件选区 / DXGI 局部硬件拷贝，极旧系统兜底 GDI SRCCOPY（严禁 CAPTUREBLT 导致鼠标狂闪！）
-        bool gotFrame = false;
-        bool needReencodeNv12 = true;
-        const uint8_t* readyOutPtr = nullptr;
-
-        if (useWgcWindow || useWgcMonitor) {
-            if (useWgcWindow) {
-                RECT liveWinRc{};
-                if (wgcWin.getTargetWindowRect(liveWinRc)) {
-                    std::lock_guard<std::mutex> lk(liveRectMu_);
-                    liveCaptureRect_ = liveWinRc;
-                }
-            }
-            int ww = 0, wh = 0;
-            bool wgcChanged = false;
-            if (wgcWin.grabLatestFrameBgra(wgcRawBgra, ww, wh, &wgcChanged) && ww > 0 && wh > 0) {
-                if (!wgcChanged && hasValidNv12) {
-                    // WGC 已含硬件光标：画面未变直接复用上一帧 NV12，0% CPU 开销！
-                    gotFrame = true;
-                    needReencodeNv12 = false;
-                } else {
-                    if (ww == outW_ && wh == outH_) {
-                        readyOutPtr = wgcRawBgra.data();
-                    } else {
-                        // 等比自适应缩放：窗口录中改变宽高比时自动等比居中+黑边（Letterbox/Pillarbox），严禁拉伸变形！
-                        const double srcAspect = static_cast<double>(ww) / static_cast<double>(wh);
-                        const double dstAspect = static_cast<double>(outW_) / static_cast<double>(outH_);
-                        if (std::fabs(srcAspect - dstAspect) < 0.005) {
-                            renderCroppedZoomedFrameBgra(wgcRawBgra.data(), ww, wh, fullCam, scaledBuf.data(), outW_, outH_);
-                        } else {
-                            const double sc = std::min(static_cast<double>(outW_) / static_cast<double>(ww),
-                                                       static_cast<double>(outH_) / static_cast<double>(wh));
-                            const int fitW = std::clamp(static_cast<int>(std::lround(ww * sc)), 1, outW_);
-                            const int fitH = std::clamp(static_cast<int>(std::lround(wh * sc)), 1, outH_);
-                            const int offX = (outW_ - fitW) / 2;
-                            const int offY = (outH_ - fitH) / 2;
-                            wgcFitTmp.resize(static_cast<size_t>(fitW) * static_cast<size_t>(fitH) * 4);
-                            renderCroppedZoomedFrameBgra(wgcRawBgra.data(), ww, wh, fullCam, wgcFitTmp.data(), fitW, fitH);
-                            // 黑底不透明清屏后居中贴入等比缩放画面
-                            uint32_t* dstPx = reinterpret_cast<uint32_t*>(scaledBuf.data());
-                            std::fill_n(dstPx, static_cast<size_t>(outW_) * static_cast<size_t>(outH_), 0xFF000000u);
-                            const size_t rowBytes = static_cast<size_t>(fitW) * 4;
-                            const size_t outRowBytes = static_cast<size_t>(outW_) * 4;
-                            for (int y = 0; y < fitH; ++y) {
-                                std::memcpy(scaledBuf.data() + static_cast<size_t>(offY + y) * outRowBytes + static_cast<size_t>(offX) * 4,
-                                            wgcFitTmp.data() + static_cast<size_t>(y) * rowBytes,
-                                            rowBytes);
-                            }
-                        }
-                        readyOutPtr = scaledBuf.data();
-                    }
-                    gotFrame = true;
-                    needReencodeNv12 = true;
-                }
-            } else if (useWgcWindow && !IsWindow(cfg_.targetWindow)) {
-                wgcWin.close();
-                useWgcWindow = false;
-                useDxgi = dxgi.init(cfg_.captureRect);
-                if (!useDxgi) useWgcMonitor = tryInitWgcMonitor();
-            }
+        if (!hasCurrent) {
+            // 采集线程还没交出第一帧：不推进槽位，避免把启动这两三帧记成掉帧
+            nextSlot = slotIdx;
+            Sleep(1);
+            continue;
         }
+        if (slotIdx > nextSlot) missedSlots_.fetch_add(slotIdx - nextSlot);
+        nextSlot = slotIdx + 1;
+        const int64_t pts = slotAt;
+        const int64_t curMs = now / 10000LL;
 
-        if (!gotFrame && dibBits && memDc) {
-            if (useDxgi) {
-                bool dxgiChanged = false;
-                auto st = dxgi.grab(static_cast<uint8_t*>(dibBits), srcW, srcH, &dxgiChanged);
-                if (st == RecorderDxgiHelper::GrabOk) {
-                    drawCursorOnBgra(memDc, cfg_.captureRect, overridePt);
-                    lastDrawnCurPt = drawPt;
-                    lastDrawnCurShape = curShapeNow;
-                    gotFrame = true;
-                    needReencodeNv12 = true;
-                } else if (st == RecorderDxgiHelper::GrabStale) {
-                    if (!cursorChanged && hasValidNv12) {
-                        // 画面与光标都没动：完全跳过拷贝/缩放/NV12 转换，CPU 趋近 0%
-                        gotFrame = true;
-                        needReencodeNv12 = false;
-                    } else if (dxgi.copyLastCropTo(static_cast<uint8_t*>(dibBits), srcW, srcH)) {
-                        // 仅光标移动：重建底图后重绘光标
-                        drawCursorOnBgra(memDc, cfg_.captureRect, overridePt);
-                        lastDrawnCurPt = drawPt;
-                        lastDrawnCurShape = curShapeNow;
-                        gotFrame = true;
-                        needReencodeNv12 = true;
-                    }
-                } else if (st == RecorderDxgiHelper::GrabFatalLost) {
-                    dxgi.release();
-                    useDxgi = false;
-                    useWgcMonitor = tryInitWgcMonitor();
-                }
-            }
-            if (!gotFrame) {
-                HDC sdc = GetDC(nullptr);
-                if (sdc) {
-                    // 严禁使用 CAPTUREBLT！CAPTUREBLT 会触发 DWM 每帧隐藏/重绘硬件光标造成严重鼠标闪烁与卡顿
-                    BOOL ok = BitBlt(memDc, 0, 0, srcW, srcH, sdc, cfg_.captureRect.left, cfg_.captureRect.top, SRCCOPY);
-                    ReleaseDC(nullptr, sdc);
-                    if (ok) {
-                        drawCursorOnBgra(memDc, cfg_.captureRect, overridePt);
-                        lastDrawnCurPt = drawPt;
-                        lastDrawnCurShape = curShapeNow;
-                        gotFrame = true;
-                        needReencodeNv12 = true;
-                    }
-                }
-            }
-            if (gotFrame && needReencodeNv12) {
-                const uint8_t* sp = static_cast<const uint8_t*>(dibBits);
-                if (needScale) {
-                    renderCroppedZoomedFrameBgra(sp, srcW, srcH, fullCam, scaledBuf.data(), outW_, outH_);
-                    readyOutPtr = scaledBuf.data();
-                } else {
-                    readyOutPtr = sp;
-                }
-            }
-        }
+        // 1) 写入主视频帧（NV12 已由采集线程算好，这里只做一次内存拷贝 + 送编码器）
+        const DWORD frameBytes = static_cast<DWORD>(current.nv12->size());
+        ComPtr<IMFMediaBuffer> buf;
+        if (SUCCEEDED(MFCreateMemoryBuffer(frameBytes, buf.GetAddressOf())) && buf) {
+            BYTE* dst = nullptr;
+            if (SUCCEEDED(buf->Lock(&dst, nullptr, nullptr)) && dst) {
+                std::memcpy(dst, current.nv12->data(), frameBytes);
+                buf->Unlock();
+                buf->SetCurrentLength(frameBytes);
 
-        // 2) 写入主视频帧（SSE2 极速 NV12 / 静态帧直复 -> H.264）+ 同步写入独立摄像头流
-        if (gotFrame && (!needReencodeNv12 || readyOutPtr)) {
-            if (needReencodeNv12 && readyOutPtr) {
-                const uint8_t* srcPtr = readyOutPtr;
-                // 极低开销预采样 96x54 胶片缩略图（<0.05ms，超过 32 张自动倍增抽稀保持全片均匀覆盖，<660KB）
-                if (curMs >= nextThumbMs) {
-                    constexpr int kTw = 96;
-                    constexpr int kTh = 54;
-                    ImageBuffer tb;
-                    tb.width = kTw;
-                    tb.height = kTh;
-                    tb.pixels.resize(static_cast<size_t>(kTw) * kTh * 4);
-                    const size_t sStride = static_cast<size_t>(outW_) * 4;
-                    for (int ty = 0; ty < kTh; ++ty) {
-                        int sy = (ty * outH_) / kTh;
-                        const uint8_t* srow = srcPtr + static_cast<size_t>(sy) * sStride;
-                        uint8_t* drow = tb.pixels.data() + static_cast<size_t>(ty) * kTw * 4;
-                        for (int tx = 0; tx < kTw; ++tx) {
-                            int sx = (tx * outW_) / kTw;
-                            const uint8_t* sp = srow + static_cast<size_t>(sx) * 4;
-                            uint8_t* dp = drow + static_cast<size_t>(tx) * 4;
-                            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
-                        }
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(thumbMu_);
-                        previewThumbs_.push_back(std::move(tb));
-                        if (previewThumbs_.size() >= 32) {
-                            std::vector<ImageBuffer> compacted;
-                            compacted.reserve(16);
-                            for (size_t k = 0; k < previewThumbs_.size(); k += 2) {
-                                compacted.push_back(std::move(previewThumbs_[k]));
-                            }
-                            previewThumbs_.swap(compacted);
-                            thumbIntervalMs *= 2;
-                        }
-                    }
-                    nextThumbMs = curMs + thumbIntervalMs;
-                }
-                convertBgraTopDownToNv12(srcPtr, outW_, outH_, nv12Buf.data());
-                hasValidNv12 = true;
-            }
-            const DWORD frameBytes = static_cast<DWORD>(nv12Buf.size());
-            ComPtr<IMFMediaBuffer> buf;
-            if (SUCCEEDED(MFCreateMemoryBuffer(frameBytes, buf.GetAddressOf())) && buf) {
-                BYTE* dst = nullptr;
-                if (SUCCEEDED(buf->Lock(&dst, nullptr, nullptr)) && dst) {
-                    std::memcpy(dst, nv12Buf.data(), frameBytes);
-                    buf->Unlock();
-                    buf->SetCurrentLength(frameBytes);
-
-                    ComPtr<IMFSample> sample;
-                    if (SUCCEEDED(MFCreateSample(sample.GetAddressOf())) && sample) {
-                        sample->AddBuffer(buf.Get());
-                        LONGLONG pts = cur100ns;
-                        sample->SetSampleTime(pts);
-                        sample->SetSampleDuration(frameDur100ns);
-                        if (SUCCEEDED(writer->WriteSample(vStream, sample.Get()))) {
-                            ++videoFramesWritten;
-                        }
-                    }
-                }
-            }
-
-            // 2.5) 同步写入独立摄像头画中画小流（同一 pts，彻底与主画面运镜分离）
-            if (camWriter && cfg_.camFrameProvider) {
-                int cw = 0, ch = 0;
-                if (cfg_.camFrameProvider(camRawBgra, cw, ch) && cw > 0 && ch > 0) {
-                    renderCroppedZoomedFrameBgra(camRawBgra.data(), cw, ch, fullCam, camScaledBgra.data(), kCamW, kCamH);
-                    convertBgraTopDownToNv12(camScaledBgra.data(), kCamW, kCamH, camNv12Buf.data());
-                    const DWORD cb = static_cast<DWORD>(camNv12Buf.size());
-                    ComPtr<IMFMediaBuffer> mb;
-                    if (SUCCEEDED(MFCreateMemoryBuffer(cb, mb.GetAddressOf())) && mb) {
-                        BYTE* dst = nullptr;
-                        if (SUCCEEDED(mb->Lock(&dst, nullptr, nullptr)) && dst) {
-                            std::memcpy(dst, camNv12Buf.data(), cb);
-                            mb->Unlock();
-                            mb->SetCurrentLength(cb);
-                            ComPtr<IMFSample> smp;
-                            if (SUCCEEDED(MFCreateSample(smp.GetAddressOf())) && smp) {
-                                smp->AddBuffer(mb.Get());
-                                smp->SetSampleTime(cur100ns);
-                                smp->SetSampleDuration(frameDur100ns);
-                                if (SUCCEEDED(camWriter->WriteSample(camStream, smp.Get()))) {
-                                    ++camFramesWritten;
-                                }
-                            }
-                        }
+                ComPtr<IMFSample> sample;
+                if (SUCCEEDED(MFCreateSample(sample.GetAddressOf())) && sample) {
+                    sample->AddBuffer(buf.Get());
+                    sample->SetSampleTime(pts);
+                    sample->SetSampleDuration(frameDur100ns);
+                    if (SUCCEEDED(writer->WriteSample(vStream, sample.Get()))) {
+                        ++videoFramesWritten;
                     }
                 }
             }
         }
 
-        // 3) 留 60ms 温和防欠载缓冲后按主时钟追平写入混音 20ms AAC 音频包（彻底消除欠载补零噼啪杂音）
-        auto flushAudioUpToMs = [&](int64_t uptoMs) {
-            if (aStream == static_cast<DWORD>(-1) || uptoMs <= 0) return;
-            const int64_t targetAudioFrames = (uptoMs * kAudioSampleRate) / 1000LL;
-            while (writtenAudioFrames + static_cast<int64_t>(audioChunkFrames) <= targetAudioFrames) {
-                sysRing_.popSmooth(sysChunk.data(), sysChunk.size());
-                micRing_.popSmooth(micChunk.data(), micChunk.size());
-                const bool sOn = sysAudioOn_.load();
-                const bool mOn = micAudioOn_.load();
-                for (size_t i = 0; i < mixPcm.size(); ++i) {
-                    mixPcm[i] = mixAudioSample(sysChunk[i], micChunk[i], sOn, mOn);
-                }
-
-                const DWORD pcmBytes = static_cast<DWORD>(mixPcm.size() * sizeof(int16_t));
-                ComPtr<IMFMediaBuffer> abuf;
-                if (SUCCEEDED(MFCreateMemoryBuffer(pcmBytes, abuf.GetAddressOf())) && abuf) {
+        // 2) 同步写入独立摄像头画中画小流（同一 pts，彻底与主画面运镜分离）
+        if (camWriter && cfg_.camFrameProvider) {
+            int cw = 0, ch = 0;
+            if (cfg_.camFrameProvider(camRawBgra, cw, ch) && cw > 0 && ch > 0) {
+                renderCroppedZoomedFrameBgra(camRawBgra.data(), cw, ch, fullCam, camScaledBgra.data(), kCamW, kCamH);
+                convertBgraTopDownToNv12(camScaledBgra.data(), kCamW, kCamH, camNv12Buf.data());
+                const DWORD cb = static_cast<DWORD>(camNv12Buf.size());
+                ComPtr<IMFMediaBuffer> mb;
+                if (SUCCEEDED(MFCreateMemoryBuffer(cb, mb.GetAddressOf())) && mb) {
                     BYTE* dst = nullptr;
-                    if (SUCCEEDED(abuf->Lock(&dst, nullptr, nullptr)) && dst) {
-                        std::memcpy(dst, mixPcm.data(), pcmBytes);
-                        abuf->Unlock();
-                        abuf->SetCurrentLength(pcmBytes);
-
-                        ComPtr<IMFSample> asamp;
-                        if (SUCCEEDED(MFCreateSample(asamp.GetAddressOf())) && asamp) {
-                            asamp->AddBuffer(abuf.Get());
-                            LONGLONG apts = (writtenAudioFrames * 10000000LL) / kAudioSampleRate;
-                            LONGLONG adur = (static_cast<LONGLONG>(audioChunkFrames) * 10000000LL) / kAudioSampleRate;
-                            asamp->SetSampleTime(apts);
-                            asamp->SetSampleDuration(adur);
-                            writer->WriteSample(aStream, asamp.Get());
+                    if (SUCCEEDED(mb->Lock(&dst, nullptr, nullptr)) && dst) {
+                        std::memcpy(dst, camNv12Buf.data(), cb);
+                        mb->Unlock();
+                        mb->SetCurrentLength(cb);
+                        ComPtr<IMFSample> smp;
+                        if (SUCCEEDED(MFCreateSample(smp.GetAddressOf())) && smp) {
+                            smp->AddBuffer(mb.Get());
+                            smp->SetSampleTime(pts);
+                            smp->SetSampleDuration(frameDur100ns);
+                            if (SUCCEEDED(camWriter->WriteSample(camStream, smp.Get()))) {
+                                ++camFramesWritten;
+                            }
                         }
                     }
                 }
-                writtenAudioFrames += static_cast<int64_t>(audioChunkFrames);
             }
-        };
-        flushAudioUpToMs(curMs - 60);
+        }
 
-        // 高精度基准：(帧号+1) * 10000000/fps，与写帧 PTS 同源，消除整毫秒量化抖动
-        nextVideo100ns = static_cast<int64_t>(std::llround(
-            static_cast<double>(videoFramesWritten + 1) * 10000000.0 / static_cast<double>(cfg_.fps)));
-        if (nextVideo100ns < cur100ns) nextVideo100ns = cur100ns + frameDur100ns;
+        flushAudioUpToMs(curMs - 60);
     }
+
+    // 先停采集线程：它不再往帧槽里塞数据，收尾阶段不必再消费
+    captureStop_.store(true);
+    capCv_.notify_all();
+    if (captureThread_.joinable()) captureThread_.join();
+    videoFramesWritten_.store(videoFramesWritten);
 
     // 停录收尾时补齐最后 60ms 尾部音频，不截断句尾语音
     if (aStream != static_cast<DWORD>(-1)) {
@@ -2216,14 +2841,6 @@ void ScreenRecorder::recordThreadMain() {
         }
         camWriter.Reset();
     }
-    wgcWin.close();
-    dxgi.release();
-
-    if (memDc) {
-        if (oldBmp) SelectObject(memDc, oldBmp);
-        DeleteDC(memDc);
-    }
-    if (hBmp) DeleteObject(hBmp);
 
     MFShutdown();
     if (SUCCEEDED(coHr)) CoUninitialize();

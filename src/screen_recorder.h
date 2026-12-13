@@ -4,11 +4,73 @@
 #include "video_timeline.h"
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
 
 namespace yg {
+
+// 大像素缓冲独立占虚拟内存区：>=1MB 用 VirtualAlloc，释放时 VirtualFree(MEM_RELEASE)
+// 立刻把页还给系统。走 CRT 堆（malloc/vector）时 free 后页仍留在进程工作集里，
+// 任务管理器看不到回落。小缓冲仍走 malloc，不为一次性小块付系统调用。
+// 参考 snow-shot snow_memory/pixel_buffer.h。
+class PixelBuf {
+public:
+    PixelBuf() = default;
+    explicit PixelBuf(size_t bytes) { reset(bytes); }
+    ~PixelBuf() { release(); }
+    PixelBuf(const PixelBuf&) = delete;
+    PixelBuf& operator=(const PixelBuf&) = delete;
+    PixelBuf(PixelBuf&& o) noexcept : p_(o.p_), n_(o.n_), mapped_(o.mapped_) {
+        o.p_ = nullptr; o.n_ = 0; o.mapped_ = false;
+    }
+    PixelBuf& operator=(PixelBuf&& o) noexcept {
+        if (this != &o) {
+            release();
+            p_ = o.p_; n_ = o.n_; mapped_ = o.mapped_;
+            o.p_ = nullptr; o.n_ = 0; o.mapped_ = false;
+        }
+        return *this;
+    }
+    // 失败时保持空（size()==0），调用方必须检查，绝不回退到堆上凑合分配。
+    void reset(size_t bytes) {
+        release();
+        if (bytes == 0) return;
+        if (bytes >= kMappedMin) {
+            p_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (p_) { n_ = bytes; mapped_ = true; }
+            return;
+        }
+        p_ = static_cast<uint8_t*>(std::malloc(bytes));
+        if (p_) n_ = bytes;
+    }
+    uint8_t* data() { return p_; }
+    const uint8_t* data() const { return p_; }
+    size_t size() const { return n_; }
+    explicit operator bool() const { return p_ != nullptr; }
+
+private:
+    static constexpr size_t kMappedMin = 1024 * 1024;
+    void release() {
+        if (!p_) return;
+        if (mapped_) VirtualFree(p_, 0, MEM_RELEASE);
+        else std::free(p_);
+        p_ = nullptr; n_ = 0; mapped_ = false;
+    }
+    uint8_t* p_ = nullptr;
+    size_t n_ = 0;
+    bool mapped_ = false;
+};
+
+// 抓帧绘制专用的高精度光标轨迹点（100ns 时间戳 + 屏幕物理坐标）。
+// 独立于 CursorSample（毫秒 / 归一化坐标），不改变导出与 .ygproj 数据格式。
+struct CursorTracePoint {
+    int64_t time100ns = 0;
+    int x = 0;
+    int y = 0;
+};
 
 struct MediaDeviceInfo {
     std::wstring id;
@@ -48,6 +110,9 @@ struct RecordedSessionResult {
     int height = 0;
     int fps = 30;
     int64_t durationMs = 0;
+    // 实测写帧数与因输出线程落后而跳过的槽位数（诊断用：0 表示全程无掉帧）
+    int64_t videoFrames = 0;
+    int64_t missedSlots = 0;
     bool exportAsGif = false;
     std::vector<CursorSample> cursorSamples;
     std::vector<KeystrokeEvent> keyEvents;
@@ -143,8 +208,23 @@ public:
 
     // CLI 自测：光标遥测采样密度、点击完整性、越界对齐与上限抽稀闸门
     static int runCursorTelemetryTest();
+    // CLI 自测：DXGI 光标形状解码（颜色/单色）与 CPU 合成器（alpha/XOR/边界裁切）
+    static int runCursorCompositeTest();
+    // CLI 自测：脏矩形光标合成零残影（连续移动/出界/半出界/底图更新/无光标）
+    static int runCursorDirtyTest();
 
 private:
+    // 采集线程产出的一帧：NV12（光标已按帧同步合成）
+    struct CapturedFrame {
+        int64_t capture100ns = 0;
+        std::shared_ptr<const PixelBuf> nv12;
+    };
+    void captureThreadMain();
+    // 从池中取一个可写的输出尺寸缓冲（use_count==1 即空闲），池只被采集线程访问
+    std::shared_ptr<PixelBuf> acquireCaptureBuffer();
+    void pushCapturedFrame(CapturedFrame&& frame);
+    bool popCapturedFrame(int64_t upto100ns, CapturedFrame& out);
+
     static LRESULT CALLBACK cursorHookProc(int nCode, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK keyHookProc(int nCode, WPARAM wp, LPARAM lp);
     static void hookThreadMain(ScreenRecorder* self);
@@ -211,6 +291,7 @@ private:
     std::atomic<uint64_t> hkZoomMarkPacked_{ 0 }; // mods<<32 | vk：UI 写、钩子线程读
     std::mutex cursorMu_;
     std::vector<CursorSample> cursorSamples_;
+    std::vector<CursorTracePoint> cursorTrace_; // 与 cursorSamples_ 共用 cursorMu_，仅供抓帧插值
     ULONGLONG lastLeftClickTick_ = 0;
     std::mutex keyMu_;
     std::vector<KeystrokeEvent> keyEvents_;
@@ -222,8 +303,25 @@ private:
     std::vector<ImageBuffer> previewThumbs_;
 
     std::thread videoThread_;
+    std::thread captureThread_;
     std::thread sysAudioThread_;
     std::thread micAudioThread_;
+
+    // 采集/输出解耦（参考 snow-shot output_schedule.rs + capture_queue.rs）：
+    // 采集线程按显示器刷新率抓帧，深度 2 的帧槽只保留最新一帧；输出线程按槽位时间
+    // 精确出帧，PTS = 槽位下标 × 10000000/fps，与采集到达时刻和墙钟抖动彻底无关。
+    std::atomic<bool> captureStop_{ false };
+    std::mutex capMu_;
+    std::condition_variable capCv_;
+    std::deque<CapturedFrame> capInbox_;
+    std::vector<std::shared_ptr<PixelBuf>> capPool_; // 仅采集线程访问
+    std::atomic<int64_t> capturedFrames_{ 0 };
+    std::atomic<int64_t> missedSlots_{ 0 };
+    std::atomic<int64_t> videoFramesWritten_{ 0 };
+    // 采集线程完成 DXGI/WGC 初始化后回报就绪（start() 必须等到此刻才敢说「可以录了」）
+    std::mutex capReadyMu_;
+    std::condition_variable capReadyCv_;
+    bool capReady_ = false;
 };
 
 } // namespace yg

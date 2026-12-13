@@ -51,6 +51,10 @@ std::vector<TimeRange> mergeTimeRanges(std::vector<TimeRange> ranges, int64_t lo
     return out;
 }
 
+// 前置声明：定义在后方的匿名命名空间块内（同一翻译单元，同一匿名命名空间）
+bool copyNv12SampleCompact(IMFSample* sample, int w, int h, std::vector<uint8_t>& out);
+void nv12ToBgra601(const uint8_t* nv12, int bufW, int bufH, int outW, int outH, uint8_t* outBgra);
+
 } // namespace
 
 std::vector<TimelineSegment> buildTimelineSegments(const VideoEditProject& proj) {
@@ -1218,6 +1222,14 @@ bool MfVideoFrameReader::readFrameAt(int64_t targetMs, std::vector<uint8_t>& out
     int64_t candMs = -1;
 
     // 宽松步进上限（支持最高 240 帧 GOP），彻底杜绝时间轴画面不对应问题
+    // 样本 -> BGRA：NV12 模式（预览硬解）先取原生 NV12 再本地转 BGRA；RGB32 模式保持原路径
+    auto copySampleToBgra = [&](IMFSample* s, std::vector<uint8_t>& dst) -> bool {
+        if (!nv12Mode_) return copyMfRgb32SampleToBgra(s, visW_, visH_, bufH_, stride_, dst);
+        if (!copyNv12SampleCompact(s, bufW_, bufH_, lastFrameNv12_)) return false;
+        dst.resize(static_cast<size_t>(visW_) * static_cast<size_t>(visH_) * 4);
+        nv12ToBgra601(lastFrameNv12_.data(), bufW_, bufH_, visW_, visH_, dst.data());
+        return true;
+    };
     for (int iter = 0; iter < 240; ++iter) {
         DWORD streamIdx = 0, flags = 0;
         LONGLONG ts = 0;
@@ -1239,14 +1251,14 @@ bool MfVideoFrameReader::readFrameAt(int64_t targetMs, std::vector<uint8_t>& out
             candMs = curMs;
             // 保留最后一帧 sample 以防下一帧就 EOF
             if (curMs + 120 >= targetMs) {
-                if (copyMfRgb32SampleToBgra(sample.Get(), visW_, visH_, bufH_, stride_, candBgra)) {
+                if (copySampleToBgra(sample.Get(), candBgra)) {
                     gotAny = true;
                 }
             }
             continue;
         }
 
-        if (copyMfRgb32SampleToBgra(sample.Get(), visW_, visH_, bufH_, stride_, lastFrameBgra_)) {
+        if (copySampleToBgra(sample.Get(), lastFrameBgra_)) {
             ++frameId_;
             outBgra = lastFrameBgra_;
             if (outActualMs) *outActualMs = curMs;
@@ -1409,7 +1421,597 @@ bool copyNv12SampleCompact(IMFSample* sample, int w, int h, std::vector<uint8_t>
     return ok;
 }
 
+// NV12 -> 自顶向下 BGRA（BT.601 Studio Range 逆变换，与 convertBgraTopDownToNv12 的系数严格互逆）。
+// 仅供剪辑界面预览把硬解原生 NV12 还原成 D2D 可直接上传的 BGRA，导出像素链路完全不经过这里。
+// bufW/bufH 为编码尺寸（Y 平面尺寸），outW/outH 为显示孔径（可小于 buf，按左上角裁切）。
+// 标量参考实现：作为 SSE2 版本的逐像素基准（CLI 自测比对用），不在性能路径上。
+void nv12ToBgra601Ref(const uint8_t* nv12, int bufW, int bufH, int outW, int outH, uint8_t* outBgra) {
+    if (!nv12 || !outBgra || bufW <= 0 || bufH <= 0 || outW <= 0 || outH <= 0) return;
+    outW = std::min(outW, bufW);
+    outH = std::min(outH, bufH);
+
+    // 定点系数表（>>8）：Y 项 298，V->R 409，U->B 516，U/V->G 分别 -100/-208
+    struct Tabs {
+        int y[256];
+        int rV[256];
+        int bU[256];
+        int gU[256];
+        int gV[256];
+        Tabs() {
+            for (int i = 0; i < 256; ++i) {
+                y[i] = 298 * (i - 16);
+                rV[i] = 409 * (i - 128);
+                bU[i] = 516 * (i - 128);
+                gU[i] = -100 * (i - 128);
+                gV[i] = -208 * (i - 128);
+            }
+        }
+    };
+    static const Tabs k;
+    auto clamp255 = [](int v) -> uint8_t {
+        return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+    };
+
+    const uint8_t* yPlane = nv12;
+    const uint8_t* uvPlane = nv12 + static_cast<size_t>(bufW) * static_cast<size_t>(bufH);
+    const size_t outStride = static_cast<size_t>(outW) * 4;
+    for (int y = 0; y < outH; ++y) {
+        const uint8_t* yRow = yPlane + static_cast<size_t>(y) * static_cast<size_t>(bufW);
+        const uint8_t* uvRow = uvPlane + static_cast<size_t>(y / 2) * static_cast<size_t>(bufW);
+        uint8_t* dst = outBgra + static_cast<size_t>(y) * outStride;
+        for (int x = 0; x < outW; ++x) {
+            const int Y = k.y[yRow[x]];
+            const int u = uvRow[x & ~1];
+            const int v = uvRow[(x & ~1) + 1];
+            dst[x * 4 + 0] = clamp255((Y + k.bU[u] + 128) >> 8);
+            dst[x * 4 + 1] = clamp255((Y + k.gU[u] + k.gV[v] + 128) >> 8);
+            dst[x * 4 + 2] = clamp255((Y + k.rV[v] + 128) >> 8);
+            dst[x * 4 + 3] = 255;
+        }
+    }
+}
+
+// 正式实现：SSE2 向量化（x64 基线指令集，无需运行期 CPUID 探测），逐 8 像素一组。
+// 与参考实现的定点系数、取整、饱和规则完全一致，结果逐字节相同。
+void nv12ToBgra601(const uint8_t* nv12, int bufW, int bufH, int outW, int outH, uint8_t* outBgra) {
+    if (!nv12 || !outBgra || bufW <= 0 || bufH <= 0 || outW <= 0 || outH <= 0) return;
+    const int w = std::min(outW, bufW);
+    const int h = std::min(outH, bufH);
+    if (w < 16) {
+        nv12ToBgra601Ref(nv12, bufW, bufH, w, h, outBgra);
+        return;
+    }
+
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i kBU = _mm_set1_epi32((516 << 16) | 298);        // 298*Y + 516*U
+    const __m128i kRV = _mm_set1_epi32((409 << 16) | 298);        // 298*Y + 409*V
+    const __m128i kGU = _mm_set1_epi32((static_cast<uint16_t>(-100) << 16) | 298); // 298*Y - 100*U
+    const __m128i kGV = _mm_set1_epi32((static_cast<uint16_t>(-208) << 16) | 0);   //      - 208*V
+    // 常数项：298*(y-16) 与 516*(u-128)/409*(v-128)/-100*(u-128)/-208*(v-128) 的展开补偿，再 +128 做四舍五入
+    const __m128i offB = _mm_set1_epi32(-70688);
+    const __m128i offR = _mm_set1_epi32(-56992);
+    const __m128i offG = _mm_set1_epi32(34784);
+    const __m128i vAlpha = _mm_set1_epi8(static_cast<char>(0xFF));
+
+    const uint8_t* yPlane = nv12;
+    const uint8_t* uvPlane = nv12 + static_cast<size_t>(bufW) * static_cast<size_t>(bufH);
+    const size_t outStride = static_cast<size_t>(w) * 4;
+
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* yRow = yPlane + static_cast<size_t>(y) * static_cast<size_t>(bufW);
+        const uint8_t* uvRow = uvPlane + static_cast<size_t>(y / 2) * static_cast<size_t>(bufW);
+        uint8_t* dst = outBgra + static_cast<size_t>(y) * outStride;
+
+        int x = 0;
+        for (; x + 8 <= w; x += 8) {
+            const __m128i yb = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(yRow + x)), zero);
+            const __m128i uv8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(uvRow + (x & ~1)));
+            // 每字节复制成对：低 4 像素用 u0/u1，高 4 像素用 u2/u3
+            const __m128i uvLo = _mm_unpacklo_epi8(uv8, uv8);                    // [u0,u0,v0,v0,u1,u1,v1,v1]
+            const __m128i uvHiSrc = _mm_srli_si128(uv8, 4);                      // 低 8 字节 = u2,v2,u3,v3
+            const __m128i uvHi = _mm_unpacklo_epi8(uvHiSrc, uvHiSrc);            // [u2,u2,v2,v2,u3,u3,v3,v3]
+
+            const __m128i wLo = _mm_unpacklo_epi8(uvLo, zero); // int16 [u0,u0,v0,v0,u1,u1,v1,v1]
+            const __m128i wHi = _mm_unpacklo_epi8(uvHi, zero); // int16 [u2,u2,v2,v2,u3,u3,v3,v3]
+            const __m128i uLo = _mm_shuffle_epi32(wLo, _MM_SHUFFLE(2, 0, 2, 0)); // int16 [u0,u0,u1,u1,...]
+            const __m128i vLo = _mm_shuffle_epi32(wLo, _MM_SHUFFLE(3, 1, 3, 1)); // int16 [v0,v0,v1,v1,...]
+            const __m128i uHi = _mm_shuffle_epi32(wHi, _MM_SHUFFLE(2, 0, 2, 0)); // int16 [..,u2,u2,u3,u3]
+            const __m128i vHi = _mm_shuffle_epi32(wHi, _MM_SHUFFLE(3, 1, 3, 1)); // int16 [..,v2,v2,v3,v3]
+
+            const __m128i yuL = _mm_unpacklo_epi16(yb, uLo); // [y0,u0, y1,u0, y2,u1, y3,u1]
+            const __m128i yvL = _mm_unpacklo_epi16(yb, vLo);
+            const __m128i yuH = _mm_unpackhi_epi16(yb, uHi); // [y4,u2, y5,u2, y6,u3, y7,u3]
+            const __m128i yvH = _mm_unpackhi_epi16(yb, vHi);
+
+            __m128i bL = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(yuL, kBU), offB), 8);
+            __m128i bH = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(yuH, kBU), offB), 8);
+            __m128i rL = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(yvL, kRV), offR), 8);
+            __m128i rH = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(yvH, kRV), offR), 8);
+            __m128i gL = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(_mm_madd_epi16(yuL, kGU),
+                                                                 _mm_madd_epi16(yvL, kGV)), offG), 8);
+            __m128i gH = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(_mm_madd_epi16(yuH, kGU),
+                                                                 _mm_madd_epi16(yvH, kGV)), offG), 8);
+
+            const __m128i b8 = _mm_packus_epi16(_mm_packs_epi32(bL, bH), zero);
+            const __m128i g8 = _mm_packus_epi16(_mm_packs_epi32(gL, gH), zero);
+            const __m128i r8 = _mm_packus_epi16(_mm_packs_epi32(rL, rH), zero);
+
+            const __m128i bg = _mm_unpacklo_epi8(b8, g8);  // [b0,g0,b1,g1,...]
+            const __m128i ra = _mm_unpacklo_epi8(r8, vAlpha);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + static_cast<size_t>(x) * 4),
+                             _mm_unpacklo_epi16(bg, ra));  // b0,g0,r0,a0, b1,... b3,a3
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + static_cast<size_t>(x + 4) * 4),
+                             _mm_unpackhi_epi16(bg, ra));  // b4,... b7,a7
+        }
+        // 尾部不足 8 像素：交回标量参考实现，保证与向量段逐字节一致
+        if (x < w) {
+            for (; x < w; ++x) {
+                const int Y = 298 * (static_cast<int>(yRow[x]) - 16);
+                const int u = uvRow[x & ~1];
+                const int v = uvRow[(x & ~1) + 1];
+                auto cl = [](int t) -> uint8_t { return static_cast<uint8_t>(t < 0 ? 0 : (t > 255 ? 255 : t)); };
+                dst[x * 4 + 0] = cl((Y + 516 * (u - 128) + 128) >> 8);
+                dst[x * 4 + 1] = cl((Y - 100 * (u - 128) - 208 * (v - 128) + 128) >> 8);
+                dst[x * 4 + 2] = cl((Y + 409 * (v - 128) + 128) >> 8);
+                dst[x * 4 + 3] = 255;
+            }
+        }
+    }
+}
+
 } // namespace
+
+// CLI 自测：NV12 -> BGRA 必须与 convertBgraTopDownToNv12 严格互逆（预览颜色不失真）
+int runNv12ConvertSelfTest() {
+    constexpr int w = 320;
+    constexpr int h = 144;
+    std::vector<uint8_t> src(static_cast<size_t>(w) * h * 4);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint8_t* p = src.data() + (static_cast<size_t>(y) * w + x) * 4;
+            p[0] = static_cast<uint8_t>((x * 255) / (w - 1));                  // B
+            p[1] = static_cast<uint8_t>((y * 255) / (h - 1));                  // G
+            p[2] = static_cast<uint8_t>(((x + y) * 255) / (w + h - 2));         // R
+            p[3] = 255;
+        }
+    }
+    std::vector<uint8_t> nv12(static_cast<size_t>(w) * h * 3 / 2);
+    convertBgraTopDownToNv12(src.data(), w, h, nv12.data());
+    std::vector<uint8_t> back(static_cast<size_t>(w) * h * 4);
+    nv12ToBgra601(nv12.data(), w, h, w, h, back.data());
+
+    // SSE2 向量实现必须与标量参考实现逐字节一致（防止向量化引入色偏/错位）
+    std::vector<uint8_t> ref(back.size());
+    nv12ToBgra601Ref(nv12.data(), w, h, w, h, ref.data());
+    size_t vecDiff = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (ref[i] != back[i]) ++vecDiff;
+    }
+
+    long long sum = 0;
+    int worst = 0;
+    for (size_t i = 0; i < src.size(); ++i) {
+        if ((i & 3) == 3) continue;
+        const int d = std::abs(static_cast<int>(src[i]) - static_cast<int>(back[i]));
+        sum += d;
+        if (d > worst) worst = d;
+    }
+    const double mad = static_cast<double>(sum) / static_cast<double>(w) / static_cast<double>(h) / 3.0;
+
+    // 孔径裁切：outH < 编码高度时，输出必须与整幅转换的对应区域逐字节一致
+    std::vector<uint8_t> cropped(static_cast<size_t>(w) * 100 * 4);
+    nv12ToBgra601(nv12.data(), w, h, w, 100, cropped.data());
+    int cropBad = 0;
+    for (int y = 0; y < 100; ++y) {
+        if (std::memcmp(cropped.data() + static_cast<size_t>(y) * w * 4,
+                        back.data() + static_cast<size_t>(y) * w * 4, static_cast<size_t>(w) * 4) != 0) {
+            ++cropBad;
+        }
+    }
+
+    const bool ok = mad < 4.0 && cropBad == 0 && vecDiff == 0;
+    std::printf("NV12-CONVERT mad=%.2f worst=%d crop_bad_rows=%d vec_diff=%llu ok=%d\n",
+                mad, worst, cropBad, static_cast<unsigned long long>(vecDiff), ok ? 1 : 0);
+
+    // 1080p 转换吞吐（预览每帧预算 16.6ms，必须留出余量）
+    {
+        constexpr int bw = 1920, bh = 1080, kIter = 20;
+        std::vector<uint8_t> bigNv12(static_cast<size_t>(bw) * bh * 3 / 2, 128);
+        std::vector<uint8_t> bigOut(static_cast<size_t>(bw) * bh * 4);
+        LARGE_INTEGER fq{}, t0{}, t1{};
+        QueryPerformanceFrequency(&fq);
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < kIter; ++i) nv12ToBgra601(bigNv12.data(), bw, bh, bw, bh, bigOut.data());
+        QueryPerformanceCounter(&t1);
+        const double ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                          static_cast<double>(fq.QuadPart) / static_cast<double>(kIter);
+        std::printf("NV12-CONVERT 1080p conv=%.2fms/frame\n", ms);
+    }
+    return ok ? 0 : 1;
+}
+
+
+// CLI 诊断：把「解码」与「解码后的色彩转换」分开计时。
+// RGB32 路径（= 导出一旦有任何效果就必须走的那条）= ReadSample 解码 + Media Foundation
+// Video Processor 的 NV12->RGB32 转换 + 拷进自顶向下 BGRA 缓冲；
+// NV12 路径 = 只有解码 + 紧凑拷贝。两者之差就是每帧被色彩转换吃掉的固定成本。
+// 纯测量：不参与任何导出/预览路径，不影响成品。
+int runDecodeProfileCli(const std::wstring& cmdLine) {
+    constexpr wchar_t kPrefix[] = L"--decode-profile-test=";
+    size_t pos = cmdLine.find(kPrefix);
+    if (pos == std::wstring::npos) {
+        std::printf("DECODE-PROFILE ERROR: missing --decode-profile-test=<mp4>\n");
+        return 2;
+    }
+    pos += wcslen(kPrefix);
+    std::wstring path;
+    if (pos < cmdLine.size() && cmdLine[pos] == L'"') {
+        const size_t end = cmdLine.find(L'"', pos + 1);
+        path = (end == std::wstring::npos) ? cmdLine.substr(pos + 1) : cmdLine.substr(pos + 1, end - pos - 1);
+    } else {
+        const size_t end = cmdLine.find_first_of(L" \t", pos);
+        path = (end == std::wstring::npos) ? cmdLine.substr(pos) : cmdLine.substr(pos, end - pos);
+    }
+
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (!SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
+        std::printf("DECODE-PROFILE ERROR: MFStartup failed\n");
+        return 3;
+    }
+
+    LARGE_INTEGER fq{}, c{};
+    QueryPerformanceFrequency(&fq);
+    auto nowMs = [&]() -> long long {
+        QueryPerformanceCounter(&c);
+        return static_cast<long long>(c.QuadPart * 1000 / fq.QuadPart);
+    };
+
+    double per[2] = { 0.0, 0.0 };
+    long long total[2] = { 0, 0 };
+    long long openMs[2] = { -1, -1 };
+    int framesDone = 0, visW = 0, visH = 0, visFps = 0;
+    int rc = 0;
+
+    for (int mode = 0; mode < 2; ++mode) {
+        MfVideoFrameReader r;
+        const long long openT0 = nowMs();
+        const bool opened = (mode == 0) ? r.open(path, true) : r.openNv12(path, true);
+        openMs[mode] = nowMs() - openT0;
+        if (!opened) {
+            std::printf("DECODE-PROFILE mode=%s open=FAIL (%lldms)\n",
+                        mode == 0 ? "rgba" : "nv12", openMs[mode]);
+            if (mode == 0) { rc = 4; break; }
+            continue;
+        }
+        if (mode == 0) {
+            visW = r.width();
+            visH = r.height();
+            visFps = r.fps() > 0 ? r.fps() : 30;
+        } else if (r.width() != visW || r.height() != visH) {
+            std::printf("DECODE-PROFILE mode=nv12 size_mismatch %dx%d\n", r.width(), r.height());
+            continue;
+        }
+
+        const int64_t stepMs = 1000 / visFps;
+        const int64_t durMs = r.durationMs();
+        const int n = static_cast<int>(durMs / stepMs);
+        if (n <= 0) {
+            std::printf("DECODE-PROFILE mode=%s empty_source dur=%lld\n",
+                        mode == 0 ? "rgba" : "nv12", static_cast<long long>(durMs));
+            continue;
+        }
+
+        int got = 0;
+        const long long t0 = nowMs();
+        for (int i = 0; i < n; ++i) {
+            const uint8_t* p = (mode == 0)
+                ? r.readFrameSequential(static_cast<int64_t>(i) * stepMs, nullptr)
+                : r.readFrameSequentialNv12(static_cast<int64_t>(i) * stepMs, nullptr);
+            if (p) ++got;
+        }
+        total[mode] = nowMs() - t0;
+        per[mode] = got > 0 ? static_cast<double>(total[mode]) / got : 0.0;
+        if (mode == 0) framesDone = got;
+        std::printf("DECODE-PROFILE mode=%s open=%lldms frames=%d total=%lldms per=%.2fms\n",
+                    mode == 0 ? "rgba" : "nv12", openMs[mode], got, total[mode], per[mode]);
+        r.close();
+    }
+
+    if (openMs[1] >= 0 && per[0] > 0.0 && per[1] > 0.0) {
+        std::printf("DECODE-PROFILE %dx%d@%dfps frames=%d convert=%.2fms/frame (rgba %.2f - nv12 %.2f)\n",
+                    visW, visH, visFps, framesDone, per[0] - per[1], per[0], per[1]);
+    }
+
+    MFShutdown();
+    if (SUCCEEDED(coHr)) CoUninitialize();
+    return rc;
+}
+
+// CLI 诊断：同一源帧的两条色彩路径逐像素比对。
+// A = 解码器直接给 RGB32（导出有效果时现走的 MF Video Processor 转换）
+// B = 解码器给原生 NV12，再由本机 nv12ToBgra601 做 BT.601 逆变换
+// 两者 MAD / 均值差就是"绕过 MF 转换"会给成品带来的色彩改变量。纯测量，不参与导出。
+int runDecodeColorCompareCli(const std::wstring& cmdLine) {
+    constexpr wchar_t kPrefix[] = L"--decode-color-compare=";
+    size_t pos = cmdLine.find(kPrefix);
+    if (pos == std::wstring::npos) {
+        std::printf("DECODE-COLOR ERROR: missing --decode-color-compare=<mp4>\n");
+        return 2;
+    }
+    pos += wcslen(kPrefix);
+    std::wstring path;
+    if (pos < cmdLine.size() && cmdLine[pos] == L'"') {
+        const size_t end = cmdLine.find(L'"', pos + 1);
+        path = (end == std::wstring::npos) ? cmdLine.substr(pos + 1) : cmdLine.substr(pos + 1, end - pos - 1);
+    } else {
+        const size_t end = cmdLine.find_first_of(L" \t", pos);
+        path = (end == std::wstring::npos) ? cmdLine.substr(pos) : cmdLine.substr(pos, end - pos);
+    }
+
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (!SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
+        std::printf("DECODE-COLOR ERROR: MFStartup failed\n");
+        return 3;
+    }
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+
+    // 顺序两遍（不并行打开两个硬解 reader）：先取 RGB32 版，再用 NV12 版对齐同一时间点比对。
+    // 单文件双硬解会话在部分驱动上不安全，这里刻意规避，测量结果不受影响。
+    constexpr int kSamples = 5;
+    int64_t sampleMs[kSamples] = {};
+    int sampleUsed = 0;
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgbaFrames;   // kSamples 帧连续存放
+
+    {
+        MfVideoFrameReader rgba;
+        if (!rgba.open(path, true)) {
+            std::printf("DECODE-COLOR ERROR: rgba open failed\n");
+            MFShutdown();
+            if (SUCCEEDED(coHr)) CoUninitialize();
+            return 4;
+        }
+        w = rgba.width();
+        h = rgba.height();
+        const int fps = rgba.fps() > 0 ? rgba.fps() : 30;
+        const int64_t stepMs = 1000 / fps;
+        const int frameCount = static_cast<int>(rgba.durationMs() / stepMs);
+        if (w <= 0 || h <= 0 || frameCount <= 0) {
+            std::printf("DECODE-COLOR ERROR: bad source %dx%d frames=%d\n", w, h, frameCount);
+            MFShutdown();
+            if (SUCCEEDED(coHr)) CoUninitialize();
+            return 5;
+        }
+        const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+        rgbaFrames.assign(bytes * kSamples, 0);
+        for (int k = 0; k < kSamples; ++k) {
+            const int idx = (frameCount <= 1) ? 0
+                : static_cast<int>(static_cast<long long>(k) * (frameCount - 1) / (kSamples - 1));
+            const int64_t ms = static_cast<int64_t>(idx) * stepMs;
+            const uint8_t* a = rgba.readFrameSequential(ms, nullptr);
+            if (!a) break;
+            std::memcpy(rgbaFrames.data() + bytes * sampleUsed, a, bytes);
+            sampleMs[sampleUsed] = ms;
+            ++sampleUsed;
+        }
+        rgba.close();
+        std::printf("DECODE-COLOR got rgba samples=%d %dx%d\n", sampleUsed, w, h);
+    }
+    if (sampleUsed != kSamples) {
+        std::printf("DECODE-COLOR ERROR: only %d/%d rgba frames\n", sampleUsed, kSamples);
+        MFShutdown();
+        if (SUCCEEDED(coHr)) CoUninitialize();
+        return 6;
+    }
+
+    long long sumAbs = 0, px = 0, sumA[3] = { 0, 0, 0 }, sumB[3] = { 0, 0, 0 };
+    long long cnt8 = 0, cnt16 = 0, cnt32 = 0;
+    int maxAbs = 0, compared = 0;
+    {
+        MfVideoFrameReader nv12;
+        if (!nv12.openNv12(path, true) || nv12.width() != w || nv12.height() != h) {
+            std::printf("DECODE-COLOR ERROR: nv12 open/size mismatch %dx%d\n", nv12.width(), nv12.height());
+            MFShutdown();
+            if (SUCCEEDED(coHr)) CoUninitialize();
+            return 7;
+        }
+        const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+        std::vector<uint8_t> conv(bytes);
+        for (int k = 0; k < sampleUsed; ++k) {
+            const uint8_t* v = nv12.readFrameSequentialNv12(sampleMs[k], nullptr);
+            if (!v) continue;
+            nv12ToBgra601(v, w, h, w, h, conv.data());
+            const uint8_t* a = rgbaFrames.data() + bytes * k;
+            for (size_t i = 0; i + 3 < bytes; i += 4) {
+                int worstCh = 0;
+                for (int c = 0; c < 3; ++c) {
+                    const int d = static_cast<int>(a[i + c]) - static_cast<int>(conv[i + c]);
+                    const int ad = d < 0 ? -d : d;
+                    sumAbs += ad;
+                    ++px;
+                    if (ad > maxAbs) maxAbs = ad;
+                    if (ad > worstCh) worstCh = ad;
+                    sumA[c] += a[i + c];
+                    sumB[c] += conv[i + c];
+                }
+                if (worstCh > 8) ++cnt8;
+                if (worstCh > 16) ++cnt16;
+                if (worstCh > 32) ++cnt32;
+            }
+            ++compared;
+        }
+        nv12.close();
+    }
+    if (compared <= 0 || px <= 0) {
+        std::printf("DECODE-COLOR ERROR: no comparable frame\n");
+        MFShutdown();
+        if (SUCCEEDED(coHr)) CoUninitialize();
+        return 8;
+    }
+
+    const double mad = static_cast<double>(sumAbs) / static_cast<double>(px);
+    const double totalPx = static_cast<double>(px) / 3.0;
+    std::printf("DECODE-COLOR %dx%d samples=%d mad=%.3f max=%d meanB=%+.2f meanG=%+.2f meanR=%+.2f\n",
+                w, h, compared, mad, maxAbs,
+                static_cast<double>(sumA[0] - sumB[0]) / totalPx,
+                static_cast<double>(sumA[1] - sumB[1]) / totalPx,
+                static_cast<double>(sumA[2] - sumB[2]) / totalPx);
+    std::printf("DECODE-COLOR spread >8=%.3f%% >16=%.3f%% >32=%.3f%% (of %lld px)\n",
+                100.0 * static_cast<double>(cnt8) / totalPx,
+                100.0 * static_cast<double>(cnt16) / totalPx,
+                100.0 * static_cast<double>(cnt32) / totalPx,
+                static_cast<long long>(totalPx));
+
+    MFShutdown();
+    if (SUCCEEDED(coHr)) CoUninitialize();
+    return (mad < 2.0) ? 0 : 9;
+}
+
+// CLI 诊断：两个 mp4 按帧序号逐帧比对解码原生 NV12，量化"导出改动对成片"的像素影响。
+// 用法：YGShot.exe --clip-diff="A.mp4" "B.mp4"（A=新版成品，B=旧版成品或源片）
+int runClipDiffCli(const std::wstring& cmdLine) {
+    constexpr wchar_t kPrefix[] = L"--clip-diff=";
+    const size_t found = cmdLine.find(kPrefix);
+    if (found == std::wstring::npos) {
+        std::printf("CLIP-DIFF ERROR: missing --clip-diff=\"A.mp4\" \"B.mp4\"\n");
+        return 2;
+    }
+
+    std::vector<std::wstring> paths;
+    size_t pos = found + wcslen(kPrefix);
+    while (pos < cmdLine.size() && paths.size() < 2) {
+        while (pos < cmdLine.size() && (cmdLine[pos] == L' ' || cmdLine[pos] == L'\t')) ++pos;
+        if (pos >= cmdLine.size()) break;
+        if (cmdLine[pos] == L'"') {
+            const size_t end = cmdLine.find(L'"', pos + 1);
+            if (end == std::wstring::npos) break;
+            paths.push_back(cmdLine.substr(pos + 1, end - pos - 1));
+            pos = end + 1;
+        } else {
+            const size_t end = cmdLine.find_first_of(L" \t", pos);
+            paths.push_back(cmdLine.substr(pos, end == std::wstring::npos ? std::wstring::npos : end - pos));
+            pos = (end == std::wstring::npos) ? cmdLine.size() : end;
+        }
+    }
+    if (paths.size() < 2) {
+        std::printf("CLIP-DIFF ERROR: need two paths\n");
+        return 2;
+    }
+
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (!SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
+        std::printf("CLIP-DIFF ERROR: MFStartup failed\n");
+        return 3;
+    }
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+
+    MfVideoFrameReader ra, rb;
+    const bool okA = ra.openNv12(paths[0], true);
+    const bool okB = okA && rb.openNv12(paths[1], true);
+    const int w = ra.width(), h = ra.height();
+    if (!okA || !okB || w <= 0 || h <= 0 || rb.width() != w || rb.height() != h) {
+        std::printf("CLIP-DIFF ERROR: open/size A=%d(%dx%d) B=%d(%dx%d)\n",
+                    okA ? 1 : 0, ra.width(), ra.height(), okB ? 1 : 0, rb.width(), rb.height());
+        MFShutdown();
+        if (SUCCEEDED(coHr)) CoUninitialize();
+        return 4;
+    }
+
+    const int fpsA = ra.fps(), fpsB = rb.fps();
+    if (fpsA != fpsB || fpsA <= 0) {
+        std::printf("CLIP-DIFF ERROR: fps mismatch A=%d B=%d\n", fpsA, fpsB);
+        MFShutdown();
+        if (SUCCEEDED(coHr)) CoUninitialize();
+        return 5;
+    }
+
+    const int64_t stepMs = 1000 / fpsA;
+    const int64_t durMs = std::min<int64_t>(ra.durationMs(), rb.durationMs());
+    const int frames = (stepMs > 0) ? static_cast<int>(durMs / stepMs) : 0;
+    if (frames <= 0) {
+        std::printf("CLIP-DIFF ERROR: no frame\n");
+        MFShutdown();
+        if (SUCCEEDED(coHr)) CoUninitialize();
+        return 6;
+    }
+
+    const size_t yBytes = static_cast<size_t>(w) * static_cast<size_t>(h);
+    auto planeDiff = [](const uint8_t* a, const uint8_t* b, size_t n, long long* sumAbs, int* maxAbs) {
+        __m128i acc = _mm_setzero_si128();
+        __m128i vmax = _mm_setzero_si128();
+        size_t i = 0;
+        for (; i + 16 <= n; i += 16) {
+            const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+            const __m128i y = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+            acc = _mm_add_epi32(acc, _mm_sad_epu8(x, y));
+            vmax = _mm_max_epu8(vmax, _mm_max_epu8(_mm_subs_epu8(x, y), _mm_subs_epu8(y, x)));
+        }
+        int32_t lanes[4];
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes), acc);
+        long long s = static_cast<long long>(lanes[0]) + lanes[1] + lanes[2] + lanes[3];
+        uint8_t mx[16];
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(mx), vmax);
+        int m = 0;
+        for (int k = 0; k < 16; ++k) if (mx[k] > m) m = mx[k];
+        for (; i < n; ++i) {
+            const int d = std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i]));
+            s += d;
+            if (d > m) m = d;
+        }
+        *sumAbs = s;
+        *maxAbs = m;
+    };
+
+    long long sumY = 0, sumUV = 0, pxY = 0, pxUV = 0;
+    int maxY = 0, maxUV = 0;
+    double meanDMin = 1e9, meanDMax = -1e9, frameMadMax = 0.0;
+    int worstFrame = -1, got = 0;
+    for (int i = 0; i < frames; ++i) {
+        const int64_t ms = static_cast<int64_t>(i) * stepMs;
+        const uint8_t* fa = ra.readFrameSequentialNv12(ms, nullptr);
+        const uint8_t* fb = rb.readFrameSequentialNv12(ms, nullptr);
+        if (!fa || !fb) continue;
+
+        long long sy = 0, suv = 0;
+        int my = 0, muv = 0;
+        planeDiff(fa, fb, yBytes, &sy, &my);
+        planeDiff(fa + yBytes, fb + yBytes, yBytes / 2, &suv, &muv);
+        sumY += sy; sumUV += suv;
+        pxY += static_cast<long long>(yBytes);
+        pxUV += static_cast<long long>(yBytes / 2);
+        if (my > maxY) maxY = my;
+        if (muv > maxUV) maxUV = muv;
+
+        // 每帧 Y 均值差：用来抓"静态段与合成段色彩路径不一致"造成的帧间跳变
+        long long meanA = 0, meanB = 0;
+        for (size_t k = 0; k < yBytes; ++k) { meanA += fa[k]; meanB += fb[k]; }
+        const double meanD = static_cast<double>(meanA - meanB) / static_cast<double>(yBytes);
+        if (meanD < meanDMin) meanDMin = meanD;
+        if (meanD > meanDMax) meanDMax = meanD;
+        const double fm = static_cast<double>(sy) / static_cast<double>(yBytes);
+        if (fm > frameMadMax) { frameMadMax = fm; worstFrame = i; }
+        ++got;
+    }
+
+    if (got <= 0 || pxY <= 0) {
+        std::printf("CLIP-DIFF ERROR: no comparable frame\n");
+        MFShutdown();
+        if (SUCCEEDED(coHr)) CoUninitialize();
+        return 7;
+    }
+
+    const double madY = static_cast<double>(sumY) / static_cast<double>(pxY);
+    const double madUV = (pxUV > 0) ? static_cast<double>(sumUV) / static_cast<double>(pxUV) : 0.0;
+    std::printf("CLIP-DIFF %dx%d@%dfps frames=%d\n", w, h, fpsA, got);
+    std::printf("CLIP-DIFF Y mad=%.3f max=%d | UV mad=%.3f max=%d\n", madY, maxY, madUV, maxUV);
+    std::printf("CLIP-DIFF meanD[min=%+.3f max=%+.3f] worstFrame=%d mad=%.3f\n",
+                meanDMin, meanDMax, worstFrame, frameMadMax);
+
+    MFShutdown();
+    if (SUCCEEDED(coHr)) CoUninitialize();
+    return (madY < 2.0) ? 0 : 8;
+}
+
 
 const uint8_t* MfVideoFrameReader::readFrameSequentialNv12(int64_t targetMs, uint64_t* outFrameId) {
     if (!reader_ || !nv12Mode_ || visW_ <= 0 || visH_ <= 0) return nullptr;

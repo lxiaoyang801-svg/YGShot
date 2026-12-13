@@ -124,28 +124,53 @@ int runRecBenchCli(const std::wstring& cmdLine) {
         }
         res = rec.stop();
     }
+    // stop() 返回后录制器对象仍存活（编辑器里是常驻成员），此时的工作集才是用户
+    // 在任务管理器里看到的「录完还占着多少」。与 memBefore 的差就是没还给系统的量。
+    const SIZE_T memAfterStop = workingSetBytes();
     const double cpuAfter = processCpuSeconds();
 
     char line[512];
     snprintf(line, sizeof(line),
-             "REC-BENCH %dx%d@%d | start=%dms | mem=+%lldMB peak=%lldMB | cpu=%.2fcore | audio=off\r\n",
+             "REC-BENCH %dx%d@%d | start=%dms | mem=+%lldMB peak=%lldMB after=%lldMB | cpu=%.2fcore | audio=off\r\n",
              w, h, fps, startMs,
              static_cast<long long>((memBefore > memPeak ? 0 : memPeak - memBefore) / (1024 * 1024)),
              static_cast<long long>(memPeak / (1024 * 1024)),
+             static_cast<long long>((memBefore > memAfterStop ? 0 : memAfterStop - memBefore) / (1024 * 1024)),
              cpuAfter - cpuBefore);
     benchPrint(line);
 
     snprintf(line, sizeof(line), "REC-BENCH result: ok=%d dur=%lldms out=%dx%d\r\n",
              started ? 1 : 0, static_cast<long long>(res.durationMs), res.width, res.height);
     benchPrint(line);
+    {
+        const long long expected = static_cast<long long>(res.durationMs) * res.fps / 1000;
+        snprintf(line, sizeof(line), "REC-BENCH frames: %lld/%lld missed_slots=%lld\r\n",
+                 static_cast<long long>(res.videoFrames), expected,
+                 static_cast<long long>(res.missedSlots));
+        benchPrint(line);
+    }
     if (!started && !res.error.empty()) {
         char err[512]{};
         WideCharToMultiByte(CP_UTF8, 0, res.error.c_str(), -1, err, sizeof(err) - 1, nullptr, nullptr);
         benchPrint(err);
         benchPrint("\r\n");
     }
-    // stop() 已收尾，临时 MP4 自行删除，不在用户磁盘留垃圾
-    if (!res.tempMp4Path.empty()) DeleteFileW(res.tempMp4Path.c_str());
+    // stop() 已收尾；默认删掉临时 MP4，--keep 时另存一份供 ffprobe 复核时间轴
+    // （临时文件会在 ScreenRecorder 析构的 abort() 里被清掉，所以这里必须拷出来）
+    if (!res.tempMp4Path.empty()) {
+        if (cmdLine.find(L"--keep") != std::wstring::npos) {
+            const std::wstring keptPath = res.tempMp4Path + L".keep.mp4";
+            if (CopyFileW(res.tempMp4Path.c_str(), keptPath.c_str(), FALSE)) {
+                char keepLine[1024]{};
+                WideCharToMultiByte(CP_UTF8, 0, keptPath.c_str(), -1, keepLine, sizeof(keepLine) - 1, nullptr, nullptr);
+                benchPrint("REC-BENCH kept: ");
+                benchPrint(keepLine);
+                benchPrint("\r\n");
+            } else {
+                benchPrint("REC-BENCH kept: copy failed\r\n");
+            }
+        }
+    }
 
     if (SUCCEEDED(coHr)) CoUninitialize();
     return started ? 0 : 1;

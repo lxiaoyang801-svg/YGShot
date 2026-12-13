@@ -74,7 +74,7 @@ struct AppSettings {
     int zoomEasing = 0;            // 剪辑运镜：缓动曲线 (0=三次平滑, 1=五次电影, 2=弹簧)
     bool zoomSmoothConnect = true; // 剪辑运镜：相邻镜头直连平移平滑衔接
     int zoomFollowSmooth = 50;     // 剪辑运镜：跟随鼠标平滑阻尼 (0..100%)
-    int zoomMotionBlur = 20;       // 剪辑运镜：运镜运动模糊强度 (0..100%)
+    int zoomMotionBlur = 0;        // 剪辑运镜：运镜运动模糊强度 (0..100%)，默认 0（自动运镜/自动标记/添加运镜共用）
     bool editorClickRipples = false; // 剪辑叠加：点击波纹（默认关闭以保留零剪辑秒保存快路径）
     bool editorKeyOsd = false;       // 剪辑叠加：快捷键 OSD 提示
 

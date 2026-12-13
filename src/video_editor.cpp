@@ -958,7 +958,12 @@ void VideoEditorWindow::scrubWorkerLoop() {
         MfVideoFrameReader reader;
         MfVideoFrameReader camReader;
         const bool hasCam = !proj_.camMp4Path.empty() && camReader.open(proj_.camMp4Path);
-        if (reader.open(proj_.sourceMp4Path)) {
+        // 预览优先走「硬解原生 NV12 + 本地转 BGRA」：1080p 实测 3.6ms/帧，而 RGB32（视频处理 MFT）
+        // 要 46ms/帧，是预览掉帧的唯一瓶颈。不支持 NV12 输出的编码/机型自动回退原 RGB32 路径。
+        bool nv12Preview = reader.openNv12(proj_.sourceMp4Path, true);
+        bool opened = nv12Preview || reader.open(proj_.sourceMp4Path);
+        if (opened) {
+            int nv12FailStreak = 0;
             for (;;) {
                 int64_t reqMs = 0;
                 {
@@ -970,6 +975,18 @@ void VideoEditorWindow::scrubWorkerLoop() {
                 }
                 auto decoded = std::make_shared<std::vector<uint8_t>>();
                 bool gotMain = reader.readFrameAt(reqMs, *decoded);
+                if (nv12Preview && !gotMain) {
+                    // 运行期连续失败（奇异步长/无 NV12 输出）：永久回退 RGB32，绝不让预览黑屏
+                    if (++nv12FailStreak >= 2) {
+                        if (reader.open(proj_.sourceMp4Path)) {
+                            nv12Preview = false;
+                            gotMain = reader.readFrameAt(reqMs, *decoded);
+                        }
+                        nv12FailStreak = 0;
+                    }
+                } else {
+                    nv12FailStreak = 0;
+                }
                 std::shared_ptr<std::vector<uint8_t>> decodedCam;
                 int cw = 0, ch = 0;
                 if (hasCam) {
@@ -1298,11 +1315,19 @@ void VideoEditorWindow::stepPlayback() {
         audioSeekDirty_.store(true);
     }
 
-    const int64_t decodeStepMs = std::max<int64_t>(16, 1000 / std::clamp(proj_.sourceFps, 24, 60));
+    // 解码步长按「实时帧率」算 = 源帧率 × 倍速。否则 2 倍速时每 tick 源时间前进 2 帧，
+    // 而门槛仍是单帧间隔 → 隔一次才请求一次 → 预览跳帧（变速卡顿的真因）。
+    const double effFps = static_cast<double>(std::clamp(proj_.sourceFps, 24, 60)) *
+                          std::max(0.1, static_cast<double>(activeSpd));
+    const int64_t decodeStepMs = std::max<int64_t>(8, static_cast<int64_t>(1000.0 / effFps));
     if (lastDecodedReqSrcMs_ < 0 || std::llabs(playSrcMs_ - lastDecodedReqSrcMs_) >= decodeStepMs || !playing_) {
         requestDecodeAsync(playSrcMs_);
     }
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    // tick 是否必须整窗重绘：有运镜/点击波纹/按键标签/运动模糊时，画面区每 tick 都在变，必须重绘；
+    // 纯录制回放时画面区只在帧就绪时变，tick 重绘是重复劳动（播放头随之由帧就绪驱动更新）。
+    const bool liveOverlay = !proj_.zooms.empty() || proj_.showClickRipples ||
+                             proj_.showKeyOsd || proj_.zoomMotionBlur > 0.001f;
+    if (hwnd_ && (liveOverlay || jumped)) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void VideoEditorWindow::persistZoomPrefs() {

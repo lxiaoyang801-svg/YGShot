@@ -60,7 +60,7 @@ struct ZoomRegion {
     float focusY = 0.5f;       // 归一化焦点 Y [0, 1]
     bool isSuggestion = false; // true = 自动运镜生成
     bool followCursor = true;  // true = 放大选区自动跟随鼠标轨迹（带阻尼平滑）
-    float motionBlur = 0.20f;  // 该运镜自己的运动模糊强度 0.0 ~ 1.0（每个运镜独立，互不影响）
+    float motionBlur = 0.0f;   // 该运镜自己的运动模糊强度 0.0 ~ 1.0（每个运镜独立，互不影响）
     ZoomEasingMode easing = ZoomEasingMode::Cubic; // 该运镜自己的缓动曲线（每个运镜独立）
     float followSmooth = 0.50f;  // 该运镜自己的跟随平滑 0.0 ~ 1.0（每个运镜独立）
 };
@@ -137,7 +137,7 @@ struct VideoEditProject {
     ZoomEasingMode zoomEasing = ZoomEasingMode::Cubic; // 非线性三次贝塞尔缓动曲线
     bool zoomSmoothConnect = true;  // 平滑衔接：相邻镜头直连平移
     float zoomFollowSmooth = 0.50f; // 跟随平滑：0.0 ~ 1.0
-    float zoomMotionBlur = 0.20f;   // 运动模糊：0.0 ~ 1.0
+    float zoomMotionBlur = 0.0f;    // 运动模糊：0.0 ~ 1.0
 };
 
 // 将 Trim + CutRanges + Speeds 编译为有序非重叠输出段（参考 Recordly videoTimelineSegments.ts）
@@ -267,5 +267,23 @@ int runRecordSelfTestCli();
 // CLI 导出像素闸门（YGShot.exe --export-pixel-test）
 // 锁死导出像素链路的 601 系数与编解码保真度，任何"提速改动"破坏效果时在此 return 非 0。
 int runExportPixelTestCli();
+
+// CLI 自测（YGShot.exe --nv12-convert-test）：预览用 NV12->BGRA 与导出用 BGRA->NV12 严格互逆
+int runNv12ConvertSelfTest();
+
+// CLI 诊断（YGShot.exe --decode-profile-test=<mp4>）：同一源片分别以 RGB32（经 Video Processor
+// 色彩转换）与解码器原生 NV12 顺序读完，分别给出每帧耗时，用于判定导出耗时属于"解码"还是
+// "解码后的色彩转换"。纯测量，不参与任何导出路径。
+int runDecodeProfileCli(const std::wstring& cmdLine);
+
+// CLI 诊断（YGShot.exe --decode-color-compare=<mp4>）：同一源帧分别用「解码器 RGB32 输出」与
+// 「原生 NV12 + 本机 601 逆变换」得到两版 BGRA，直接逐像素比对。用于在真正动导出路径之前，
+// 量化两条色彩路径的差异（MAD / RGB 均值差 / 最大偏差）。纯测量。
+int runDecodeColorCompareCli(const std::wstring& cmdLine);
+
+// CLI 诊断（YGShot.exe --clip-diff="A.mp4" "B.mp4"）：两个 mp4 按帧序号逐帧比对解码原生 NV12，
+// 输出 Y 平面 MAD / 最大偏差 / 均值差与 UV 平面 MAD。用于验证导出改动对成片的像素影响。
+// 纯测量，不参与任何导出路径。
+int runClipDiffCli(const std::wstring& cmdLine);
 
 } // namespace yg

@@ -732,6 +732,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
     if (args.find(L"--export-pixel-test") != std::wstring::npos) {
         return yg::runExportPixelTestCli();
     }
+    if (args.find(L"--nv12-convert-test") != std::wstring::npos) {
+        return yg::runNv12ConvertSelfTest();
+    }
+    if (args.find(L"--decode-profile-test=") != std::wstring::npos) {
+        return yg::runDecodeProfileCli(args);
+    }
+    if (args.find(L"--decode-color-compare=") != std::wstring::npos) {
+        return yg::runDecodeColorCompareCli(args);
+    }
+    if (args.find(L"--clip-diff=") != std::wstring::npos) {
+        return yg::runClipDiffCli(args);
+    }
     if (args.find(L"--segment-writer-test") != std::wstring::npos) {
         return yg::runSegmentWriterTestCli();
     }
@@ -746,6 +758,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
     }
     if (args.find(L"--cursor-telemetry-test") != std::wstring::npos) {
         return yg::ScreenRecorder::runCursorTelemetryTest();
+    }
+    if (args.find(L"--cursor-composite-test") != std::wstring::npos) {
+        return yg::ScreenRecorder::runCursorCompositeTest();
+    }
+    if (args.find(L"--cursor-dirty-test") != std::wstring::npos) {
+        return yg::ScreenRecorder::runCursorDirtyTest();
     }
     if (args.find(L"--record-test") != std::wstring::npos) {
         return yg::runRecordSelfTestCli();
