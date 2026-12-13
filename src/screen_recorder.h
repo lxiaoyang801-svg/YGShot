@@ -124,6 +124,8 @@ public:
 
     // 当前有效录制时长（毫秒，已扣除暂停时间）与实时捕获区域（WGC 窗口跟随时同步移动）
     int64_t elapsedMs() const;
+    // 高精度录制时长（100ns，QPC 直算，供写帧 PTS 用；避免整毫秒量化造成 120fps 下 8/9ms 交替）
+    int64_t elapsed100ns() const;
     RECT currentCaptureRect() const;
 
     // 麦克风实时电平峰值（0.0~1.0，供工具条麦克风图标做电平动效；静音/暂停/未开麦时为 0）

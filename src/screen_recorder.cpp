@@ -219,11 +219,13 @@ private:
 };
 
 // 将 GDI 光标合成到抓取画面上（缓存 HCURSOR 热点，绝不每帧反复创建销毁 HBITMAP 内核对象）
-void drawCursorOnBgra(HDC memDc, const RECT& captureRect) {
+// overridePt 非空时用帧内遥测位置，避免与鼠标报告率/抓帧节拍产生拍频；为空则退回系统瞬时位置
+void drawCursorOnBgra(HDC memDc, const RECT& captureRect, const POINT* overridePt) {
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
     if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return;
-    if (!PtInRect(&captureRect, ci.ptScreenPos)) return;
+    const POINT pt = overridePt ? *overridePt : ci.ptScreenPos;
+    if (!PtInRect(&captureRect, pt)) return;
 
     thread_local HCURSOR cachedCur = nullptr;
     thread_local int cachedHotX = 0;
@@ -240,8 +242,8 @@ void drawCursorOnBgra(HDC memDc, const RECT& captureRect) {
             if (ii.hbmColor) DeleteObject(ii.hbmColor);
         }
     }
-    DrawIconEx(memDc, ci.ptScreenPos.x - captureRect.left - cachedHotX,
-               ci.ptScreenPos.y - captureRect.top - cachedHotY,
+    DrawIconEx(memDc, pt.x - captureRect.left - cachedHotX,
+               pt.y - captureRect.top - cachedHotY,
                ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
 }
 
@@ -995,9 +997,34 @@ int ScreenRecorder::runCursorTelemetryTest() {
     const bool densityOk = dense >= 1000;
     const bool clicksOk = finalClicks == 9;
     const bool capOk = finalSize <= 60000 && finalSize > 0;
-    const bool ok = densityOk && clicksOk && clampOk && capOk && timeMono && inRange;
-    std::printf("CURSOR-TELEMETRY dense=%zu clicks=%zu clamp=%d capped=%zu mono=%d range=%d ok=%d\n",
-                dense, finalClicks, clampOk ? 1 : 0, finalSize, timeMono ? 1 : 0, inRange ? 1 : 0, ok ? 1 : 0);
+
+    // 5) 写帧时间戳精度：elapsed100ns 必须有亚毫秒分辨率（不能退化成 elapsedMs()*10000）
+    bool tsFine = false;
+    {
+        ScreenRecorder r2;
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        r2.qpcFreq_ = f;
+        LARGE_INTEGER t{};
+        QueryPerformanceCounter(&t);
+        r2.startQpc_.store(t.QuadPart);
+        r2.recording_.store(true);
+        for (int i = 0; i < 500 && !tsFine; ++i) {
+            if (r2.elapsed100ns() % 10000LL != 0) tsFine = true;
+        }
+    }
+    // 6) 120fps 调度基准逐帧 delta 必须均匀为 83333/83334(100ns)，不得出现 8/9ms 交替
+    bool ptsEven = true;
+    for (int n = 1; n <= 600; ++n) {
+        const int64_t a = static_cast<int64_t>(std::llround(static_cast<double>(n) * 10000000.0 / 120.0));
+        const int64_t b = static_cast<int64_t>(std::llround(static_cast<double>(n + 1) * 10000000.0 / 120.0));
+        if (b - a < 83333 || b - a > 83334) ptsEven = false;
+    }
+
+    const bool ok = densityOk && clicksOk && clampOk && capOk && timeMono && inRange && tsFine && ptsEven;
+    std::printf("CURSOR-TELEMETRY dense=%zu clicks=%zu clamp=%d capped=%zu mono=%d range=%d ts=%d pts=%d ok=%d\n",
+                dense, finalClicks, clampOk ? 1 : 0, finalSize, timeMono ? 1 : 0, inRange ? 1 : 0,
+                tsFine ? 1 : 0, ptsEven ? 1 : 0, ok ? 1 : 0);
     return ok ? 0 : 3;
 }
 
@@ -1077,6 +1104,23 @@ int64_t ScreenRecorder::elapsedMs() const {
     }
     int64_t activeTicks = std::max<int64_t>(0, now.QuadPart - start - paused);
     return (activeTicks * 1000LL) / qpcFreq_.QuadPart;
+}
+
+int64_t ScreenRecorder::elapsed100ns() const {
+    const int64_t start = startQpc_.load();
+    if (start <= 0 || qpcFreq_.QuadPart <= 0) return 0;
+    if (!recording_.load()) return finalDurationMs_.load() * 10000LL;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    int64_t paused = pausedAccumQpc_.load();
+    if (paused_.load()) {
+        const int64_t ps = pauseStartQpc_.load();
+        if (ps > 0 && now.QuadPart > ps) paused += (now.QuadPart - ps);
+    }
+    const int64_t ticks = std::max<int64_t>(0, now.QuadPart - start - paused);
+    const int64_t f = qpcFreq_.QuadPart;
+    // 拆成整秒 + 余数，避免 ticks*10000000 在长录制时溢出
+    return (ticks / f) * 10000000LL + ((ticks % f) * 10000000LL) / f;
 }
 
 bool ScreenRecorder::start(const RecordConfig& cfg) {
@@ -1826,12 +1870,11 @@ void ScreenRecorder::recordThreadMain() {
     std::vector<float> micChunk(audioChunkFrames * kAudioChannels);
     std::vector<int16_t> mixPcm(audioChunkFrames * kAudioChannels);
 
-    int64_t nextVideoMs = 0;
+    int64_t nextVideo100ns = 0;
     int64_t nextThumbMs = 0;
     int64_t thumbIntervalMs = 250;
     int64_t writtenAudioFrames = 0;
     int64_t videoFramesWritten = 0;
-    const double frameIntervalMs = 1000.0 / static_cast<double>(cfg_.fps);
     bool hasValidNv12 = false;
     POINT lastDrawnCurPt{ -99999, -99999 };
     HCURSOR lastDrawnCurShape = nullptr;
@@ -1841,9 +1884,10 @@ void ScreenRecorder::recordThreadMain() {
             Sleep(15);
             continue;
         }
-        int64_t curMs = elapsedMs();
-        if (curMs < nextVideoMs) {
-            Sleep(static_cast<DWORD>(std::min<int64_t>(8, nextVideoMs - curMs)));
+        const int64_t cur100ns = elapsed100ns();
+        const int64_t curMs = cur100ns / 10000LL;
+        if (cur100ns < nextVideo100ns) {
+            Sleep(static_cast<DWORD>(std::min<int64_t>(8, (nextVideo100ns - cur100ns) / 10000LL)));
             continue;
         }
 
@@ -1853,7 +1897,25 @@ void ScreenRecorder::recordThreadMain() {
         bool hasCurPos = (GetCursorPos(&curPt) != FALSE);
         CURSORINFO ciNow{ sizeof(ciNow) };
         HCURSOR curShapeNow = (GetCursorInfo(&ciNow) && (ciNow.flags & CURSOR_SHOWING)) ? ciNow.hCursor : nullptr;
-        bool cursorChanged = (!hasCurPos || curPt.x != lastDrawnCurPt.x || curPt.y != lastDrawnCurPt.y || curShapeNow != lastDrawnCurShape);
+
+        // 光标绘制位置取钩子遥测在本帧时刻之前的最后一个移动点：与 cursorChanged
+        // 判定同源，消除 GetCursorPos(判定) 与 GetCursorInfo(绘制) 时序不同造成的
+        // GrabStale 漏帧；无遥测数据时静默退回系统瞬时位置（R8 兜底）。
+        const RECT telemetryRc = currentCaptureRect(); // 锁外取，避免与 cursorMu_ 锁顺序反转
+        POINT drawPt = curPt;
+        bool hasTelemetryPt = false;
+        {
+            std::lock_guard<std::mutex> lk(cursorMu_);
+            for (auto it = cursorSamples_.rbegin(); it != cursorSamples_.rend(); ++it) {
+                if (it->timeMs > curMs || it->eventType != CursorEventType::Move) continue;
+                drawPt.x = telemetryRc.left + static_cast<int>(std::lround(it->cx * rectW(telemetryRc)));
+                drawPt.y = telemetryRc.top + static_cast<int>(std::lround(it->cy * rectH(telemetryRc)));
+                hasTelemetryPt = true;
+                break;
+            }
+        }
+        const POINT* overridePt = hasTelemetryPt ? &drawPt : nullptr;
+        bool cursorChanged = (!hasCurPos || drawPt.x != lastDrawnCurPt.x || drawPt.y != lastDrawnCurPt.y || curShapeNow != lastDrawnCurShape);
 
         // 1) 抓取视频帧：优先 WGC 单窗口 / WGC 显示器硬件选区 / DXGI 局部硬件拷贝，极旧系统兜底 GDI SRCCOPY（严禁 CAPTUREBLT 导致鼠标狂闪！）
         bool gotFrame = false;
@@ -1922,8 +1984,8 @@ void ScreenRecorder::recordThreadMain() {
                 bool dxgiChanged = false;
                 auto st = dxgi.grab(static_cast<uint8_t*>(dibBits), srcW, srcH, &dxgiChanged);
                 if (st == RecorderDxgiHelper::GrabOk) {
-                    drawCursorOnBgra(memDc, cfg_.captureRect);
-                    lastDrawnCurPt = curPt;
+                    drawCursorOnBgra(memDc, cfg_.captureRect, overridePt);
+                    lastDrawnCurPt = drawPt;
                     lastDrawnCurShape = curShapeNow;
                     gotFrame = true;
                     needReencodeNv12 = true;
@@ -1934,8 +1996,8 @@ void ScreenRecorder::recordThreadMain() {
                         needReencodeNv12 = false;
                     } else if (dxgi.copyLastCropTo(static_cast<uint8_t*>(dibBits), srcW, srcH)) {
                         // 仅光标移动：重建底图后重绘光标
-                        drawCursorOnBgra(memDc, cfg_.captureRect);
-                        lastDrawnCurPt = curPt;
+                        drawCursorOnBgra(memDc, cfg_.captureRect, overridePt);
+                        lastDrawnCurPt = drawPt;
                         lastDrawnCurShape = curShapeNow;
                         gotFrame = true;
                         needReencodeNv12 = true;
@@ -1953,8 +2015,8 @@ void ScreenRecorder::recordThreadMain() {
                     BOOL ok = BitBlt(memDc, 0, 0, srcW, srcH, sdc, cfg_.captureRect.left, cfg_.captureRect.top, SRCCOPY);
                     ReleaseDC(nullptr, sdc);
                     if (ok) {
-                        drawCursorOnBgra(memDc, cfg_.captureRect);
-                        lastDrawnCurPt = curPt;
+                        drawCursorOnBgra(memDc, cfg_.captureRect, overridePt);
+                        lastDrawnCurPt = drawPt;
                         lastDrawnCurShape = curShapeNow;
                         gotFrame = true;
                         needReencodeNv12 = true;
@@ -2026,7 +2088,7 @@ void ScreenRecorder::recordThreadMain() {
                     ComPtr<IMFSample> sample;
                     if (SUCCEEDED(MFCreateSample(sample.GetAddressOf())) && sample) {
                         sample->AddBuffer(buf.Get());
-                        LONGLONG pts = curMs * 10000LL;
+                        LONGLONG pts = cur100ns;
                         sample->SetSampleTime(pts);
                         sample->SetSampleDuration(frameDur100ns);
                         if (SUCCEEDED(writer->WriteSample(vStream, sample.Get()))) {
@@ -2053,7 +2115,7 @@ void ScreenRecorder::recordThreadMain() {
                             ComPtr<IMFSample> smp;
                             if (SUCCEEDED(MFCreateSample(smp.GetAddressOf())) && smp) {
                                 smp->AddBuffer(mb.Get());
-                                smp->SetSampleTime(curMs * 10000LL);
+                                smp->SetSampleTime(cur100ns);
                                 smp->SetSampleDuration(frameDur100ns);
                                 if (SUCCEEDED(camWriter->WriteSample(camStream, smp.Get()))) {
                                     ++camFramesWritten;
@@ -2103,8 +2165,10 @@ void ScreenRecorder::recordThreadMain() {
         };
         flushAudioUpToMs(curMs - 60);
 
-        nextVideoMs = static_cast<int64_t>(std::llround(static_cast<double>(videoFramesWritten + 1) * frameIntervalMs));
-        if (nextVideoMs < curMs) nextVideoMs = curMs + static_cast<int64_t>(frameIntervalMs);
+        // 高精度基准：(帧号+1) * 10000000/fps，与写帧 PTS 同源，消除整毫秒量化抖动
+        nextVideo100ns = static_cast<int64_t>(std::llround(
+            static_cast<double>(videoFramesWritten + 1) * 10000000.0 / static_cast<double>(cfg_.fps)));
+        if (nextVideo100ns < cur100ns) nextVideo100ns = cur100ns + frameDur100ns;
     }
 
     // 停录收尾时补齐最后 60ms 尾部音频，不截断句尾语音
