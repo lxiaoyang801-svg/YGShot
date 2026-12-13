@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(YGShot VERSION 1.3.0 LANGUAGES C CXX)
+project(YGShot VERSION 1.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -58,6 +58,8 @@ add_executable(YGShot WIN32
     src/video_editor.cpp
     src/export_bench.cpp
     src/mp4_remux.cpp
+    src/mp4_segment_writer.cpp
+    src/export_project.cpp
     res/app.rc
 )
 

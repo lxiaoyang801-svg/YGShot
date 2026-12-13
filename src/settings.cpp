@@ -412,7 +412,7 @@ AppSettings loadAppSettings() {
             s.recResolution = std::clamp(_wtoi(v.c_str()), 0, 2);
         } else if (_wcsicmp(k.c_str(), L"rec_fps") == 0) {
             int f = _wtoi(v.c_str());
-            s.recFps = (f == 24 || f == 30 || f == 60) ? f : 30;
+            s.recFps = (f == 30 || f == 60 || f == 120) ? f : 30;
         } else if (_wcsicmp(k.c_str(), L"rec_encoder") == 0) {
             s.recEncoder = std::clamp(_wtoi(v.c_str()), 0, 1);
         } else if (_wcsicmp(k.c_str(), L"rec_quality") == 0) {
@@ -432,10 +432,6 @@ AppSettings loadAppSettings() {
             s.recMicAudio = !(_wcsicmp(v.c_str(), L"0") == 0 || _wcsicmp(v.c_str(), L"false") == 0);
         } else if (_wcsicmp(k.c_str(), L"rec_camera") == 0) {
             s.recCamera = (_wcsicmp(v.c_str(), L"1") == 0 || _wcsicmp(v.c_str(), L"true") == 0);
-        } else if (_wcsicmp(k.c_str(), L"rec_sys_device") == 0) {
-            s.recSysDeviceId = v;
-        } else if (_wcsicmp(k.c_str(), L"rec_mic_device") == 0) {
-            s.recMicDeviceId = v;
         } else if (_wcsicmp(k.c_str(), L"rec_cam_device") == 0) {
             s.recCamDeviceId = v;
         } else if (_wcsicmp(k.c_str(), L"rec_cam_style") == 0) {
@@ -533,8 +529,6 @@ bool saveAppSettings(const AppSettings& s) {
         L"rec_sys_audio=" + std::wstring(s.recSysAudio ? L"1" : L"0") + L"\r\n"
         L"rec_mic_audio=" + std::wstring(s.recMicAudio ? L"1" : L"0") + L"\r\n"
         L"rec_camera=" + std::wstring(s.recCamera ? L"1" : L"0") + L"\r\n"
-        L"rec_sys_device=" + s.recSysDeviceId + L"\r\n"
-        L"rec_mic_device=" + s.recMicDeviceId + L"\r\n"
         L"rec_cam_device=" + s.recCamDeviceId + L"\r\n"
         L"rec_cam_style=" + std::to_wstring(s.recCamStyle) + L"\r\n"
         L"rec_cam_mirror=" + std::wstring(s.recCamMirror ? L"1" : L"0") + L"\r\n"

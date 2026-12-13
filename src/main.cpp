@@ -17,8 +17,11 @@
 #include "recorder_ui.h"
 #include "video_editor.h"
 #include "export_bench.h"
+#include "mp4_segment_writer.h"
+#include "export_project.h"
 #include <shlobj.h>
 #include <cstdio>
+#include <cstdlib>
 
 namespace {
 
@@ -528,6 +531,38 @@ void pinFromClipboard() {
     });
 }
 
+constexpr DWORD kCopyDataOpenProject = 0x5947504A; // "YGPJ"
+
+std::wstring projectPathFromArgs(const std::wstring& args) {
+    const std::wstring flag = L"--open-project=";
+    size_t pos = args.find(flag);
+    if (pos == std::wstring::npos) return {};
+    pos += flag.size();
+    if (pos >= args.size()) return {};
+    if (args[pos] == L'"') {
+        const size_t end = args.find(L'"', pos + 1);
+        return (end == std::wstring::npos) ? args.substr(pos + 1) : args.substr(pos + 1, end - pos - 1);
+    }
+    const size_t end = args.find_first_of(L" \t", pos);
+    return (end == std::wstring::npos) ? args.substr(pos) : args.substr(pos, end - pos);
+}
+
+void openProjectFromPath(const std::wstring& path) {
+    if (!gApp) return;
+    yg::VideoEditorCallbacks ecb;
+    ecb.onNotify = [](const wchar_t* t, const wchar_t* b) {
+        if (gApp) gApp->tray.showBalloon(t, b);
+    };
+    ecb.onClosed = []() {
+        yg::trimWorkingSet();
+        scheduleIdleReclaim();
+    };
+    if (!gApp->videoEditor.openProject(path, gApp->hInst, gApp->hostHwnd, gApp->settings, std::move(ecb))) {
+        MessageBoxW(nullptr, yg::tr(yg::StrId::EditorProjectOpenFail), yg::kAppName,
+                    MB_OK | MB_ICONINFORMATION);
+    }
+}
+
 LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     // 资源管理器（explorer.exe）重启后会广播 TaskbarCreated，立即重建托盘图标（若托盘未就绪则短时重试）
     if (gApp && !gApp->autoQuit && gApp->wmTaskbarCreated != 0 && msg == gApp->wmTaskbarCreated) {
@@ -561,6 +596,25 @@ LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             startRecordSession(true);
         }
         return 0;
+
+    case yg::WM_OPEN_PROJECT: {
+        auto* p = reinterpret_cast<std::wstring*>(lp);
+        if (p) {
+            openProjectFromPath(*p);
+            delete p;
+        }
+        return 0;
+    }
+
+    case WM_COPYDATA: {
+        const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+        if (cds && cds->dwData == kCopyDataOpenProject && cds->lpData && cds->cbData >= sizeof(wchar_t)) {
+            std::wstring path(static_cast<const wchar_t*>(cds->lpData), cds->cbData / sizeof(wchar_t));
+            while (!path.empty() && path.back() == L'\0') path.pop_back();
+            if (!path.empty()) openProjectFromPath(path);
+        }
+        return TRUE;
+    }
 
     case yg::WM_START_CAPTURE:
         startCaptureSession();
@@ -667,8 +721,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
     if (args.find(L"--region-test") != std::wstring::npos) {
         return yg::runRegionSelfTestCli();
     }
+    // 导出运行期降级自测开关：指定全局帧注入一次硬失败，验证真续写链路（产品路径不带此参数）
+    const std::wstring kInjectFlag = L"--export-fail-frame=";
+    const size_t injectPos = args.find(kInjectFlag);
+    if (injectPos != std::wstring::npos) {
+        yg::setExportInjectFailFrame(_wtoi(args.c_str() + injectPos + kInjectFlag.size()));
+    }
     if (args.find(L"--export-pixel-test") != std::wstring::npos) {
         return yg::runExportPixelTestCli();
+    }
+    if (args.find(L"--segment-writer-test") != std::wstring::npos) {
+        return yg::runSegmentWriterTestCli();
+    }
+    if (args.find(L"--export-project-test") != std::wstring::npos) {
+        return yg::runExportProjectTestCli();
+    }
+    if (args.find(L"--export-project=") != std::wstring::npos) {
+        return yg::runExportProjectCli(args);
     }
     if (args.find(L"--record-test") != std::wstring::npos) {
         return yg::runRecordSelfTestCli();
@@ -689,7 +758,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, yg::kMutexName);
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND existing = FindWindowW(kHostClass, nullptr)) {
-            if (args.find(L"--enter=pin") != std::wstring::npos) {
+            const std::wstring openPath = projectPathFromArgs(args);
+            if (!openPath.empty()) {
+                COPYDATASTRUCT cds{};
+                cds.dwData = kCopyDataOpenProject;
+                cds.cbData = static_cast<DWORD>((openPath.size() + 1) * sizeof(wchar_t));
+                cds.lpData = const_cast<wchar_t*>(openPath.c_str());
+                SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                    SMTO_ABORTIFHUNG, 5000, nullptr);
+            } else if (args.find(L"--enter=pin") != std::wstring::npos) {
                 PostMessageW(existing, yg::WM_PIN_CLIPBOARD, 0, 0);
             } else {
                 PostMessageW(existing, yg::WM_START_CAPTURE, 0, 0);
@@ -745,7 +822,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
         registerGlobalHotkeys(true);
     }
 
-    if (args.find(L"--enter=pin") != std::wstring::npos) {
+    const std::wstring openProjectPath = projectPathFromArgs(args);
+    if (!openProjectPath.empty()) {
+        PostMessageW(app.hostHwnd, yg::WM_OPEN_PROJECT, 0,
+                     reinterpret_cast<LPARAM>(new std::wstring(openProjectPath)));
+    } else if (args.find(L"--enter=pin") != std::wstring::npos) {
         PostMessageW(app.hostHwnd, yg::WM_PIN_CLIPBOARD, 0, 0);
     } else if (app.autoQuit || args.find(L"--enter=capture") != std::wstring::npos) {
         PostMessageW(app.hostHwnd, yg::WM_START_CAPTURE, 0, 0);

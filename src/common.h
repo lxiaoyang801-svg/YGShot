@@ -49,6 +49,7 @@ enum : UINT {
     WM_CAPTURE_CLOSED  = WM_APP + 103,
     WM_HISTORY_REFRESH = WM_APP + 104,
     WM_ASYNC_NOTIFY    = WM_APP + 105,
+    WM_OPEN_PROJECT    = WM_APP + 106,
 };
 
 // 全局热键 ID

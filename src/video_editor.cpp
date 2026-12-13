@@ -3,6 +3,8 @@
 #include "gif_encoder.h"
 #include "lang.h"
 #include "mp4_remux.h"
+#include "mp4_segment_writer.h"
+#include "export_project.h"
 
 #include <mfapi.h>
 #include <mfidl.h>
@@ -15,9 +17,11 @@
 #include <propvarutil.h>
 #include <shlobj.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <random>
 
 namespace yg {
 
@@ -597,6 +601,7 @@ struct ExportDonePayload {
     bool copied = false;
     std::wstring dstPath;
     std::wstring error;
+    int segments = 1;
 };
 
 } // namespace
@@ -773,6 +778,55 @@ bool VideoEditorWindow::open(HINSTANCE hInst, HWND ownerMsgHwnd, RecordedSession
         showToast(tr(StrId::EditorCamStreamFailed), 5000);
         if (cb_.onNotify) cb_.onNotify(kAppName, tr(StrId::EditorCamStreamFailed));
     }
+    return true;
+}
+
+bool VideoEditorWindow::openProject(const std::wstring& projectPath, HINSTANCE hInst, HWND ownerMsgHwnd,
+                                   const AppSettings& settings, VideoEditorCallbacks cb) {
+    // 已有未导出的剪辑器时拒绝替换，避免丢失用户当前正在剪的内容
+    if (isOpen() && !hasExported_ && (!undoStack_.empty() || !redoStack_.empty())) return false;
+    ExportProjectSpec spec;
+    if (!readExportProject(projectPath, spec)) return false;
+    if (spec.proj.sourceMp4Path.empty() ||
+        GetFileAttributesW(spec.proj.sourceMp4Path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+
+    AppSettings s = settings;
+    s.recResolution = spec.recResolution;
+    s.gifFps = spec.gifFps;
+    s.gifResolution = spec.gifResolution;
+
+    RecordedSessionResult rec{};
+    rec.ok = true;
+    rec.tempMp4Path = spec.proj.sourceMp4Path;
+    rec.tempCamMp4Path = spec.proj.camMp4Path;
+    rec.width = spec.proj.sourceWidth;
+    rec.height = spec.proj.sourceHeight;
+    rec.fps = spec.proj.sourceFps;
+    rec.durationMs = spec.proj.sourceDurationMs;
+    rec.exportAsGif = spec.proj.exportAsGif;
+    rec.cursorSamples = spec.proj.cursorSamples;
+    rec.keyEvents = spec.proj.keyEvents;
+    if (!open(hInst, ownerMsgHwnd, std::move(rec), s, std::move(cb))) return false;
+
+    // open() 已按录制侧默认参数初始化 proj_，这里把项目里保存的剪辑态覆盖回去
+    EditSnapshot snap = captureSnapshot();
+    snap.trimStartMs = spec.proj.trimStartMs;
+    snap.trimEndMs = spec.proj.trimEndMs;
+    snap.cutRanges = spec.proj.cutRanges;
+    snap.crop = spec.proj.crop;
+    snap.zooms = spec.proj.zooms;
+    snap.speeds = spec.proj.speeds;
+    snap.showClickRipples = spec.proj.showClickRipples;
+    snap.showKeyOsd = spec.proj.showKeyOsd;
+    snap.camOverlay = spec.proj.camOverlay;
+    applySnapshot(snap, false);   // 打开项目只还原剪辑态，不把项目偏好写回全局 settings.ini
+    proj_.zoomEasing = spec.proj.zoomEasing;
+    proj_.zoomSmoothConnect = spec.proj.zoomSmoothConnect;
+    proj_.zoomFollowSmooth = spec.proj.zoomFollowSmooth;
+    proj_.zoomMotionBlur = spec.proj.zoomMotionBlur;
+    // 项目源片是用户保留的稳定副本，关闭时绝不删除
+    proj_.deleteSourceOnClose = false;
+    proj_.deleteCamOnClose = false;
     return true;
 }
 
@@ -1256,7 +1310,6 @@ void VideoEditorWindow::persistZoomPrefs() {
     settings_.zoomSmoothConnect = proj_.zoomSmoothConnect;
     settings_.zoomFollowSmooth = std::clamp(static_cast<int>(std::lround(proj_.zoomFollowSmooth * 100.0f)), 0, 100);
     settings_.zoomMotionBlur = std::clamp(static_cast<int>(std::lround(proj_.zoomMotionBlur * 100.0f)), 0, 100);
-    saveAppSettings(settings_);
 }
 
 void VideoEditorWindow::persistOverlayPrefs() {
@@ -1266,7 +1319,6 @@ void VideoEditorWindow::persistOverlayPrefs() {
     settings_.recCamPos = std::clamp(proj_.camOverlay.position, 0, 7);
     settings_.recCamSizePct = std::clamp(static_cast<int>(std::lround(proj_.camOverlay.sizeRatio * 100.0f)), 12, 36);
     settings_.recCamAutoAvoid = proj_.camOverlay.autoShrinkOnZoom;
-    saveAppSettings(settings_);
 }
 
 VideoEditorWindow::EditSnapshot VideoEditorWindow::captureSnapshot() const {
@@ -1307,7 +1359,7 @@ bool VideoEditorWindow::snapshotsEqual(const EditSnapshot& a, const EditSnapshot
     return true;
 }
 
-void VideoEditorWindow::applySnapshot(const EditSnapshot& s) {
+void VideoEditorWindow::applySnapshot(const EditSnapshot& s, bool persist) {
     proj_.trimStartMs = s.trimStartMs;
     proj_.trimEndMs = s.trimEndMs;
     proj_.cutRanges = s.cutRanges;
@@ -1321,7 +1373,7 @@ void VideoEditorWindow::applySnapshot(const EditSnapshot& s) {
     selIdx_ = -1;
     zoomPopoverOpen_ = false;
     rebuildTimeline();
-    persistOverlayPrefs();
+    if (persist) persistOverlayPrefs();
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -1577,6 +1629,7 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
         payload->error = msg;
         payload->copied = copyToClipboard;
         exporting_.store(false);
+        if (!hwnd_ && headlessSink_) headlessSink_(payload->ok, payload->cancelled, payload->error, payload->segments);
         if (!hwnd_ || !PostMessageW(hwnd_, WM_EDITOR_EXPORT_DONE, 0, reinterpret_cast<LPARAM>(payload))) delete payload;
         return;
     }
@@ -1588,6 +1641,7 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
             exportPct_.store(100);
             payload->copied = copyToClipboard;
             exporting_.store(false);
+            if (!hwnd_ && headlessSink_) headlessSink_(payload->ok, payload->cancelled, payload->error, payload->segments);
             if (!hwnd_ || !PostMessageW(hwnd_, WM_EDITOR_EXPORT_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
                 delete payload;
             }
@@ -1598,6 +1652,7 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
         payload->error = msg;
         payload->copied = copyToClipboard;
         exporting_.store(false);
+        if (!hwnd_ && headlessSink_) headlessSink_(payload->ok, payload->cancelled, payload->error, payload->segments);
         if (!hwnd_ || !PostMessageW(hwnd_, WM_EDITOR_EXPORT_DONE, 0, reinterpret_cast<LPARAM>(payload))) delete payload;
         return;
     }
@@ -1630,7 +1685,7 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
         outW = std::max(64, outW & ~1);
         outH = std::max(64, outH & ~1);
 
-        const int outFps = asGif ? std::clamp(settingsSnap.gifFps, 10, 20) : std::clamp(snap.sourceFps, 24, 60);
+        const int outFps = asGif ? std::clamp(settingsSnap.gifFps, 10, 20) : std::clamp(snap.sourceFps, 24, 120);
         const int totalFrames = std::max(1, static_cast<int>((totalOutMs * outFps) / 1000LL));
 
         const std::wstring partPath = [&]() {
@@ -1665,6 +1720,7 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                 }
                 payload->copied = copyToClipboard;
                 exporting_.store(false);
+                if (!hwnd_ && headlessSink_) headlessSink_(payload->ok, payload->cancelled, payload->error, payload->segments);
                 if (!hwnd_ || !PostMessageW(hwnd_, WM_EDITOR_EXPORT_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
                     delete payload;
                 }
@@ -1676,6 +1732,7 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                 payload->cancelled = true;
                 payload->copied = copyToClipboard;
                 exporting_.store(false);
+                if (!hwnd_ && headlessSink_) headlessSink_(payload->ok, payload->cancelled, payload->error, payload->segments);
                 if (!hwnd_ || !PostMessageW(hwnd_, WM_EDITOR_EXPORT_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
                     delete payload;
                 }
@@ -1859,114 +1916,62 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                 const bool hasAnyAudio = audioReader.open(snap.sourceMp4Path);
                 const int64_t totalOutAudioFrames = (totalOutMs * kExportAudioRate) / 1000LL;
 
-                // 三级安全编码器构造：优先硬编+低延迟提速档 -> 自动回退软编+低延迟 -> 最纯净标准软编，确保老旧机器/精简驱动 100% 不失败
-                auto buildWriter = [&](bool hw, bool fastTuning, ComPtr<IMFSinkWriter>& w, DWORD& vs, DWORD& as) -> bool {
-                    w.Reset(); vs = as = static_cast<DWORD>(-1);
-                    ComPtr<IMFAttributes> wa;
-                    MFCreateAttributes(wa.GetAddressOf(), 3);
-                    if (wa) {
-                        wa->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hw ? TRUE : FALSE);
-                        if (fastTuning) {
-                            wa->SetUINT32(MF_LOW_LATENCY, TRUE);
-                        }
-                        // 离线导出必须关闭 SinkWriter 默认节流（默认会把 WriteSample 限速到实时节奏，
-                        // 导致"导出多久的视频就要等多久"）。仅导出路径设置，录制路径保持默认实时节流。
-                        wa->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+                const LONGLONG fDur = 10000000LL / outFps;
+                const size_t nv12Bytes = static_cast<size_t>(outW) * static_cast<size_t>(outH) * 3 / 2;
+                const DWORD fBytes = static_cast<DWORD>(nv12Bytes);
+                const double baseMbps = (static_cast<double>(outW) * outH * outFps) / (1920.0 * 1080.0 * 30.0) * 10.0;
+                const UINT32 bitrate = static_cast<UINT32>(std::clamp(baseMbps * (0.25 + 0.0095 * settingsSnap.recQuality) * 1000000.0, 800000.0, 28000000.0));
+                const bool willWriteAudio = (hasAnyAudio && totalOutAudioFrames > 0);
+                const int videoMaxPct = willWriteAudio ? 90 : 98;
+
+                // 分段续写：段0 就是 partPath，正常路径零额外文件、零额外开销。仅当运行期
+                // WriteSample 失败才产生后续段（最稳软编），最后用压缩域拼接合成成品，前段一帧不重编码。
+                const size_t partDot = dstPath.find_last_of(L'.');
+                const std::wstring partExt = (partDot != std::wstring::npos) ? dstPath.substr(partDot) : L".mp4";
+                const std::wstring partStem = (partDot != std::wstring::npos) ? dstPath.substr(0, partDot) : dstPath;
+                auto segPath = [&](int idx) -> std::wstring {
+                    return idx == 0 ? partPath : (partStem + L".ygpart.seg" + std::to_wstring(idx) + partExt);
+                };
+                const std::wstring joinedPath = partStem + L".ygpart.joined" + partExt;
+                std::vector<std::wstring> segFiles;
+                Mp4SegmentWriter segWriter;
+
+                // 三档构造降级链（与 Mp4SegmentWriter 的档位一一对应）：硬编快档 -> 软编快档 -> 最纯净软编。
+                auto openSegment = [&](int idx, EncoderTier tier) -> bool {
+                    const std::wstring p = segPath(idx);
+                    DeleteFileW(p.c_str());
+                    SegmentConfig c;
+                    c.path = p;
+                    c.width = outW;
+                    c.height = outH;
+                    c.fps = outFps;
+                    c.bitrate = bitrate;
+                    c.withAudio = willWriteAudio && idx == 0;
+                    c.audioRate = kExportAudioRate;
+                    c.audioCh = kExportAudioCh;
+                    c.audioBytesPerSec = 24000;
+                    if (!segWriter.open(tier, c)) {
+                        DeleteFileW(p.c_str());
+                        return false;
                     }
-                    if (FAILED(MFCreateSinkWriterFromURL(partPath.c_str(), nullptr, wa.Get(), w.GetAddressOf())) || !w) return false;
-
-                    const double baseMbps = (static_cast<double>(outW) * outH * outFps) / (1920.0 * 1080.0 * 30.0) * 10.0;
-                    const UINT32 bitrate = static_cast<UINT32>(std::clamp(baseMbps * (0.25 + 0.0095 * settingsSnap.recQuality) * 1000000.0, 800000.0, 28000000.0));
-
-                    ComPtr<IMFMediaType> ov, iv;
-                    MFCreateMediaType(ov.GetAddressOf());
-                    ov->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                    ov->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-                    ov->SetUINT32(MF_MT_AVG_BITRATE, bitrate);
-                    ov->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-                    MFSetAttributeSize(ov.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(outW), static_cast<UINT32>(outH));
-                    MFSetAttributeRatio(ov.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(outFps), 1);
-                    MFSetAttributeRatio(ov.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-                    if (FAILED(w->AddStream(ov.Get(), &vs))) return false;
-
-                    MFCreateMediaType(iv.GetAddressOf());
-                    iv->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                    iv->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-                    iv->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-                    iv->SetUINT32(MF_MT_DEFAULT_STRIDE, static_cast<UINT32>(outW));
-                    MFSetAttributeSize(iv.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(outW), static_cast<UINT32>(outH));
-                    MFSetAttributeRatio(iv.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(outFps), 1);
-                    MFSetAttributeRatio(iv.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-                    if (FAILED(w->SetInputMediaType(vs, iv.Get(), nullptr))) return false;
-
-                    if (hasAnyAudio) {
-                        ComPtr<IMFMediaType> oa, ia;
-                        MFCreateMediaType(oa.GetAddressOf());
-                        oa->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-                        oa->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-                        oa->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-                        oa->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kExportAudioRate);
-                        oa->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kExportAudioCh);
-                        oa->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000);
-                        if (SUCCEEDED(w->AddStream(oa.Get(), &as))) {
-                            MFCreateMediaType(ia.GetAddressOf());
-                            ia->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-                            ia->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-                            ia->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-                            ia->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kExportAudioRate);
-                            ia->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kExportAudioCh);
-                            ia->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, kExportAudioCh * 2);
-                            ia->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kExportAudioRate * kExportAudioCh * 2);
-                            if (FAILED(w->SetInputMediaType(as, ia.Get(), nullptr))) as = static_cast<DWORD>(-1);
-                        }
-                    }
-                    if (FAILED(w->BeginWriting())) return false;
                     return true;
                 };
 
-                ComPtr<IMFSinkWriter> writer;
-                DWORD vs = static_cast<DWORD>(-1), as = static_cast<DWORD>(-1);
-                bool wOk = false;
-                if (settingsSnap.recEncoder == 0) {
-                    wOk = buildWriter(true, true, writer, vs, as);
-                    if (!wOk) {
-                        writer.Reset();
-                        DeleteFileW(partPath.c_str());
-                        wOk = buildWriter(false, true, writer, vs, as);
-                    }
-                } else {
-                    wOk = buildWriter(false, true, writer, vs, as);
-                }
-                if (!wOk) {
-                    writer.Reset();
-                    DeleteFileW(partPath.c_str());
-                    wOk = buildWriter(false, false, writer, vs, as);
-                }
+                bool opened = openSegment(0, settingsSnap.recEncoder == 0
+                    ? EncoderTier::HardwareFast : EncoderTier::SoftwareFast);
+                if (!opened) opened = openSegment(0, EncoderTier::SoftwareFast);
+                if (!opened) opened = openSegment(0, EncoderTier::SoftwarePlain);
 
-                if (!wOk) {
+                if (exportInjectFailFrame() >= 0) segWriter.injectHardFailureAt(exportInjectFailFrame());
+
+                if (!opened) {
                     payload->error = tr(StrId::EditorErrMp4Create);
                 } else {
-                    const LONGLONG fDur = 10000000LL / outFps;
-                    const size_t nv12Bytes = static_cast<size_t>(outW) * static_cast<size_t>(outH) * 3 / 2;
-                    const DWORD fBytes = static_cast<DWORD>(nv12Bytes);
-                    const bool willWriteAudio = (hasAnyAudio && as != static_cast<DWORD>(-1) && totalOutAudioFrames > 0);
-                    const int videoMaxPct = willWriteAudio ? 90 : 98;
 
-                    auto writeOneNv12Sample = [&](const uint8_t* nv12Data, LONGLONG ts, int frameIdx) -> bool {
-                        ComPtr<IMFMediaBuffer> mb;
-                        if (FAILED(MFCreateMemoryBuffer(fBytes, mb.GetAddressOf())) || !mb) return false;
-                        BYTE* dst = nullptr;
-                        if (FAILED(mb->Lock(&dst, nullptr, nullptr)) || !dst) return false;
-                        std::memcpy(dst, nv12Data, fBytes);
-                        mb->Unlock();
-                        mb->SetCurrentLength(fBytes);
-                        ComPtr<IMFSample> smp;
-                        if (FAILED(MFCreateSample(smp.GetAddressOf())) || !smp) return false;
-                        smp->AddBuffer(mb.Get());
-                        smp->SetSampleTime(ts);
-                        smp->SetSampleDuration(fDur);
-                        if (FAILED(writer->WriteSample(vs, smp.Get()))) return false;
-
+                    // 写帧统一走段 writer：内含 WriteSample 重试 + Flush + 失败帧留存。
+                    // 进度按全局帧号推进，切段续写时不跳回 0。
+                    auto writeFrame = [&](const uint8_t* nv12Data, LONGLONG ts, int frameIdx) -> bool {
+                        if (!segWriter.writeVideo(nv12Data, fBytes, ts, fDur, frameIdx)) return false;
                         int pct = ((frameIdx + 1) * videoMaxPct) / totalFrames;
                         if (pct != exportPct_.load()) {
                             exportPct_.store(pct);
@@ -1975,372 +1980,484 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                         return true;
                     };
 
-                    // 有界 3 帧预分配环形双线程解编流水线：
-                    // 生产者（解码+GPU/直通+SSE2 NV12）与消费者（H.264 编码+写盘）并行重叠；
-                    // 内存严格受限于 3 帧固定槽（1080p 仅 ~9MB / 4K ~36MB），杜绝低配机 OOM 与堆抖动。
-                    constexpr int kPipeSlots = 3;
-                    struct EncodeSlot {
-                        std::vector<uint8_t> nv12;
-                        LONGLONG sampleTime = 0;
+
+                    // 可重入的视频帧流水线：一次调用写完一段（segStartFrame..totalFrames）。
+                    // 失败时返回失败帧及其后残留帧，供下一段从该帧续写，前段一帧都不重编码。
+                    struct PendingFrame {
                         int frameIdx = 0;
+                        std::vector<uint8_t> nv12;
                     };
-                    EncodeSlot slots[kPipeSlots];
-                    for (int i = 0; i < kPipeSlots; ++i) slots[i].nv12.resize(nv12Bytes);
+                    struct RangeResult {
+                        bool ok = false;
+                        int failFrame = -1;
+                        std::vector<PendingFrame> pending;
+                    };
+                    auto runVideoRange = [&](int segStartFrame, const std::vector<PendingFrame>& inPending) -> RangeResult {
+                        RangeResult res;
+                        // 有界 3 帧预分配环形双线程解编流水线：
+                        // 生产者（解码+GPU/直通+SSE2 NV12）与消费者（H.264 编码+写盘）并行重叠；
+                        // 内存严格受限于 3 帧固定槽（1080p 仅 ~9MB / 4K ~36MB），杜绝低配机 OOM 与堆抖动。
+                        constexpr int kPipeSlots = 3;
+                        struct EncodeSlot {
+                            std::vector<uint8_t> nv12;
+                            LONGLONG sampleTime = 0;
+                            int frameIdx = 0;
+                        };
+                        EncodeSlot slots[kPipeSlots];
+                        for (int i = 0; i < kPipeSlots; ++i) slots[i].nv12.resize(nv12Bytes);
 
-                    std::mutex pipeMtx;
-                    std::condition_variable cvNotFull, cvNotEmpty;
-                    int pipeHead = 0, pipeTail = 0, pipeCount = 0;
-                    bool prodDone = false;
-                    bool pipeError = false;
+                        std::mutex pipeMtx;
+                        std::condition_variable cvNotFull, cvNotEmpty;
+                        int pipeHead = 0, pipeTail = 0, pipeCount = 0;
 
-                    const bool useAsyncEncode = (totalFrames >= 12);
-                    std::thread encThread;
-                    if (useAsyncEncode) {
-                        encThread = std::thread([&]() {
-                            HRESULT tCoHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-                            for (;;) {
-                                int slotIdx = -1;
-                                LONGLONG ts = 0;
-                                int fIdx = 0;
-                                {
-                                    std::unique_lock<std::mutex> lk(pipeMtx);
-                                    cvNotEmpty.wait_for(lk, std::chrono::milliseconds(40), [&]() {
-                                        return pipeCount > 0 || prodDone || exportCancel_.load();
-                                    });
-                                    if (exportCancel_.load()) break;
-                                    if (pipeCount == 0) {
-                                        if (prodDone) break;
-                                        continue;
-                                    }
-                                    slotIdx = pipeHead;
-                                    ts = slots[slotIdx].sampleTime;
-                                    fIdx = slots[slotIdx].frameIdx;
-                                }
+                        // 失败帧及其后残留帧已在内存（最多 3 帧），优先喂给新段，绝不重新解码
+                        for (size_t i = 0; i < inPending.size() && pipeCount < kPipeSlots; ++i) {
+                            std::memcpy(slots[pipeTail].nv12.data(), inPending[i].nv12.data(), nv12Bytes);
+                            slots[pipeTail].frameIdx = inPending[i].frameIdx;
+                            slots[pipeTail].sampleTime = static_cast<LONGLONG>(inPending[i].frameIdx - segStartFrame) * fDur;
+                            pipeTail = (pipeTail + 1) % kPipeSlots;
+                            ++pipeCount;
+                        }
+                        const int nextProduceFrame = segStartFrame + static_cast<int>(inPending.size());
+                        bool prodDone = false;
+                        bool pipeError = false;
 
-                                if (!writeOneNv12Sample(slots[slotIdx].nv12.data(), ts, fIdx)) {
-                                    std::lock_guard<std::mutex> lk(pipeMtx);
-                                    pipeError = true;
-                                    cvNotFull.notify_all();
-                                    break;
-                                }
-
-                                {
-                                    std::lock_guard<std::mutex> lk(pipeMtx);
-                                    pipeHead = (pipeHead + 1) % kPipeSlots;
-                                    --pipeCount;
-                                    cvNotFull.notify_one();
-                                }
-                            }
-                            {
-                                std::lock_guard<std::mutex> lk(pipeMtx);
-                                cvNotFull.notify_all();
-                            }
-                            if (SUCCEEDED(tCoHr)) CoUninitialize();
-                        });
-                    }
-
-                    uint64_t lastNv12SrcId = 0, lastNv12CamId = 0;
-                    CameraViewRect lastNv12Cam{};
-                    bool lastNv12Valid = false;
-                    int prevSlotIdx = -1;
-
-                    for (int f = 0; f < totalFrames && !exportCancel_.load(); ++f) {
-                        int targetSlot = 0;
+                        const bool useAsyncEncode = (totalFrames >= 12);
+                        std::thread encThread;
                         if (useAsyncEncode) {
-                            std::unique_lock<std::mutex> lk(pipeMtx);
-                            cvNotFull.wait_for(lk, std::chrono::milliseconds(40), [&]() {
-                                return pipeCount < kPipeSlots || pipeError || exportCancel_.load();
+                            encThread = std::thread([&]() {
+                                HRESULT tCoHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                                for (;;) {
+                                    int slotIdx = -1;
+                                    LONGLONG ts = 0;
+                                    int fIdx = 0;
+                                    {
+                                        std::unique_lock<std::mutex> lk(pipeMtx);
+                                        cvNotEmpty.wait_for(lk, std::chrono::milliseconds(40), [&]() {
+                                            return pipeCount > 0 || prodDone || exportCancel_.load();
+                                        });
+                                        if (exportCancel_.load()) break;
+                                        if (pipeCount == 0) {
+                                            if (prodDone) break;
+                                            continue;
+                                        }
+                                        slotIdx = pipeHead;
+                                        ts = slots[slotIdx].sampleTime;
+                                        fIdx = slots[slotIdx].frameIdx;
+                                    }
+
+                                    if (!writeFrame(slots[slotIdx].nv12.data(), ts, fIdx)) {
+                                        std::lock_guard<std::mutex> lk(pipeMtx);
+                                        pipeError = true;
+                                        cvNotFull.notify_all();
+                                        break;
+                                    }
+
+                                    {
+                                        std::lock_guard<std::mutex> lk(pipeMtx);
+                                        pipeHead = (pipeHead + 1) % kPipeSlots;
+                                        --pipeCount;
+                                        cvNotFull.notify_one();
+                                    }
+                                }
+                                {
+                                    std::lock_guard<std::mutex> lk(pipeMtx);
+                                    cvNotFull.notify_all();
+                                }
+                                if (SUCCEEDED(tCoHr)) CoUninitialize();
                             });
-                            while (pipeCount >= kPipeSlots && !pipeError && !exportCancel_.load()) {
+                        }
+
+                        uint64_t lastNv12SrcId = 0, lastNv12CamId = 0;
+                        CameraViewRect lastNv12Cam{};
+                        bool lastNv12Valid = false;
+                        int prevSlotIdx = -1;
+
+                        for (int f = nextProduceFrame; f < totalFrames && !exportCancel_.load(); ++f) {
+                            int targetSlot = 0;
+                            if (useAsyncEncode) {
+                                std::unique_lock<std::mutex> lk(pipeMtx);
                                 cvNotFull.wait_for(lk, std::chrono::milliseconds(40), [&]() {
                                     return pipeCount < kPipeSlots || pipeError || exportCancel_.load();
                                 });
+                                while (pipeCount >= kPipeSlots && !pipeError && !exportCancel_.load()) {
+                                    cvNotFull.wait_for(lk, std::chrono::milliseconds(40), [&]() {
+                                        return pipeCount < kPipeSlots || pipeError || exportCancel_.load();
+                                    });
+                                }
+                                if (pipeError || exportCancel_.load()) break;
+                                targetSlot = pipeTail;
                             }
-                            if (pipeError || exportCancel_.load()) break;
-                            targetSlot = pipeTail;
-                        }
 
-                        int64_t outMs = (static_cast<int64_t>(f) * 1000LL) / outFps;
-                        int64_t srcMs = snap.trimStartMs;
-                        mapOutputMsToSourceMs(segs, outMs, srcMs);
+                            int64_t outMs = (static_cast<int64_t>(f) * 1000LL) / outFps;
+                            int64_t srcMs = snap.trimStartMs;
+                            mapOutputMsToSourceMs(segs, outMs, srcMs);
 
-                        // 零代价静止帧快速判定：先取源帧与摄像头帧 ID，若与上一帧完全静止且无运镜/动态叠加变化，连 GPU 合成与 SSE2 NV12 都直接跳过！
-                        uint64_t peekSrcId = 0, peekCamId = 0;
-                        const uint8_t* peekNv12 = nullptr;
-                        const uint8_t* peekSrc = nullptr;
-                        if (useNv12Input) {
-                            peekNv12 = reader.readFrameSequentialNv12(srcMs, &peekSrcId);
-                            if (!peekNv12) {
-                                // NV12 布局中途失效（如码流参数变化）：切回 BGRA 路径续跑，输出格式仍是 NV12，无接缝
-                                useNv12Input = false;
-                                if (!reader.open(snap.sourceMp4Path, true)) {
+                            // 零代价静止帧快速判定：先取源帧与摄像头帧 ID，若与上一帧完全静止且无运镜/动态叠加变化，连 GPU 合成与 SSE2 NV12 都直接跳过！
+                            uint64_t peekSrcId = 0, peekCamId = 0;
+                            const uint8_t* peekNv12 = nullptr;
+                            const uint8_t* peekSrc = nullptr;
+                            if (useNv12Input) {
+                                peekNv12 = reader.readFrameSequentialNv12(srcMs, &peekSrcId);
+                                if (!peekNv12) {
+                                    // NV12 布局中途失效（如码流参数变化）：切回 BGRA 路径续跑，输出格式仍是 NV12，无接缝
+                                    useNv12Input = false;
+                                    if (!reader.open(snap.sourceMp4Path, true)) {
+                                        pipeError = true;
+                                        break;
+                                    }
+                                    peekSrc = reader.readFrameSequential(srcMs, &peekSrcId);
+                                }
+                            } else {
+                                peekSrc = reader.readFrameSequential(srcMs, &peekSrcId);
+                            }
+                            if (!peekSrc && !peekNv12) peekSrc = fallbackBlack.data();
+                            if (hasCamOverlay) {
+                                (void)camReader.readFrameSequential(srcMs, &peekCamId);
+                            }
+                            const CameraViewRect curCam = evaluateCameraAtSourceMs(snap, srcMs);
+                            const bool curDynOverlay = hasActiveDynamicOverlayAt(srcMs);
+
+                            bool reusedPrevNv12 = false;
+                            if (lastNv12Valid && prevSlotIdx >= 0 && prevSlotIdx != targetSlot &&
+                                peekSrcId != 0 && peekSrcId == lastNv12SrcId &&
+                                (!hasCamOverlay || (peekCamId != 0 && peekCamId == lastNv12CamId)) &&
+                                !curDynOverlay &&
+                                isSameCamView(curCam, lastNv12Cam)) {
+                                bool prevHasTrail = false;
+                                if (!snap.zooms.empty()) {
+                                    const CameraViewRect pCam = evaluateCameraAtSourceMs(snap, std::max<int64_t>(0, srcMs - 20));
+                                    if (!isSameCamView(curCam, pCam)) {
+                                        prevHasTrail = true;
+                                    }
+                                }
+                                if (!prevHasTrail) {
+                                    // prevSlotIdx != targetSlot 且消费者只读不写 prevSlotIdx，100% 无数据竞争
+                                    std::memcpy(slots[targetSlot].nv12.data(), slots[prevSlotIdx].nv12.data(), nv12Bytes);
+                                    reusedPrevNv12 = true;
+                                }
+                            }
+
+                            if (!reusedPrevNv12) {
+                                if (peekNv12) {
+                                    // NV12 直通：解码器原生输出直接进编码槽，零色彩转换
+                                    std::memcpy(slots[targetSlot].nv12.data(), peekNv12, nv12Bytes);
+                                    lastNv12SrcId = peekSrcId;
+                                    lastNv12CamId = 0;
+                                    lastNv12Cam = CameraViewRect::full();
+                                    lastNv12Valid = true;
+                                } else {
+                                    const ProducedFrameMeta fm = produceExportFrame(srcMs);
+                                    convertBgraTopDownToNv12(fm.bgra, outW, outH, slots[targetSlot].nv12.data());
+                                    lastNv12SrcId = fm.srcId;
+                                    lastNv12CamId = fm.camId;
+                                    lastNv12Cam = fm.cam;
+                                    lastNv12Valid = (!fm.hasDynamicOverlay && !fm.hasMotionTrail);
+                                }
+                            }
+
+                            slots[targetSlot].sampleTime = static_cast<LONGLONG>(f - segStartFrame) * fDur;
+                            slots[targetSlot].frameIdx = f;
+                            prevSlotIdx = targetSlot;
+
+                            if (useAsyncEncode) {
+                                std::lock_guard<std::mutex> lk(pipeMtx);
+                                pipeTail = (pipeTail + 1) % kPipeSlots;
+                                ++pipeCount;
+                                cvNotEmpty.notify_one();
+                            } else {
+                                if (!writeFrame(slots[targetSlot].nv12.data(), slots[targetSlot].sampleTime, f)) {
                                     pipeError = true;
                                     break;
                                 }
-                                peekSrc = reader.readFrameSequential(srcMs, &peekSrcId);
-                            }
-                        } else {
-                            peekSrc = reader.readFrameSequential(srcMs, &peekSrcId);
-                        }
-                        if (!peekSrc && !peekNv12) peekSrc = fallbackBlack.data();
-                        if (hasCamOverlay) {
-                            (void)camReader.readFrameSequential(srcMs, &peekCamId);
-                        }
-                        const CameraViewRect curCam = evaluateCameraAtSourceMs(snap, srcMs);
-                        const bool curDynOverlay = hasActiveDynamicOverlayAt(srcMs);
-
-                        bool reusedPrevNv12 = false;
-                        if (lastNv12Valid && prevSlotIdx >= 0 && prevSlotIdx != targetSlot &&
-                            peekSrcId != 0 && peekSrcId == lastNv12SrcId &&
-                            (!hasCamOverlay || (peekCamId != 0 && peekCamId == lastNv12CamId)) &&
-                            !curDynOverlay &&
-                            isSameCamView(curCam, lastNv12Cam)) {
-                            bool prevHasTrail = false;
-                            if (!snap.zooms.empty()) {
-                                const CameraViewRect pCam = evaluateCameraAtSourceMs(snap, std::max<int64_t>(0, srcMs - 20));
-                                if (!isSameCamView(curCam, pCam)) {
-                                    prevHasTrail = true;
-                                }
-                            }
-                            if (!prevHasTrail) {
-                                // prevSlotIdx != targetSlot 且消费者只读不写 prevSlotIdx，100% 无数据竞争
-                                std::memcpy(slots[targetSlot].nv12.data(), slots[prevSlotIdx].nv12.data(), nv12Bytes);
-                                reusedPrevNv12 = true;
                             }
                         }
-
-                        if (!reusedPrevNv12) {
-                            if (peekNv12) {
-                                // NV12 直通：解码器原生输出直接进编码槽，零色彩转换
-                                std::memcpy(slots[targetSlot].nv12.data(), peekNv12, nv12Bytes);
-                                lastNv12SrcId = peekSrcId;
-                                lastNv12CamId = 0;
-                                lastNv12Cam = CameraViewRect::full();
-                                lastNv12Valid = true;
-                            } else {
-                                const ProducedFrameMeta fm = produceExportFrame(srcMs);
-                                convertBgraTopDownToNv12(fm.bgra, outW, outH, slots[targetSlot].nv12.data());
-                                lastNv12SrcId = fm.srcId;
-                                lastNv12CamId = fm.camId;
-                                lastNv12Cam = fm.cam;
-                                lastNv12Valid = (!fm.hasDynamicOverlay && !fm.hasMotionTrail);
-                            }
-                        }
-
-                        slots[targetSlot].sampleTime = static_cast<LONGLONG>(f) * fDur;
-                        slots[targetSlot].frameIdx = f;
-                        prevSlotIdx = targetSlot;
 
                         if (useAsyncEncode) {
-                            std::lock_guard<std::mutex> lk(pipeMtx);
-                            pipeTail = (pipeTail + 1) % kPipeSlots;
-                            ++pipeCount;
-                            cvNotEmpty.notify_one();
-                        } else {
-                            if (!writeOneNv12Sample(slots[targetSlot].nv12.data(), slots[targetSlot].sampleTime, f)) {
-                                pipeError = true;
-                                break;
+                            {
+                                std::lock_guard<std::mutex> lk(pipeMtx);
+                                prodDone = true;
+                                cvNotEmpty.notify_all();
                             }
+                            if (encThread.joinable()) encThread.join();
                         }
-                    }
 
-                    if (useAsyncEncode) {
-                        {
-                            std::lock_guard<std::mutex> lk(pipeMtx);
-                            prodDone = true;
-                            cvNotEmpty.notify_all();
+                        if (!pipeError && !exportCancel_.load()) {
+                            res.ok = true;
+                            return res;
                         }
-                        if (encThread.joinable()) encThread.join();
+                        // 失败帧由段 writer 记下；环形槽里尚未消费的帧原样交给下一段
+                        res.failFrame = segWriter.failedFrame();
+                        if (res.failFrame >= 0) {
+                            for (int i = 0; i < pipeCount; ++i) {
+                                const int idx = (pipeHead + i) % kPipeSlots;
+                                if (slots[idx].frameIdx >= res.failFrame) {
+                                    res.pending.push_back({ slots[idx].frameIdx, slots[idx].nv12 });
+                                }
+                            }
+                            std::sort(res.pending.begin(), res.pending.end(),
+                                      [](const PendingFrame& a, const PendingFrame& b) {
+                                          return a.frameIdx < b.frameIdx;
+                                      });
+                        }
+                        return res;
+                    };
+
+                    // 运行期降级控制器：正常路径只有段0（零额外开销）；WriteSample 失败才切最稳软编续段。
+                    constexpr int kMaxSegments = 8;
+                    std::vector<PendingFrame> pending;
+                    int segStartFrame = 0;
+                    int lastFailFrame = -1;
+                    int sameFailCount = 0;
+                    bool videoOk = false;
+                    bool stalled = false;
+                    bool finalizeFailed = false;
+                    bool openFailed = false;
+
+                    for (int segIdx = 0; segIdx < kMaxSegments && !exportCancel_.load(); ++segIdx) {
+                        segFiles.push_back(segPath(segIdx));
+                        RangeResult r = runVideoRange(segStartFrame, pending);
+                        if (r.ok) { videoOk = true; break; }
+                        if (exportCancel_.load()) break;
+                        // 收尾失败段：前 f-1 帧的编码成果完整落盘，绝不丢弃重来
+                        const FinalizeStatus fs = segWriter.finalize();
+                        if (fs == FinalizeStatus::Stalled) { stalled = true; break; }
+                        if (fs != FinalizeStatus::Ok) { finalizeFailed = true; break; }
+                        pending = std::move(r.pending);
+                        if (r.failFrame < 0 || pending.empty()) { finalizeFailed = true; break; }
+                        // 同一帧反复失败说明不是间歇性拒收：立即终止，避免无效续段打转
+                        if (r.failFrame == lastFailFrame) {
+                            if (++sameFailCount >= 2) { finalizeFailed = true; break; }
+                        } else {
+                            lastFailFrame = r.failFrame;
+                            sameFailCount = 1;
+                        }
+                        segStartFrame = r.failFrame;
+                        if (segIdx + 1 >= kMaxSegments) break;
+                        if (!openSegment(segIdx + 1, EncoderTier::SoftwarePlain)) { openFailed = true; break; }
                     }
 
                     // 分块流式音频导出：逐段按最多 4 秒源音频块解码 -> 变速（若非 1.0x）-> 1024 帧喂 SinkWriter，
                     // 无 900s 硬截断、不预分配整条混音数组，无论导出 10 分钟还是 3 小时峰值音频内存恒定数 MB！
-                    if (!pipeError && !exportCancel_.load() && hasAnyAudio && as != static_cast<DWORD>(-1) && totalOutAudioFrames > 0) {
-                        constexpr size_t kWriteChunkF = 1024;
-                        constexpr size_t kStreamSrcChunkF = static_cast<size_t>(kExportAudioRate) * 4; // 每次最多处理 4 秒源音频（~1.5MB）
-                        std::vector<float> srcChunkBuf(kStreamSrcChunkF * kExportAudioCh);
-                        std::vector<int16_t> pcm16(kWriteChunkF * kExportAudioCh);
-                        int64_t outWrittenFrames = 0;
 
-                        auto writeFloatAudioFrames = [&](const float* data, size_t nFrames) -> bool {
-                            for (size_t off = 0; off < nFrames && !exportCancel_.load(); off += kWriteChunkF) {
-                                const size_t nf = std::min(kWriteChunkF, nFrames - off);
-                                if (data) {
-                                    for (size_t i = 0; i < nf * 2; ++i) {
-                                        float v = data[off * 2 + i];
-                                        pcm16[i] = static_cast<int16_t>(std::clamp(std::lround(v * 32767.0f), -32768L, 32767L));
+                    // 音频写入器：单段成品与 concat 成品共用，保证 AAC 轨一次性连续写入、段边界无接缝
+                    auto writeProjectAudio = [&](IMFSinkWriter* sink, DWORD as) -> bool {
+                        if (!sink || as == static_cast<DWORD>(-1) || !hasAnyAudio || totalOutAudioFrames <= 0) return true;
+                        bool audioError = false;
+                            constexpr size_t kWriteChunkF = 1024;
+                            constexpr size_t kStreamSrcChunkF = static_cast<size_t>(kExportAudioRate) * 4; // 每次最多处理 4 秒源音频（~1.5MB）
+                            std::vector<float> srcChunkBuf(kStreamSrcChunkF * kExportAudioCh);
+                            std::vector<int16_t> pcm16(kWriteChunkF * kExportAudioCh);
+                            int64_t outWrittenFrames = 0;
+
+                            auto writeFloatAudioFrames = [&](const float* data, size_t nFrames) -> bool {
+                                for (size_t off = 0; off < nFrames && !exportCancel_.load(); off += kWriteChunkF) {
+                                    const size_t nf = std::min(kWriteChunkF, nFrames - off);
+                                    if (data) {
+                                        for (size_t i = 0; i < nf * 2; ++i) {
+                                            float v = data[off * 2 + i];
+                                            pcm16[i] = static_cast<int16_t>(std::clamp(std::lround(v * 32767.0f), -32768L, 32767L));
+                                        }
+                                    } else {
+                                        std::memset(pcm16.data(), 0, nf * kExportAudioCh * sizeof(int16_t));
                                     }
-                                } else {
-                                    std::memset(pcm16.data(), 0, nf * kExportAudioCh * sizeof(int16_t));
+                                    const DWORD bytes = static_cast<DWORD>(nf * kExportAudioCh * sizeof(int16_t));
+                                    ComPtr<IMFMediaBuffer> ab;
+                                    if (FAILED(MFCreateMemoryBuffer(bytes, ab.GetAddressOf())) || !ab) return false;
+                                    BYTE* dst = nullptr;
+                                    if (FAILED(ab->Lock(&dst, nullptr, nullptr)) || !dst) return false;
+                                    std::memcpy(dst, pcm16.data(), bytes);
+                                    ab->Unlock();
+                                    ab->SetCurrentLength(bytes);
+                                    ComPtr<IMFSample> smp;
+                                    if (FAILED(MFCreateSample(smp.GetAddressOf())) || !smp) return false;
+                                    smp->AddBuffer(ab.Get());
+                                    smp->SetSampleTime((outWrittenFrames * 10000000LL) / kExportAudioRate);
+                                    smp->SetSampleDuration((static_cast<LONGLONG>(nf) * 10000000LL) / kExportAudioRate);
+                                    if (FAILED(sink->WriteSample(as, smp.Get()))) return false;
+                                    outWrittenFrames += static_cast<int64_t>(nf);
+
+                                    int pct = 90 + static_cast<int>((std::min(outWrittenFrames, totalOutAudioFrames) * 9) / std::max<int64_t>(1, totalOutAudioFrames));
+                                    if (pct != exportPct_.load()) {
+                                        exportPct_.store(pct);
+                                        if (hwnd_) PostMessageW(hwnd_, WM_EDITOR_EXPORT_PROG, static_cast<WPARAM>(pct), 0);
+                                    }
                                 }
-                                const DWORD bytes = static_cast<DWORD>(nf * kExportAudioCh * sizeof(int16_t));
-                                ComPtr<IMFMediaBuffer> ab;
-                                if (FAILED(MFCreateMemoryBuffer(bytes, ab.GetAddressOf())) || !ab) return false;
-                                BYTE* dst = nullptr;
-                                if (FAILED(ab->Lock(&dst, nullptr, nullptr)) || !dst) return false;
-                                std::memcpy(dst, pcm16.data(), bytes);
-                                ab->Unlock();
-                                ab->SetCurrentLength(bytes);
-                                ComPtr<IMFSample> smp;
-                                if (FAILED(MFCreateSample(smp.GetAddressOf())) || !smp) return false;
-                                smp->AddBuffer(ab.Get());
-                                smp->SetSampleTime((outWrittenFrames * 10000000LL) / kExportAudioRate);
-                                smp->SetSampleDuration((static_cast<LONGLONG>(nf) * 10000000LL) / kExportAudioRate);
-                                if (FAILED(writer->WriteSample(as, smp.Get()))) return false;
-                                outWrittenFrames += static_cast<int64_t>(nf);
+                                return true;
+                            };
 
-                                int pct = 90 + static_cast<int>((std::min(outWrittenFrames, totalOutAudioFrames) * 9) / std::max<int64_t>(1, totalOutAudioFrames));
-                                if (pct != exportPct_.load()) {
-                                    exportPct_.store(pct);
-                                    if (hwnd_) PostMessageW(hwnd_, WM_EDITOR_EXPORT_PROG, static_cast<WPARAM>(pct), 0);
+                            for (const auto& seg : segs) {
+                                if (exportCancel_.load() || audioError) break;
+                                const int64_t segSrc0 = (seg.srcStartMs * kExportAudioRate) / 1000LL;
+                                const int64_t segSrc1 = (seg.srcEndMs * kExportAudioRate) / 1000LL;
+                                if (segSrc1 <= segSrc0) continue;
+
+                                const int64_t segOut0 = (seg.outStartMs * kExportAudioRate) / 1000LL;
+                                const int64_t segOutEnd = std::min(totalOutAudioFrames, (seg.outEndMs * kExportAudioRate) / 1000LL);
+                                if (segOut0 > outWrittenFrames) {
+                                    if (!writeFloatAudioFrames(nullptr, static_cast<size_t>(segOut0 - outWrittenFrames))) {
+                                        audioError = true;
+                                        break;
+                                    }
                                 }
-                            }
-                            return true;
-                        };
 
-                        for (const auto& seg : segs) {
-                            if (exportCancel_.load() || pipeError) break;
-                            const int64_t segSrc0 = (seg.srcStartMs * kExportAudioRate) / 1000LL;
-                            const int64_t segSrc1 = (seg.srcEndMs * kExportAudioRate) / 1000LL;
-                            if (segSrc1 <= segSrc0) continue;
+                                audioReader.seekToFrame(segSrc0);
+                                int64_t remainSrcF = segSrc1 - segSrc0;
+                                bool isFirstChunkOfSeg = true;
+                                const bool isUnitySpeed = (std::fabs(seg.speed - 1.0f) < 0.01f);
 
-                            const int64_t segOut0 = (seg.outStartMs * kExportAudioRate) / 1000LL;
-                            const int64_t segOutEnd = std::min(totalOutAudioFrames, (seg.outEndMs * kExportAudioRate) / 1000LL);
-                            if (segOut0 > outWrittenFrames) {
-                                if (!writeFloatAudioFrames(nullptr, static_cast<size_t>(segOut0 - outWrittenFrames))) {
-                                    pipeError = true;
-                                    break;
-                                }
-                            }
+                                // 变速分块采用 40ms 重叠（= WSOLA 窗长）+ Hann 余弦交叉淡化，彻底消除每 4 秒块边界咔嗒瞬态，且总帧数严格守恒
+                                const size_t overlapOutTarget = isUnitySpeed ? 0u : static_cast<size_t>((kExportAudioRate * 40) / 1000); // 1920 frames (40ms)
+                                const size_t overlapSrcTarget = isUnitySpeed ? 0u : std::clamp<size_t>(
+                                    static_cast<size_t>(std::llround(static_cast<double>(overlapOutTarget) * static_cast<double>(seg.speed))),
+                                    128u, kStreamSrcChunkF / 4);
+                                std::vector<float> prevTailSrc;
+                                std::vector<float> prevTailOut;
+                                std::vector<float> stretchInputBuf;
 
-                            audioReader.seekToFrame(segSrc0);
-                            int64_t remainSrcF = segSrc1 - segSrc0;
-                            bool isFirstChunkOfSeg = true;
-                            const bool isUnitySpeed = (std::fabs(seg.speed - 1.0f) < 0.01f);
+                                while (remainSrcF > 0 && outWrittenFrames < segOutEnd && !exportCancel_.load()) {
+                                    const size_t wantSrc = static_cast<size_t>(std::min<int64_t>(remainSrcF, static_cast<int64_t>(kStreamSrcChunkF)));
+                                    const size_t gotSrc = audioReader.readFrames(srcChunkBuf.data(), wantSrc);
+                                    if (gotSrc == 0) break;
+                                    remainSrcF -= static_cast<int64_t>(gotSrc);
+                                    const bool isLastChunkOfSeg = (remainSrcF <= 0);
 
-                            // 变速分块采用 40ms 重叠（= WSOLA 窗长）+ Hann 余弦交叉淡化，彻底消除每 4 秒块边界咔嗒瞬态，且总帧数严格守恒
-                            const size_t overlapOutTarget = isUnitySpeed ? 0u : static_cast<size_t>((kExportAudioRate * 40) / 1000); // 1920 frames (40ms)
-                            const size_t overlapSrcTarget = isUnitySpeed ? 0u : std::clamp<size_t>(
-                                static_cast<size_t>(std::llround(static_cast<double>(overlapOutTarget) * static_cast<double>(seg.speed))),
-                                128u, kStreamSrcChunkF / 4);
-                            std::vector<float> prevTailSrc;
-                            std::vector<float> prevTailOut;
-                            std::vector<float> stretchInputBuf;
+                                    const float* emitPtr = srcChunkBuf.data();
+                                    float* mutPtr = srcChunkBuf.data();
+                                    size_t emitFrames = gotSrc;
+                                    std::vector<float> stretchedChunk;
+                                    if (!isUnitySpeed) {
+                                        const size_t leadSrcF = prevTailSrc.size() / 2;
+                                        const float* inPtr = srcChunkBuf.data();
+                                        size_t inTotalF = gotSrc;
+                                        if (leadSrcF > 0) {
+                                            stretchInputBuf.resize((leadSrcF + gotSrc) * 2);
+                                            std::memcpy(stretchInputBuf.data(), prevTailSrc.data(), leadSrcF * 2 * sizeof(float));
+                                            std::memcpy(stretchInputBuf.data() + leadSrcF * 2, srcChunkBuf.data(), gotSrc * 2 * sizeof(float));
+                                            inPtr = stretchInputBuf.data();
+                                            inTotalF = leadSrcF + gotSrc;
+                                        }
 
-                            while (remainSrcF > 0 && outWrittenFrames < segOutEnd && !exportCancel_.load()) {
-                                const size_t wantSrc = static_cast<size_t>(std::min<int64_t>(remainSrcF, static_cast<int64_t>(kStreamSrcChunkF)));
-                                const size_t gotSrc = audioReader.readFrames(srcChunkBuf.data(), wantSrc);
-                                if (gotSrc == 0) break;
-                                remainSrcF -= static_cast<int64_t>(gotSrc);
-                                const bool isLastChunkOfSeg = (remainSrcF <= 0);
+                                        stretchedChunk = timeStretchStereoPcm(inPtr, inTotalF, kExportAudioRate, seg.speed);
+                                        size_t totalOutF = stretchedChunk.size() / 2;
 
-                                const float* emitPtr = srcChunkBuf.data();
-                                float* mutPtr = srcChunkBuf.data();
-                                size_t emitFrames = gotSrc;
-                                std::vector<float> stretchedChunk;
-                                if (!isUnitySpeed) {
-                                    const size_t leadSrcF = prevTailSrc.size() / 2;
-                                    const float* inPtr = srcChunkBuf.data();
-                                    size_t inTotalF = gotSrc;
-                                    if (leadSrcF > 0) {
-                                        stretchInputBuf.resize((leadSrcF + gotSrc) * 2);
-                                        std::memcpy(stretchInputBuf.data(), prevTailSrc.data(), leadSrcF * 2 * sizeof(float));
-                                        std::memcpy(stretchInputBuf.data() + leadSrcF * 2, srcChunkBuf.data(), gotSrc * 2 * sizeof(float));
-                                        inPtr = stretchInputBuf.data();
-                                        inTotalF = leadSrcF + gotSrc;
+                                        // 开头与上一块扣留的 40ms 尾帧做 Hann 余弦平滑交叉淡化，消除相位重置瞬态
+                                        const size_t xfadeF = std::min(prevTailOut.size() / 2, totalOutF);
+                                        if (xfadeF > 0) {
+                                            constexpr double kPi = 3.14159265358979323846;
+                                            const double denom = static_cast<double>(std::max<size_t>(1, xfadeF));
+                                            for (size_t i = 0; i < xfadeF; ++i) {
+                                                const float w = static_cast<float>(0.5 * (1.0 - std::cos(kPi * static_cast<double>(i) / denom)));
+                                                const float iw = 1.0f - w;
+                                                stretchedChunk[i * 2 + 0] = prevTailOut[i * 2 + 0] * iw + stretchedChunk[i * 2 + 0] * w;
+                                                stretchedChunk[i * 2 + 1] = prevTailOut[i * 2 + 1] * iw + stretchedChunk[i * 2 + 1] * w;
+                                            }
+                                        }
+                                        prevTailOut.clear();
+                                        prevTailSrc.clear();
+
+                                        // 若非末块，扣留末尾 40ms 输出供下一块交叉淡化，并保存对应的源尾部重叠样本
+                                        if (!isLastChunkOfSeg && totalOutF > overlapOutTarget * 2 && gotSrc > overlapSrcTarget) {
+                                            const size_t holdOutF = overlapOutTarget;
+                                            const size_t holdSrcF = overlapSrcTarget;
+                                            prevTailOut.assign(stretchedChunk.begin() + static_cast<ptrdiff_t>((totalOutF - holdOutF) * 2),
+                                                               stretchedChunk.end());
+                                            prevTailSrc.assign(srcChunkBuf.begin() + static_cast<ptrdiff_t>((gotSrc - holdSrcF) * 2),
+                                                               srcChunkBuf.begin() + static_cast<ptrdiff_t>(gotSrc * 2));
+                                            totalOutF -= holdOutF;
+                                        }
+
+                                        emitPtr = stretchedChunk.data();
+                                        mutPtr = stretchedChunk.data();
+                                        emitFrames = totalOutF;
                                     }
 
-                                    stretchedChunk = timeStretchStereoPcm(inPtr, inTotalF, kExportAudioRate, seg.speed);
-                                    size_t totalOutF = stretchedChunk.size() / 2;
+                                    const int64_t maxAllow = std::max<int64_t>(0, segOutEnd - outWrittenFrames);
+                                    emitFrames = std::min<size_t>(emitFrames, static_cast<size_t>(maxAllow));
+                                    if (emitFrames == 0) break;
 
-                                    // 开头与上一块扣留的 40ms 尾帧做 Hann 余弦平滑交叉淡化，消除相位重置瞬态
-                                    const size_t xfadeF = std::min(prevTailOut.size() / 2, totalOutF);
-                                    if (xfadeF > 0) {
-                                        constexpr double kPi = 3.14159265358979323846;
-                                        const double denom = static_cast<double>(std::max<size_t>(1, xfadeF));
-                                        for (size_t i = 0; i < xfadeF; ++i) {
-                                            const float w = static_cast<float>(0.5 * (1.0 - std::cos(kPi * static_cast<double>(i) / denom)));
-                                            const float iw = 1.0f - w;
-                                            stretchedChunk[i * 2 + 0] = prevTailOut[i * 2 + 0] * iw + stretchedChunk[i * 2 + 0] * w;
-                                            stretchedChunk[i * 2 + 1] = prevTailOut[i * 2 + 1] * iw + stretchedChunk[i * 2 + 1] * w;
+                                    // 切段/删减首尾极短 1ms（48 帧）淡入淡出，消除接缝咔嗒声
+                                    constexpr size_t kEdgeFade = 48;
+                                    if (isFirstChunkOfSeg && emitFrames >= kEdgeFade) {
+                                        for (size_t i = 0; i < kEdgeFade; ++i) {
+                                            float g = static_cast<float>(i) / static_cast<float>(kEdgeFade);
+                                            mutPtr[i * 2 + 0] *= g;
+                                            mutPtr[i * 2 + 1] *= g;
                                         }
                                     }
-                                    prevTailOut.clear();
-                                    prevTailSrc.clear();
-
-                                    // 若非末块，扣留末尾 40ms 输出供下一块交叉淡化，并保存对应的源尾部重叠样本
-                                    if (!isLastChunkOfSeg && totalOutF > overlapOutTarget * 2 && gotSrc > overlapSrcTarget) {
-                                        const size_t holdOutF = overlapOutTarget;
-                                        const size_t holdSrcF = overlapSrcTarget;
-                                        prevTailOut.assign(stretchedChunk.begin() + static_cast<ptrdiff_t>((totalOutF - holdOutF) * 2),
-                                                           stretchedChunk.end());
-                                        prevTailSrc.assign(srcChunkBuf.begin() + static_cast<ptrdiff_t>((gotSrc - holdSrcF) * 2),
-                                                           srcChunkBuf.begin() + static_cast<ptrdiff_t>(gotSrc * 2));
-                                        totalOutF -= holdOutF;
+                                    if (isLastChunkOfSeg && emitFrames >= kEdgeFade) {
+                                        for (size_t i = 0; i < kEdgeFade; ++i) {
+                                            float g = static_cast<float>(kEdgeFade - 1 - i) / static_cast<float>(kEdgeFade);
+                                            size_t idx = emitFrames - kEdgeFade + i;
+                                            mutPtr[idx * 2 + 0] *= g;
+                                            mutPtr[idx * 2 + 1] *= g;
+                                        }
                                     }
+                                    isFirstChunkOfSeg = false;
 
-                                    emitPtr = stretchedChunk.data();
-                                    mutPtr = stretchedChunk.data();
-                                    emitFrames = totalOutF;
-                                }
-
-                                const int64_t maxAllow = std::max<int64_t>(0, segOutEnd - outWrittenFrames);
-                                emitFrames = std::min<size_t>(emitFrames, static_cast<size_t>(maxAllow));
-                                if (emitFrames == 0) break;
-
-                                // 切段/删减首尾极短 1ms（48 帧）淡入淡出，消除接缝咔嗒声
-                                constexpr size_t kEdgeFade = 48;
-                                if (isFirstChunkOfSeg && emitFrames >= kEdgeFade) {
-                                    for (size_t i = 0; i < kEdgeFade; ++i) {
-                                        float g = static_cast<float>(i) / static_cast<float>(kEdgeFade);
-                                        mutPtr[i * 2 + 0] *= g;
-                                        mutPtr[i * 2 + 1] *= g;
+                                    if (!writeFloatAudioFrames(emitPtr, emitFrames)) {
+                                        audioError = true;
+                                        break;
                                     }
                                 }
-                                if (isLastChunkOfSeg && emitFrames >= kEdgeFade) {
-                                    for (size_t i = 0; i < kEdgeFade; ++i) {
-                                        float g = static_cast<float>(kEdgeFade - 1 - i) / static_cast<float>(kEdgeFade);
-                                        size_t idx = emitFrames - kEdgeFade + i;
-                                        mutPtr[idx * 2 + 0] *= g;
-                                        mutPtr[idx * 2 + 1] *= g;
+                                // 极端情况下（提前遇 EOF 结束循环）把残留尾帧刷出不丢失
+                                if (!audioError && !exportCancel_.load() && !prevTailOut.empty() && outWrittenFrames < segOutEnd) {
+                                    size_t remF = std::min<size_t>(prevTailOut.size() / 2, static_cast<size_t>(segOutEnd - outWrittenFrames));
+                                    if (remF > 0 && !writeFloatAudioFrames(prevTailOut.data(), remF)) {
+                                        audioError = true;
                                     }
-                                }
-                                isFirstChunkOfSeg = false;
-
-                                if (!writeFloatAudioFrames(emitPtr, emitFrames)) {
-                                    pipeError = true;
-                                    break;
                                 }
                             }
-                            // 极端情况下（提前遇 EOF 结束循环）把残留尾帧刷出不丢失
-                            if (!pipeError && !exportCancel_.load() && !prevTailOut.empty() && outWrittenFrames < segOutEnd) {
-                                size_t remF = std::min<size_t>(prevTailOut.size() / 2, static_cast<size_t>(segOutEnd - outWrittenFrames));
-                                if (remF > 0 && !writeFloatAudioFrames(prevTailOut.data(), remF)) {
-                                    pipeError = true;
-                                }
-                            }
-                        }
-                    }
-                    audioReader.close();
-                    if (!pipeError && !exportCancel_.load() && exportPct_.load() < 99) {
-                        exportPct_.store(99);
-                        if (hwnd_) PostMessageW(hwnd_, WM_EDITOR_EXPORT_PROG, static_cast<WPARAM>(99), 0);
-                    }
-                    if (!pipeError && !exportCancel_.load() && SUCCEEDED(writer->Finalize())) {
-                        writer.Reset();
-                        if (MoveFileExW(partPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
-                            payload->ok = true;
-                            exportPct_.store(100);
-                        } else {
-                            payload->error = tr(StrId::EditorErrMp4Save);
-                            DeleteFileW(partPath.c_str());
-                        }
-                    } else {
-                        writer.Reset();
-                        DeleteFileW(partPath.c_str());
+
+                        return !audioError && !exportCancel_.load();
+                    };
+
+                    if (!videoOk) {
                         if (exportCancel_.load()) payload->cancelled = true;
-                        else payload->error = tr(pipeError ? StrId::EditorErrMp4Write : StrId::EditorErrMp4Finalize);
+                        else if (stalled) payload->error = tr(StrId::EditorErrMp4Stalled);
+                        else if (finalizeFailed || openFailed) payload->error = tr(StrId::EditorErrMp4Finalize);
+                        else payload->error = tr(StrId::EditorErrMp4Write);
+                    } else {
+                        bool audioOk = true;
+                        if (segFiles.size() == 1 && willWriteAudio) {
+                            audioOk = writeProjectAudio(segWriter.rawWriter(), segWriter.audioStream());
+                        }
+                        const FinalizeStatus fs = segWriter.finalize();
+                        if (fs == FinalizeStatus::Stalled) {
+                            payload->error = tr(StrId::EditorErrMp4Stalled);
+                        } else if (fs != FinalizeStatus::Ok || !audioOk) {
+                            payload->error = tr(audioOk ? StrId::EditorErrMp4Finalize : StrId::EditorErrMp4Write);
+                        } else {
+                            exportPct_.store(99);
+                            if (hwnd_) PostMessageW(hwnd_, WM_EDITOR_EXPORT_PROG, static_cast<WPARAM>(99), 0);
+                            if (segFiles.size() == 1) {
+                                if (MoveFileExW(partPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+                                    payload->ok = true;
+                                    exportPct_.store(100);
+                                } else {
+                                    payload->error = tr(StrId::EditorErrMp4Save);
+                                }
+                            } else {
+                                ConcatSegmentOptions co;
+                                co.srcPaths = segFiles;
+                                co.dstPath = joinedPath;
+                                co.cancel = &exportCancel_;
+                                if (willWriteAudio) co.writeAudio = writeProjectAudio;
+                                DeleteFileW(joinedPath.c_str());
+                                if (concatSegmentFiles(co) &&
+                                    MoveFileExW(joinedPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+                                    payload->ok = true;
+                                    exportPct_.store(100);
+                                } else {
+                                    payload->error = tr(StrId::EditorErrMp4Write);
+                                }
+                            }
+                        }
                     }
+                    payload->segments = static_cast<int>(segFiles.size());
+                    for (const auto& sp : segFiles) DeleteFileW(sp.c_str());
+                    DeleteFileW(joinedPath.c_str());
+                    audioReader.close();
                 }
             }
         }
@@ -2349,9 +2466,27 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
     if (SUCCEEDED(coHr)) CoUninitialize();
     payload->copied = copyToClipboard;
     exporting_.store(false);
+    if (!hwnd_ && headlessSink_) headlessSink_(payload->ok, payload->cancelled, payload->error, payload->segments);
     if (!hwnd_ || !PostMessageW(hwnd_, WM_EDITOR_EXPORT_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
         delete payload;
     }
+}
+
+VideoEditorWindow::HeadlessExportResult VideoEditorWindow::exportHeadless(
+        VideoEditProject snap, AppSettings settingsSnap, std::wstring dstPath, bool asGif) {
+    HeadlessExportResult out;
+    headlessSink_ = [&out](bool ok, bool cancelled, const std::wstring& error, int segments) {
+        out.ok = ok;
+        out.cancelled = cancelled;
+        out.error = error;
+        out.segments = segments;
+    };
+    exporting_.store(true);
+    exportCancel_.store(false);
+    exportPct_.store(0);
+    exportWorker(std::move(snap), std::move(settingsSnap), std::move(dstPath), asGif, false);
+    headlessSink_ = {};
+    return out;
 }
 
 // ==================== 布局、坐标映射与光标解析 ====================
@@ -3655,8 +3790,49 @@ void VideoEditorWindow::confirmCloseChoice(int btnIndex) {
     if (kind != CpUnsaved) return;
     if (btnIndex == 0) return;                 // 取消 → 留在编辑器
     if (btnIndex == 2) {                       // 保存并关闭（与原「是」完全一致）
+        // 只有「剪辑过 + 没导出过」才落项目与独立文件夹；不剪辑时恢复原片秒保存
+        const bool edited = !undoStack_.empty() || !redoStack_.empty();
+        std::wstring stem;
         std::wstring keepPath = buildDefaultExportPath(settings_.recSaveDir, false);
+        if (edited) {
+            // 自动新建独立文件夹：分钟级时间戳 + 6 位随机数字，整套项目文件都放进去
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            std::random_device rd;
+            const unsigned rnd = std::uniform_int_distribution<unsigned>(0, 999999)(rd);
+            wchar_t projName[64]{};
+            swprintf_s(projName, L"YGShot_%04u%02u%02u_%02u%02u_%06u",
+                       st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, rnd);
+            std::wstring dir = settings_.recSaveDir.empty() ? getDefaultRecordSaveDir() : settings_.recSaveDir;
+            if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+            const std::wstring folder = dir + projName;
+            SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
+            stem = folder + L'\\' + projName;
+            keepPath = stem + L".mp4";
+        }
         if (CopyFileW(proj_.sourceMp4Path.c_str(), keepPath.c_str(), FALSE)) {
+            // 仅「剪辑过 + 没导出过」顺带落一份可双击重开 / CLI 复测的导出项目
+            if (edited) {
+                ExportProjectSpec spec;
+                spec.proj = proj_;
+                spec.proj.sourceMp4Path = keepPath;
+                spec.proj.deleteSourceOnClose = false;
+                spec.proj.deleteCamOnClose = false;
+                spec.recResolution = settings_.recResolution;
+                spec.gifFps = settings_.gifFps;
+                spec.gifResolution = settings_.gifResolution;
+                // 摄像头画中画独立流同样留稳定副本，保证项目重开后导出链路一致
+                spec.proj.camMp4Path.clear();
+                if (!proj_.camMp4Path.empty() &&
+                    GetFileAttributesW(proj_.camMp4Path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    const std::wstring camKeep = stem + L".cam.mp4";
+                    if (CopyFileW(proj_.camMp4Path.c_str(), camKeep.c_str(), FALSE)) {
+                        spec.proj.camMp4Path = camKeep;
+                    }
+                }
+                if (spec.proj.camMp4Path.empty()) spec.proj.camOverlay.enabled = false;
+                if (writeExportProject(stem + L".ygproj", spec)) registerYgprojAssociation();
+            }
             hasExported_ = true;
             if (cb_.onNotify) {
                 wchar_t notifyMsg[1024]{};

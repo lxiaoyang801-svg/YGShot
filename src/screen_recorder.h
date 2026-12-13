@@ -20,7 +20,7 @@ struct RecordConfig {
     HWND targetWindow = nullptr; // 窗口跟随目标 HWND（可空）
     bool windowFollow = false;   // true = 启用 WGC 单窗口纯净捕获（遮挡不入镜+拖动跟随）
     int resolutionMode = 0;  // 0=原始尺寸, 1=1080p, 2=720p
-    int fps = 30;            // 24 / 30 / 60
+    int fps = 30;            // 30 / 60 / 120
     int encoderMode = 0;     // 0=H.264(硬件), 1=H.264(软件)
     int quality = 80;        // 10..100
     int captureApi = 0;      // 0=DXGI(推荐), 1=WGC, 2=GDI
@@ -57,8 +57,6 @@ struct RecordedSessionResult {
 };
 
 // 枚举本机活动系统输出设备（扬声器/耳机）、麦克风与摄像头设备（按需延迟加载 WASAPI / MF）
-std::vector<MediaDeviceInfo> enumerateRenderDevices();
-std::vector<MediaDeviceInfo> enumerateMicDevices();
 std::vector<MediaDeviceInfo> enumerateCameraDevices();
 
 // 摄像头画中画浮窗（支持矩形 / 圆形 / 方形三种风格，可拖拽移动与滚轮调大小，正常入镜）

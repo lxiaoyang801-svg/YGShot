@@ -3252,10 +3252,11 @@ void ScrollCaptureSession::handleButton(int idx) {
             autoRecoverRounds_ = 0;
             autoRecoverStepsInRound_ = 0;
             autoRecoverBaseRows_ = viewState().rows;
-            // 点击开启后立即自动把光标移入选区中心并马上起滚，无需用户手动把鼠标挪进去
+            // 点击开启后把光标停到选区右下角内缩 10px 的固定点并马上起滚，避开内容中央
             hoverBtn_ = downBtn_ = -1;
-            POINT center{ (screenRc_.left + screenRc_.right) / 2, (screenRc_.top + screenRc_.bottom) / 2 };
-            SetCursorPos(center.x, center.y);
+            const int inset = px(10.0f);
+            POINT anchor{ screenRc_.right - inset, screenRc_.bottom - inset };
+            SetCursorPos(anchor.x, anchor.y);
             SetTimer(barHwnd_, kTimerAutoScroll, kAutoScrollMs, nullptr);
             onAutoScrollTick();
         } else {

@@ -213,7 +213,6 @@ private:
     ComPtr<IDWriteTextFormat> fmtTitle_;
     ComPtr<IDWriteTextFormat> fmtLabel_;
     ComPtr<IDWriteTextFormat> fmtVal_;
-    std::vector<MediaDeviceInfo> micDevices_;
     std::vector<MediaDeviceInfo> camDevices_;
     bool draggingQuality_ = false;
     bool recordingZoomMarkHk_ = false;
@@ -229,7 +228,6 @@ private:
     D2D1_RECT_F rcSetZoomMarkHk_{};
     D2D1_RECT_F rcSetGifRes_{};
     D2D1_RECT_F rcSetGifFps_{};
-    D2D1_RECT_F rcSetMic_{};
     D2D1_RECT_F rcSetCam_{};
     D2D1_RECT_F rcSetCamStyle_[3]{};
     D2D1_RECT_F rcSetCamMirror_{};

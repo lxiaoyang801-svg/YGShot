@@ -372,7 +372,14 @@ private:
     bool passHookActive_ = false;
     HotkeyHookMatcher passMatcher_;
 
-    uint32_t activeColor_ = 0xEF4444;
+    // 每个标注工具各自记住自己的颜色默认值（索引 = Tool 枚举序号，None..Spotlight 共 18 项，
+    // 前 17 项与截图侧 ToolType 同序）。替换原先所有工具共用的 activeColor_。
+    std::array<uint32_t, 18> toolColor_ = [] {
+        std::array<uint32_t, 18> a{};
+        a.fill(0xEF4444);
+        return a;
+    }();
+    uint32_t& colorFor(Tool t) { return toolColor_[static_cast<int>(t)]; }
     uint32_t laserColor_ = 0xEF4444;
     float laserWidth_ = 6.5f;     // 2..16
     // 每个标注工具各自记住自己的粗细默认值（索引 = Tool 枚举序号，None..Spotlight 共 18 项，
@@ -395,7 +402,7 @@ private:
     int angleDragHandle_ = -1;
     int distDragHandle_ = -1;    // 测量端点拖拽：0=start 1=end；-1=无
     int cornerDragIdx_ = -1;            // 方形：正在拖的圆角柄（0..3 = TL,TR,BR,BL）；-1=无
-    bool cornerDragShift_ = false;      // 按下时 Shift：true=四角加同一增量
+    bool cornerDragShift_ = false;      // 拖动中实时 Shift：true=四角统一为被拖角弧度
     std::array<float, 4> cornerDragStartR_{}; // 按下时四角半径快照（相对增量基准）
     float cornerDragStartProj_ = 0.0f;  // 按下时鼠标在该角对角线上的投影
     int triAnchorIdx_ = -1;      // 三角形：正在拖的顶点索引（0..n-1）；-1=无

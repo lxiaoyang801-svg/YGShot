@@ -61,7 +61,7 @@ double processCpuSeconds() {
 } // namespace
 
 int runRecBenchCli(const std::wstring& cmdLine) {
-    // YGShot.exe --rec-bench=<宽x高@秒> [--fps=24|30|60] [--encoder=0|1]
+    // YGShot.exe --rec-bench=<宽x高@秒> [--fps=30|60|120] [--encoder=0|1]
     // 只量 start() 的耗时（点「开始录制」到真正开始采集），不弹窗、不动鼠标键盘。
     const std::wstring spec = argValue(cmdLine, L"--rec-bench=");
     if (spec.empty()) {
@@ -81,7 +81,7 @@ int runRecBenchCli(const std::wstring& cmdLine) {
         const std::wstring v = argValue(cmdLine, L"--fps=");
         if (!v.empty()) fps = _wtoi(v.c_str());
     }
-    if (fps != 24 && fps != 30 && fps != 60) fps = 30;
+    if (fps != 30 && fps != 60 && fps != 120) fps = 30;
 
     int encoderMode = 0;
     {

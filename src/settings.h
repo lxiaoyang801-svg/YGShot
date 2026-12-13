@@ -52,7 +52,7 @@ struct AppSettings {
 
     // 屏幕录制偏好（严格对齐录制设置面板）
     int recResolution = 0;   // 0=原始尺寸, 1=1080p, 2=720p
-    int recFps = 30;         // 24 / 30 / 60
+    int recFps = 30;         // 30 / 60 / 120
     int recEncoder = 0;      // 0=H.264(硬件), 1=H.264(软件)
     int recQuality = 80;     // 10..100 (%)
     int recCaptureApi = 0;   // 0=DXGI(推荐), 1=WGC, 2=GDI
@@ -62,8 +62,6 @@ struct AppSettings {
     bool recSysAudio = true;
     bool recMicAudio = true;
     bool recCamera = false;
-    std::wstring recSysDeviceId; // 空=系统默认输出设备（回环采集系统声音）
-    std::wstring recMicDeviceId; // 空=系统默认麦克风
     std::wstring recCamDeviceId; // 空=默认首台
     int recCamStyle = 0;         // 0=矩形, 1=圆形, 2=方形
     bool recCamMirror = true;    // 摄像头画中画左右镜像

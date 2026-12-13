@@ -1431,7 +1431,7 @@ void renderSettingsWindow(SettingsWinState* st) {
                      sel ? kColTextPrimary : kColTextSecond);
     }
 
-    drawTextFast(st, st->fmtSmall.Get(), L"v1.3",
+    drawTextFast(st, st->fmtSmall.Get(), L"v1.4",
                  D2D1::RectF(16.0f * d, st->winH - 28.0f * d, 150.0f * d, st->winH - 10.0f * d), kColTextMuted);
 
     // 3. 右侧白底卡片容器
@@ -2066,7 +2066,7 @@ void renderSettingsWindow(SettingsWinState* st) {
         // 中间产品信息与标语
         float tx = ix + isz + 22.0f * d;
         float trR = qrLeft - 22.0f * d;
-        drawTextFast(st, st->fmtTitle.Get(), L"YGShot 1.3",
+        drawTextFast(st, st->fmtTitle.Get(), L"YGShot 1.4",
                      D2D1::RectF(tx, iy + 2.0f * d, std::max(tx + 40.0f * d, trR), iy + 28.0f * d), kColTextPrimary);
         drawTextFast(st, st->fmtHead.Get(), L"最牛逼的截图录屏画布工具",
                      D2D1::RectF(tx, iy + 34.0f * d, std::max(tx + 40.0f * d, trR), iy + 58.0f * d), kColAccent);

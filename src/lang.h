@@ -451,6 +451,12 @@ enum class StrId : int {
     // 配置写盘失败（exe 位于只读目录时可能出现）
     SettingsSaveFail,
 
+    // 硬编 Finalize 看门狗超时：立即停止导出并提示，不重编码、不续段
+    EditorErrMp4Stalled,
+
+    // 双击 .ygproj 打开失败 / 已有未导出剪辑器时拒绝替换
+    EditorProjectOpenFail,
+
     Count
 };
 

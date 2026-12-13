@@ -1,9 +1,15 @@
 #pragma once
+#include "common.h"
 #include "video_timeline.h"
+
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
 
 #include <atomic>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace yg {
 
@@ -21,5 +27,20 @@ bool tryRemuxTrimOnly(const VideoEditProject& proj,
                       const std::wstring& dstPath,
                       std::atomic<bool>& cancel,
                       const std::function<void(int)>& onProgress);
+
+// 多源顺序拼接：把若干段 MP4 的原生 H.264 压缩样本按顺序直拷进一个新 MP4，
+// 只重基时间戳（outBaseNs 累加），零重编码，像素逐字节不变。
+// 段必须同尺寸/同帧率/同编码参数，且新段以 IDR 起始（独立 SinkWriter 天然满足）。
+// writeAudio 可选：全部视频样本写完后、Finalize 之前调用，由调用方一次性写入连续音频轨，
+// 避免 AAC 帧在段边界被切开。返回 false 时 dstPath 半成品会被删除。
+struct ConcatSegmentOptions {
+    std::vector<std::wstring> srcPaths;
+    std::wstring dstPath;
+    std::atomic<bool>* cancel = nullptr;
+    std::function<void(int)> onProgress;
+    std::function<bool(IMFSinkWriter* writer, DWORD audioStream)> writeAudio;
+};
+
+bool concatSegmentFiles(const ConcatSegmentOptions& opt);
 
 } // namespace yg

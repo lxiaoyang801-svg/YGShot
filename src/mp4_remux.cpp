@@ -385,4 +385,139 @@ bool tryRemuxTrimOnly(const VideoEditProject& proj,
     return ok;
 }
 
+// ==================== 多源顺序拼接（包级流拷贝，零重编码） ====================
+
+namespace {
+
+struct CompressedSource {
+    ComPtr<IMFSourceReader> reader;
+    DWORD videoStream = kNoStream;
+    DWORD audioStream = kNoStream;
+    ComPtr<IMFMediaType> videoNative;
+    ComPtr<IMFMediaType> audioNative;
+    LONGLONG frameDurNs = 0;
+};
+
+bool openCompressedSource(const std::wstring& path, CompressedSource& out) {
+    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, out.reader.GetAddressOf())) || !out.reader) return false;
+    for (DWORD i = 0; i < 16; ++i) {
+        ComPtr<IMFMediaType> mt;
+        const HRESULT hr = out.reader->GetNativeMediaType(i, 0, mt.GetAddressOf());
+        if (FAILED(hr)) {
+            if (hr == MF_E_INVALIDSTREAMNUMBER) break;
+            continue;
+        }
+        if (!mt) continue;
+        GUID major{};
+        if (FAILED(mt->GetGUID(MF_MT_MAJOR_TYPE, &major))) continue;
+        if (major == MFMediaType_Video && out.videoStream == kNoStream) {
+            out.videoStream = i;
+            out.videoNative = mt;
+        } else if (major == MFMediaType_Audio && out.audioStream == kNoStream) {
+            out.audioStream = i;
+            out.audioNative = mt;
+        }
+    }
+    if (out.videoStream == kNoStream || !out.videoNative) return false;
+    GUID sub{};
+    if (FAILED(out.videoNative->GetGUID(MF_MT_SUBTYPE, &sub)) || sub != MFVideoFormat_H264) return false;
+    UINT32 num = 0, den = 0;
+    if (SUCCEEDED(MFGetAttributeRatio(out.videoNative.Get(), MF_MT_FRAME_RATE, &num, &den)) && num > 0 && den > 0) {
+        out.frameDurNs = static_cast<LONGLONG>(den) * 10000000LL / num;
+    }
+    out.reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+    out.reader->SetStreamSelection(out.videoStream, TRUE);
+    // pMediaType = nullptr 表示「只输出原生压缩样本，不做任何解码/转换」
+    if (FAILED(out.reader->SetCurrentMediaType(out.videoStream, nullptr, nullptr))) {
+        if (FAILED(out.reader->SetCurrentMediaType(out.videoStream, nullptr, out.videoNative.Get()))) return false;
+    }
+    return true;
+}
+
+bool cloneMediaType(IMFMediaType* src, ComPtr<IMFMediaType>& dst) {
+    if (!src) return false;
+    if (FAILED(MFCreateMediaType(dst.GetAddressOf())) || !dst) return false;
+    return SUCCEEDED(src->CopyAllItems(dst.Get()));
+}
+
+} // namespace
+
+bool concatSegmentFiles(const ConcatSegmentOptions& opt) {
+    if (opt.srcPaths.empty() || opt.dstPath.empty()) return false;
+    auto cancelled = [&]() { return opt.cancel && opt.cancel->load(); };
+
+    std::vector<CompressedSource> srcs(opt.srcPaths.size());
+    for (size_t i = 0; i < opt.srcPaths.size(); ++i) {
+        if (cancelled() || !openCompressedSource(opt.srcPaths[i], srcs[i])) return false;
+    }
+
+    ComPtr<IMFAttributes> wa;
+    MFCreateAttributes(wa.GetAddressOf(), 1);
+    if (wa) wa->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+    ComPtr<IMFSinkWriter> writer;
+    if (FAILED(MFCreateSinkWriterFromURL(opt.dstPath.c_str(), nullptr, wa.Get(), writer.GetAddressOf())) || !writer) return false;
+
+    ComPtr<IMFMediaType> vOut, vIn;
+    DWORD vO = kNoStream, aO = kNoStream;
+    if (!cloneMediaType(srcs[0].videoNative.Get(), vOut) || !cloneMediaType(srcs[0].videoNative.Get(), vIn)) return false;
+    if (FAILED(writer->AddStream(vOut.Get(), &vO)) || FAILED(writer->SetInputMediaType(vO, vIn.Get(), nullptr))) return false;
+
+    if (opt.writeAudio) {
+        for (const auto& s : srcs) {
+            if (!s.audioNative) continue;
+            GUID sub{};
+            if (FAILED(s.audioNative->GetGUID(MF_MT_SUBTYPE, &sub)) || sub != MFAudioFormat_AAC) continue;
+            ComPtr<IMFMediaType> aOut, aIn;
+            if (!cloneMediaType(s.audioNative.Get(), aOut) || !cloneMediaType(s.audioNative.Get(), aIn)) return false;
+            if (FAILED(writer->AddStream(aOut.Get(), &aO)) || FAILED(writer->SetInputMediaType(aO, aIn.Get(), nullptr))) return false;
+            break;
+        }
+    }
+    if (FAILED(writer->BeginWriting())) return false;
+
+    int64_t outBaseNs = 0;
+    int64_t lastEndNs = 0;
+    size_t videoWritten = 0;
+    bool failed = false;
+    for (size_t i = 0; i < srcs.size() && !cancelled(); ++i) {
+        auto& s = srcs[i];
+        for (;;) {
+            DWORD flags = 0, got = 0;
+            LONGLONG ts = 0;
+            ComPtr<IMFSample> sample;
+            const HRESULT hr = s.reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_ANY_STREAM), 0,
+                                                    &got, &flags, &ts, sample.GetAddressOf());
+            if (FAILED(hr)) {
+                failed = true;
+                break;
+            }
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+            if (!sample || got != s.videoStream) continue; // 音频样本跳过：由 writeAudio 一次性连续写
+            LONGLONG dur = 0;
+            if (FAILED(sample->GetSampleDuration(&dur)) || dur <= 0) dur = s.frameDurNs;
+            const LONGLONG outTs = outBaseNs + ts;
+            sample->SetSampleTime(outTs);
+            if (FAILED(writer->WriteSample(vO, sample.Get()))) {
+                failed = true;
+                break;
+            }
+            ++videoWritten;
+            lastEndNs = outTs + dur;
+        }
+        if (failed) break;
+        outBaseNs = lastEndNs; // 下一段紧接上一段最后一个样本的结束时刻
+        if (opt.onProgress) opt.onProgress(static_cast<int>(((i + 1) * 99) / srcs.size()));
+    }
+
+    bool ok = false;
+    if (!failed && !cancelled() && videoWritten > 0) {
+        if (opt.writeAudio && !opt.writeAudio(writer.Get(), aO)) failed = true;
+        if (!failed) ok = SUCCEEDED(writer->Finalize());
+    }
+    writer.Reset();
+    if (!ok) DeleteFileW(opt.dstPath.c_str());
+    else if (opt.onProgress) opt.onProgress(100);
+    return ok;
+}
+
 } // namespace yg

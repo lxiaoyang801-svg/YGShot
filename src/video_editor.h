@@ -31,6 +31,19 @@ public:
 
     bool open(HINSTANCE hInst, HWND ownerMsgHwnd, RecordedSessionResult recorded,
               const AppSettings& settings, VideoEditorCallbacks cb);
+    // 双击 .ygproj：解析项目规格并还原剪辑态后打开剪辑器（源片为稳定副本，关闭时不删除）
+    bool openProject(const std::wstring& projectPath, HINSTANCE hInst, HWND ownerMsgHwnd,
+                     const AppSettings& settings, VideoEditorCallbacks cb);
+
+    struct HeadlessExportResult {
+        bool ok = false;
+        bool cancelled = false;
+        int segments = 1;
+        std::wstring error;
+    };
+    // CLI 复测：不开窗直接跑与 UI 完全相同的 exportWorker 导出链路
+    HeadlessExportResult exportHeadless(VideoEditProject snap, AppSettings settingsSnap,
+                                       std::wstring dstPath, bool asGif);
     void close();
     bool isOpen() const { return hwnd_ != nullptr; }
 
@@ -93,7 +106,7 @@ private:
     void persistOverlayPrefs();
     EditSnapshot captureSnapshot() const;
     bool snapshotsEqual(const EditSnapshot& a, const EditSnapshot& b) const;
-    void applySnapshot(const EditSnapshot& s);
+    void applySnapshot(const EditSnapshot& s, bool persist = true);
     void pushUndoSnapshot();
     void undoEdit();
     void redoEdit();
@@ -270,6 +283,7 @@ private:
     std::atomic<bool> exportCancel_{ false };
     std::atomic<int> exportPct_{ 0 };
     std::thread exportThread_;
+    std::function<void(bool, bool, const std::wstring&, int)> headlessSink_; // 仅无窗口 CLI 路径使用
     std::wstring toastText_;
     ULONGLONG toastUntil_ = 0;
 
