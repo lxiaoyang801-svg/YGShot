@@ -139,6 +139,9 @@ public:
     void setZoomMarkHotkey(const HotkeySpec& hk);
     HotkeySpec zoomMarkHotkey() const;
 
+    // CLI 自测：光标遥测采样密度、点击完整性、越界对齐与上限抽稀闸门
+    static int runCursorTelemetryTest();
+
 private:
     static LRESULT CALLBACK cursorHookProc(int nCode, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK keyHookProc(int nCode, WPARAM wp, LPARAM lp);

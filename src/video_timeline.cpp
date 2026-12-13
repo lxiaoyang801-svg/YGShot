@@ -264,16 +264,18 @@ bool sampleSmoothedCursorAt(const VideoEditProject& proj, int64_t srcMs, float& 
     if (proj.cursorSamples.empty()) return false;
     const auto& smp = proj.cursorSamples;
 
-    // 根据跟随平滑度（0..1）决定高斯时间核半宽（0%=极速贴手 20ms，50%=丝滑 155ms，100%=电影级稳重 560ms）
+    // 阻尼谐振弹簧（临界阻尼）闭式解沿时间轴因果递推，带速度项，跟手且无折线感；
+    // 不再用高斯对称核（会用未来样本把当前位置"拽着走"，参考 Recordly 阻尼谐振弹簧）。
     // smooth01 由调用方传入「当前运镜自己」的值，多个运镜各自调参互不影响
+    // （0%=极速贴手 10ms，50%=丝滑 47.5ms，100%=电影级稳重 160ms 时间常数）
     const float smooth = clamp01f(smooth01);
-    const double sigmaMs = 20.0 + smooth * smooth * 540.0;
-    const int64_t halfWin = static_cast<int64_t>(std::lround(sigmaMs * 2.5));
+    const double tauMs = 10.0 + smooth * smooth * 150.0;
+    const int64_t halfWin = static_cast<int64_t>(std::lround(tauMs * 5.0));
 
-    // 二分查找窗口左右边界（cursorSamples 录制时已按时间单调递增）
+    // 二分查找因果窗口 [srcMs - halfWin, srcMs]（cursorSamples 录制时已按时间单调递增）
     auto itLo = std::lower_bound(smp.begin(), smp.end(), srcMs - halfWin,
         [](const CursorSample& a, int64_t t) { return a.timeMs < t; });
-    auto itHi = std::upper_bound(smp.begin(), smp.end(), srcMs + halfWin,
+    auto itHi = std::upper_bound(smp.begin(), smp.end(), srcMs,
         [](int64_t t, const CursorSample& b) { return t < b.timeMs; });
 
     if (itLo == itHi) {
@@ -298,21 +300,31 @@ bool sampleSmoothedCursorAt(const VideoEditProject& proj, int64_t srcMs, float& 
         return true;
     }
 
-    double sumW = 0.0, sumX = 0.0, sumY = 0.0;
-    const double inv2Sig2 = 1.0 / (2.0 * sigmaMs * sigmaMs);
-    for (auto it = itLo; it != itHi; ++it) {
-        double dt = static_cast<double>(it->timeMs - srcMs);
-        double w = std::exp(-(dt * dt) * inv2Sig2);
-        sumW += w;
-        sumX += it->cx * w;
-        sumY += it->cy * w;
+    // e(t)=(e0+(v0+ωe0)t)e^{-ωt}, v(t)=(v0-ω(v0+ωe0)t)e^{-ωt}，每步仅一次 exp
+    const double omega = 1.0 / tauMs;
+    double px = itLo->cx, py = itLo->cy, vx = 0.0, vy = 0.0;
+    for (auto it = itLo; it != itHi; ) {
+        auto next = it + 1;
+        const int64_t tEnd = (next != itHi) ? next->timeMs : srcMs;
+        const double dt = static_cast<double>(tEnd - it->timeMs);
+        if (dt > 0.0) {
+            const double d = std::exp(-omega * dt);
+            const double ex = px - it->cx, ey = py - it->cy;
+            const double cx = vx + omega * ex, cy = vy + omega * ey;
+            px = it->cx + (ex + cx * dt) * d;
+            py = it->cy + (ey + cy * dt) * d;
+            vx = (vx - omega * cx * dt) * d;
+            vy = (vy - omega * cy * dt) * d;
+        }
+        it = next;
     }
-    if (sumW > 1e-8) {
-        outX = clamp01f(static_cast<float>(sumX / sumW));
-        outY = clamp01f(static_cast<float>(sumY / sumW));
-        return true;
-    }
-    return false;
+    // sway：用弹簧末速度做小幅前瞻倾斜补偿（仅位置，不动色彩/像素路径）
+    double sx = vx * tauMs * 0.15, sy = vy * tauMs * 0.15;
+    if (sx > 0.02) sx = 0.02; else if (sx < -0.02) sx = -0.02;
+    if (sy > 0.02) sy = 0.02; else if (sy < -0.02) sy = -0.02;
+    outX = clamp01f(static_cast<float>(px + sx));
+    outY = clamp01f(static_cast<float>(py + sy));
+    return true;
 }
 
 // 每个运镜独立保存自己的运动模糊强度：取 srcMs 时刻"最近/正在生效"的那个运镜，
@@ -2057,6 +2069,26 @@ int runRecordSelfTestCli() {
             auto autoZ = generateAutoZoomSuggestions(ap);
             if (autoZ.size() != 2) return 102;
             if (autoZ[0].endMs >= autoZ[1].startMs) return 103;
+        }
+
+        // 9b) 轨迹闸门：阻尼弹簧采样必须因果（未来样本不影响当前）且跟手收敛
+        {
+            VideoEditProject sp;
+            for (int t = 0; t <= 400; t += 10)
+                sp.cursorSamples.push_back(CursorSample{ t, 0.2f, 0.2f, CursorEventType::Move });
+            for (int t = 410; t <= 800; t += 10)
+                sp.cursorSamples.push_back(CursorSample{ t, 0.8f, 0.8f, CursorEventType::Move });
+            float x1 = 0, y1 = 0;
+            if (!sampleSmoothedCursorAt(sp, 650, x1, y1, 0.5f)) return 104;
+            VideoEditProject sp2 = sp;
+            for (auto& s : sp2.cursorSamples) if (s.timeMs > 650) { s.cx = 0.95f; s.cy = 0.95f; }
+            float x2 = 0, y2 = 0;
+            if (!sampleSmoothedCursorAt(sp2, 650, x2, y2, 0.5f)) return 105;
+            if (x1 != x2 || y1 != y2) return 106;            // 因果：未来样本零影响
+            if (x1 < 0.70f) return 107;                       // 跟手：目标稳定 240ms 后接近 0.8
+            float x3 = 0, y3 = 0;
+            if (!sampleSmoothedCursorAt(sp, 300, x3, y3, 0.5f)) return 108;
+            if (std::fabs(x3 - 0.2f) > 0.02f) return 109;     // 静止段不应漂移
         }
 
         // 10) 验证录中打点转运镜块 + WGC 支持性探测 + GPU 离屏合成器（含独立摄像头画中画与点击波纹）

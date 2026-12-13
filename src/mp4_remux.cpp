@@ -520,4 +520,106 @@ bool concatSegmentFiles(const ConcatSegmentOptions& opt) {
     return ok;
 }
 
+// ==================== 段拼接兼容性探测 ====================
+
+namespace {
+
+struct H264StreamDesc {
+    UINT32 w = 0, h = 0;
+    UINT32 fpsNum = 0, fpsDen = 0;
+    UINT32 profile = 0, level = 0;
+    std::vector<uint8_t> seqHeader; // MF_MT_MPEG_SEQUENCE_HEADER（SPS/PPS）
+};
+
+bool describeH264Stream(const std::wstring& path, H264StreamDesc& out) {
+    ComPtr<IMFSourceReader> reader;
+    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, reader.GetAddressOf())) || !reader) return false;
+    for (DWORD i = 0; i < 16; ++i) {
+        ComPtr<IMFMediaType> mt;
+        const HRESULT hr = reader->GetNativeMediaType(i, 0, mt.GetAddressOf());
+        if (FAILED(hr)) {
+            if (hr == MF_E_INVALIDSTREAMNUMBER) break;
+            continue;
+        }
+        if (!mt) continue;
+        GUID major{}, sub{};
+        if (FAILED(mt->GetGUID(MF_MT_MAJOR_TYPE, &major)) || major != MFMediaType_Video) continue;
+        if (FAILED(mt->GetGUID(MF_MT_SUBTYPE, &sub)) || sub != MFVideoFormat_H264) continue;
+        if (FAILED(MFGetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, &out.w, &out.h))) return false;
+        (void)MFGetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE, &out.fpsNum, &out.fpsDen);
+        (void)mt->GetUINT32(MF_MT_MPEG2_PROFILE, &out.profile);
+        (void)mt->GetUINT32(MF_MT_MPEG2_LEVEL, &out.level);
+        UINT32 blobSize = 0;
+        if (SUCCEEDED(mt->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &blobSize)) && blobSize > 0) {
+            out.seqHeader.resize(blobSize);
+            if (FAILED(mt->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, out.seqHeader.data(), blobSize, nullptr))) {
+                out.seqHeader.clear();
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+bool probeConcatCompatibility(const std::vector<std::wstring>& paths, std::string& outReason) {
+    if (paths.size() < 2) { outReason = "need >=2 segments"; return false; }
+    std::vector<H264StreamDesc> ds(paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) {
+        if (!describeH264Stream(paths[i], ds[i])) {
+            outReason = "cannot read H264 stream at " + std::to_string(i);
+            return false;
+        }
+    }
+    const auto& a = ds[0];
+    for (size_t i = 1; i < ds.size(); ++i) {
+        const auto& b = ds[i];
+        if (a.w != b.w || a.h != b.h) { outReason = "frame size mismatch at " + std::to_string(i); return false; }
+        if (a.fpsNum != b.fpsNum || a.fpsDen != b.fpsDen) { outReason = "frame rate mismatch at " + std::to_string(i); return false; }
+        if (a.profile != b.profile) { outReason = "profile mismatch at " + std::to_string(i); return false; }
+        if (a.level != b.level) { outReason = "level mismatch at " + std::to_string(i); return false; }
+        if (a.seqHeader != b.seqHeader) { outReason = "SPS/PPS mismatch at " + std::to_string(i); return false; }
+    }
+    outReason = "compatible";
+    return true;
+}
+
+int runConcatCompatTestCli(const std::wstring& args) {
+    const std::wstring flag = L"--concat-compat-test=";
+    const size_t p = args.find(flag);
+    if (p == std::wstring::npos) return 2;
+    const std::wstring rest = args.substr(p + flag.size());
+    const size_t bar = rest.find(L'|');
+    if (bar == std::wstring::npos) return 2;
+    std::wstring a = rest.substr(0, bar);
+    std::wstring b = rest.substr(bar + 1);
+    auto trimQuotes = [](std::wstring& s) {
+        while (!s.empty() && (s.front() == L'"' || s.front() == L'\'')) s.erase(s.begin());
+        while (!s.empty() && (s.back() == L'"' || s.back() == L'\'')) s.pop_back();
+    };
+    trimQuotes(a);
+    trimQuotes(b);
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
+        std::printf("CONCAT-COMPAT mf_init=0\n");
+        if (SUCCEEDED(coHr)) CoUninitialize();
+        return 3;
+    }
+    std::vector<H264StreamDesc> ds(2);
+    const bool da = describeH264Stream(a, ds[0]);
+    const bool db = describeH264Stream(b, ds[1]);
+    std::string reason;
+    const bool ok = da && db && probeConcatCompatibility({ a, b }, reason);
+    std::printf("CONCAT-COMPAT read_a=%d read_b=%d ok=%d a[w=%u h=%u fps=%u/%u prof=%u lvl=%u sps=%zu] "
+                "b[w=%u h=%u fps=%u/%u prof=%u lvl=%u sps=%zu] reason=%s\n",
+                da ? 1 : 0, db ? 1 : 0, ok ? 1 : 0,
+                ds[0].w, ds[0].h, ds[0].fpsNum, ds[0].fpsDen, ds[0].profile, ds[0].level, ds[0].seqHeader.size(),
+                ds[1].w, ds[1].h, ds[1].fpsNum, ds[1].fpsDen, ds[1].profile, ds[1].level, ds[1].seqHeader.size(),
+                reason.c_str());
+    MFShutdown();
+    if (SUCCEEDED(coHr)) CoUninitialize();
+    return (da && db) ? 0 : 4;
+}
+
 } // namespace yg

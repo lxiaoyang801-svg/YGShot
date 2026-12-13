@@ -771,6 +771,10 @@ LRESULT CALLBACK ScreenRecorder::cursorHookProc(int nCode, WPARAM wp, LPARAM lp)
             gActiveRecorder->pushCursorEvent(ms->pt, isDbl ? CursorEventType::DoubleClick : CursorEventType::LeftClick);
         } else if (wp == WM_RBUTTONDOWN) {
             gActiveRecorder->pushCursorEvent(ms->pt, CursorEventType::RightClick);
+        } else if (wp == WM_MOUSEMOVE) {
+            // 光标轨迹改走低级钩子原始输入：与视频抓取帧率彻底解耦，
+            // 30fps 录制不再只有 33ms 一个采样点（参考 Recordly 光标遥测 sidecar）。
+            gActiveRecorder->pushCursorEvent(ms->pt, CursorEventType::Move);
         }
     }
     return CallNextHookEx(nullptr, nCode, wp, lp);
@@ -890,7 +894,10 @@ void ScreenRecorder::detachInputHooks() {
 
 void ScreenRecorder::pushCursorEvent(POINT screenPt, CursorEventType ev) {
     RECT curRc = currentCaptureRect();
-    if (!PtInRect(&curRc, screenPt)) return;
+    // 轨迹越界不截断：归一化坐标本就会 clamp 到 [0,1]，保留边界样本让指针
+    // 移出/移入录制区域时轨迹连续（参考 snow-shot 的轨迹对齐修法）。
+    // 区域外的点击事件仍不入库（不该在画面外产生波纹）。
+    if (ev != CursorEventType::Move && !PtInRect(&curRc, screenPt)) return;
     int rw = std::max(1, rectW(curRc));
     int rh = std::max(1, rectH(curRc));
     CursorSample s;
@@ -907,8 +914,8 @@ void ScreenRecorder::pushCursorEvent(POINT screenPt, CursorEventType ev) {
     }
     constexpr size_t kMaxCursorSamples = 60000;
     if (cursorSamples_.size() >= kMaxCursorSamples) {
-        if (ev == CursorEventType::Move) return; // 已满且本条只是移动：直接丢弃（点击仍要保留）
-        // 点击事件必须保留：先把移动样本抽稀一半腾出空间，时间顺序不变
+        // 满了先按时间顺序均匀抽稀一半（移动二取一、点击全保留）再写入新样本：
+        // 高频钩子下后段轨迹不会整段空白、点击 0 丢失，整段时间轴始终有覆盖。
         std::vector<CursorSample> compacted;
         compacted.reserve(cursorSamples_.size() / 2 + 1);
         bool keep = true;
@@ -923,6 +930,75 @@ void ScreenRecorder::pushCursorEvent(POINT screenPt, CursorEventType ev) {
         cursorSamples_.swap(compacted);
     }
     cursorSamples_.push_back(s);
+}
+
+int ScreenRecorder::runCursorTelemetryTest() {
+    ScreenRecorder r;
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    r.qpcFreq_ = freq;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    r.startQpc_.store(now.QuadPart);
+    r.recording_.store(true);
+    r.liveCaptureRect_ = RECT{ 100, 100, 1100, 700 }; // 1000x600 录制区域
+
+    auto countNonMove = [](const std::vector<CursorSample>& v) {
+        size_t n = 0;
+        for (const auto& s : v) if (s.eventType != CursorEventType::Move) ++n;
+        return n;
+    };
+
+    // 1) 采样密度：1000 条钩子原始输入，全部应入库（不受视频帧率限制）
+    for (int i = 0; i < 1000; ++i) {
+        POINT p{ 100 + (i * 7) % 900, 100 + (i * 11) % 500 };
+        r.pushCursorEvent(p, CursorEventType::Move);
+    }
+    const size_t dense = r.cursorSamples_.size();
+
+    // 2) 点击完整性：8 次点击混入移动流
+    for (int i = 0; i < 8; ++i) {
+        POINT p{ 100 + (i * 13) % 900, 100 + (i * 17) % 500 };
+        r.pushCursorEvent(p, static_cast<CursorEventType>(1 + i % 3));
+    }
+
+    // 3) 越界对齐：移出录制区域后轨迹不截断，归一化坐标 clamp 到边界
+    r.pushCursorEvent(POINT{ -500, -500 }, CursorEventType::Move);
+    r.pushCursorEvent(POINT{ 5000, 5000 }, CursorEventType::Move);
+    bool clampOk = false;
+    {
+        const size_t n = r.cursorSamples_.size();
+        if (n >= 2) {
+            const auto& a = r.cursorSamples_[n - 2];
+            const auto& b = r.cursorSamples_[n - 1];
+            clampOk = a.eventType == CursorEventType::Move && b.eventType == CursorEventType::Move
+                   && a.cx == 0.0f && a.cy == 0.0f && b.cx == 1.0f && b.cy == 1.0f;
+        }
+    }
+
+    // 4) 上限抽稀：远超 60000 上限后，后段仍有样本、点击 0 丢失、时间有序
+    for (int i = 0; i < 61000; ++i) {
+        POINT p{ 100 + (i * 3) % 1200, 100 + (i * 5) % 800 };
+        r.pushCursorEvent(p, CursorEventType::Move);
+    }
+    r.pushCursorEvent(POINT{ 550, 350 }, CursorEventType::LeftClick);
+
+    bool timeMono = true;
+    bool inRange = true;
+    for (size_t i = 0; i < r.cursorSamples_.size(); ++i) {
+        const auto& s = r.cursorSamples_[i];
+        if (i > 0 && s.timeMs < r.cursorSamples_[i - 1].timeMs) timeMono = false;
+        if (s.cx < 0.0f || s.cx > 1.0f || s.cy < 0.0f || s.cy > 1.0f) inRange = false;
+    }
+    const size_t finalSize = r.cursorSamples_.size();
+    const size_t finalClicks = countNonMove(r.cursorSamples_);
+    const bool densityOk = dense >= 1000;
+    const bool clicksOk = finalClicks == 9;
+    const bool capOk = finalSize <= 60000 && finalSize > 0;
+    const bool ok = densityOk && clicksOk && clampOk && capOk && timeMono && inRange;
+    std::printf("CURSOR-TELEMETRY dense=%zu clicks=%zu clamp=%d capped=%zu mono=%d range=%d ok=%d\n",
+                dense, finalClicks, clampOk ? 1 : 0, finalSize, timeMono ? 1 : 0, inRange ? 1 : 0, ok ? 1 : 0);
+    return ok ? 0 : 3;
 }
 
 void ScreenRecorder::pushKeyEvent(DWORD vkCode) {
@@ -1771,12 +1847,10 @@ void ScreenRecorder::recordThreadMain() {
             continue;
         }
 
-        // 同步采集光标样本并判断光标是否变化（供静态画面零开销复用）
+        // 抓取循环只读光标位置供「静态画面零开销复用」判定；
+        // 轨迹遥测已由 WH_MOUSE_LL 钩子按原始输入频率独立采集，不再按帧率轮询。
         POINT curPt{};
         bool hasCurPos = (GetCursorPos(&curPt) != FALSE);
-        if (hasCurPos) {
-            pushCursorEvent(curPt, CursorEventType::Move);
-        }
         CURSORINFO ciNow{ sizeof(ciNow) };
         HCURSOR curShapeNow = (GetCursorInfo(&ciNow) && (ciNow.flags & CURSOR_SHOWING)) ? ciNow.hCursor : nullptr;
         bool cursorChanged = (!hasCurPos || curPt.x != lastDrawnCurPt.x || curPt.y != lastDrawnCurPt.y || curShapeNow != lastDrawnCurShape);

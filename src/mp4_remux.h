@@ -43,4 +43,11 @@ struct ConcatSegmentOptions {
 
 bool concatSegmentFiles(const ConcatSegmentOptions& opt);
 
+// 零重编码拼接前的一致性闸门：尺寸/帧率/profile/level/SPS-PPS 必须逐项一致，
+// 否则压缩域混拼会用第一段的 avcC 解后面所有段，直接花屏。失败时 outReason 给出第一处差异。
+bool probeConcatCompatibility(const std::vector<std::wstring>& paths, std::string& outReason);
+
+// CLI 诊断：YGShot.exe --concat-compat-test=<pathA>|<pathB>
+int runConcatCompatTestCli(const std::wstring& args);
+
 } // namespace yg

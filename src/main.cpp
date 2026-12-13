@@ -15,9 +15,11 @@
 #include "dxgi_capture.h"
 #include "selection_region.h"
 #include "recorder_ui.h"
+#include "screen_recorder.h"
 #include "video_editor.h"
 #include "export_bench.h"
 #include "mp4_segment_writer.h"
+#include "mp4_remux.h"
 #include "export_project.h"
 #include <shlobj.h>
 #include <cstdio>
@@ -733,11 +735,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
     if (args.find(L"--segment-writer-test") != std::wstring::npos) {
         return yg::runSegmentWriterTestCli();
     }
+    if (args.find(L"--concat-compat-test=") != std::wstring::npos) {
+        return yg::runConcatCompatTestCli(args);
+    }
     if (args.find(L"--export-project-test") != std::wstring::npos) {
         return yg::runExportProjectTestCli();
     }
     if (args.find(L"--export-project=") != std::wstring::npos) {
         return yg::runExportProjectCli(args);
+    }
+    if (args.find(L"--cursor-telemetry-test") != std::wstring::npos) {
+        return yg::ScreenRecorder::runCursorTelemetryTest();
     }
     if (args.find(L"--record-test") != std::wstring::npos) {
         return yg::runRecordSelfTestCli();

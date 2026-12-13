@@ -350,6 +350,12 @@ int runExportProjectCli(const std::wstring& cmdLine) {
     settings.recResolution = spec.recResolution;
     settings.gifFps = spec.gifFps;
     settings.gifResolution = spec.gifResolution;
+    // 加速导出调参：只切换已有编码档位（0=硬编 / 1=软编），不改任何画质参数（R13）
+    const std::wstring encArg = argValue(cmdLine, L"--encoder=");
+    if (!encArg.empty()) {
+        const int enc = _wtoi(encArg.c_str());
+        if (enc == 0 || enc == 1) settings.recEncoder = enc;
+    }
 
     wchar_t tmpDir[MAX_PATH]{};
     GetTempPathW(ARRAYSIZE(tmpDir), tmpDir);
@@ -359,8 +365,19 @@ int runExportProjectCli(const std::wstring& cmdLine) {
     long long totalMs = 0, minMs = 0x7fffffffffffffffLL, maxMs = 0;
 
     char line[1024]{};
-    snprintf(line, sizeof(line), "EXPORT-PROJECT file=%s repeat=%d fps=%d resolution=%d\r\n",
-             utf8(projPath).c_str(), repeat, spec.proj.sourceFps, spec.recResolution);
+    snprintf(line, sizeof(line), "EXPORT-PROJECT file=%s repeat=%d fps=%d resolution=%d encoder=%d\r\n",
+             utf8(projPath).c_str(), repeat, spec.proj.sourceFps, spec.recResolution, settings.recEncoder);
+    projPrint(line);
+    // 后端决策结构化记录（Recordly backendPolicy 范式）：为什么走整片重编码、
+    // 为什么不做区间混拼，全部可观测，不改任何导出行为
+    std::string backendReason = "effects_present";
+    if (spec.proj.zooms.empty() && !spec.proj.showClickRipples && !spec.proj.showKeyOsd) {
+        backendReason = "no_effects";
+    }
+    // 区间混拼要求段间同帧率/同 SPS-PPS；实证源片原生帧率与导出固定 fps 不同，直接禁用
+    const char* intermix = "unsupported_fps_mismatch";
+    snprintf(line, sizeof(line), "EXPORT-BACKEND policy=full_reencode reason=%s intermix=%s\r\n",
+             backendReason.c_str(), intermix);
     projPrint(line);
 
     for (int i = 0; i < repeat; ++i) {
