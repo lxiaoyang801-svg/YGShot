@@ -458,6 +458,7 @@ bool loadImageFromFile(const std::wstring& path, ImageBuffer& outImg) {
     }
     UINT w = 0, h = 0;
     if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0) return false;
+    if (static_cast<uint64_t>(w) * h > kMaxImagePixels) return false; // 病态尺寸直接拒绝，避免 GB 级分配崩掉进程
     outImg.width = static_cast<int>(w);
     outImg.height = static_cast<int>(h);
     outImg.pixels.resize(static_cast<size_t>(w) * h * 4);
