@@ -551,16 +551,8 @@ public:
     }
 
     void setVisible(bool visible) {
-        if (!visible) {
-            origPreview_.close();
-            if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
-            discardRenderTarget();
-            return;
-        }
-        if (hwnd_) {
-            ShowWindow(hwnd_, SW_SHOWNA);
-            requestRepaint();
-        }
+        if (!visible) origPreview_.close();
+        if (hwnd_) ShowWindow(hwnd_, visible ? SW_SHOWNA : SW_HIDE);
     }
 
     void setClickThrough(bool enable) {
