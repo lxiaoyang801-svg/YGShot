@@ -181,7 +181,13 @@ bool promptGroupName(HINSTANCE hInst, HWND owner, float dpi, const wchar_t* titl
     SetFocus(st.edt);
 
     MSG msg{};
-    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!st.done) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm <= 0) {
+            // 0 = WM_QUIT，必须重新投递回主消息循环避免程序假死无法退出；-1 = 错误安全退出
+            if (gm == 0) PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
         if (msg.message == WM_KEYDOWN) {
             if (msg.wParam == VK_RETURN) {
                 SendMessageW(st.hwnd, WM_COMMAND, MAKEWPARAM(IDC_PROMPT_OK, BN_CLICKED), 0);
@@ -574,8 +580,8 @@ ComPtr<IDWriteTextFormat> makeCachedFmt(float sizePx, bool bold) {
     return fmt;
 }
 
-void ensureCachedFormats(SettingsWinState* st) {
-    if (!st || st->fmtBody) return;
+void ensureCachedFormats(SettingsWinState* st, bool force = false) {
+    if (!st || (st->fmtBody && !force)) return;
     const float d = st->dpi;
     st->fmtTitle     = makeCachedFmt(15.5f * d, true);
     st->fmtHead      = makeCachedFmt(13.2f * d, true);
@@ -587,12 +593,25 @@ void ensureCachedFormats(SettingsWinState* st) {
 
 float measureSingleLineW(IDWriteTextFormat* fmt, const std::wstring& s) {
     if (!fmt || s.empty() || !gfx().init()) return 0.0f;
+    struct Entry {
+        IDWriteTextFormat* fmt = nullptr;
+        float fontSize = 0.0f;
+        std::wstring text;
+        float width = 0.0f;
+    };
+    thread_local std::vector<Entry> cache;
+    const float fontSize = fmt->GetFontSize();
+    for (const auto& e : cache) {
+        if (e.fmt == fmt && e.fontSize == fontSize && e.text == s) return e.width;
+    }
     ComPtr<IDWriteTextLayout> layout;
     if (FAILED(gfx().dwrite->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, 2000.0f, 100.0f, &layout))) {
         return 0.0f;
     }
     DWRITE_TEXT_METRICS tm{};
     layout->GetMetrics(&tm);
+    if (cache.size() >= 256) cache.clear();
+    cache.push_back(Entry{ fmt, fontSize, s, tm.widthIncludingTrailingWhitespace });
     return tm.widthIncludingTrailingWhitespace;
 }
 
@@ -2121,7 +2140,7 @@ void triggerCopyCard(SettingsWinState* st, int idx) {
     const auto& e = st->entries[idx];
     ImageBuffer img;
     if (!loadImageFromFile(HistoryStore::instance().imagePathOf(e.id), img) || img.empty()) return;
-    copyImageToClipboard(st->hwnd, img);
+    if (!copyImageToClipboard(st->hwnd, img)) return;
     st->copyToastId = e.id;
     SetTimer(st->hwnd, kTimerCopyToast, 900, nullptr);
     repaintNow(st);
@@ -2529,6 +2548,32 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_DPICHANGED:
+        if (st) {
+            const UINT newDpi = HIWORD(wp);
+            if (newDpi > 0) {
+                st->dpi = std::clamp(static_cast<float>(newDpi) / 96.0f, 1.0f, 4.0f);
+                ensureCachedFormats(st, true);
+                HFONT newFont = CreateFontW(-static_cast<int>(std::lround(12.5f * st->dpi)), 0, 0, 0, FW_NORMAL,
+                                            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+                if (newFont) {
+                    if (st->edtSearch) SendMessageW(st->edtSearch, WM_SETFONT, reinterpret_cast<WPARAM>(newFont), FALSE);
+                    if (st->edtTagInput) SendMessageW(st->edtTagInput, WM_SETFONT, reinterpret_cast<WPARAM>(newFont), FALSE);
+                    if (st->searchFont) DeleteObject(st->searchFont);
+                    st->searchFont = newFont;
+                }
+            }
+            if (const auto* prc = reinterpret_cast<const RECT*>(lp)) {
+                SetWindowPos(hwnd, nullptr, prc->left, prc->top,
+                             prc->right - prc->left, prc->bottom - prc->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            computeLayout(st);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+
     case WM_SIZE:
         if (st) {
             st->winW = LOWORD(lp);
@@ -2625,7 +2670,10 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (st && st->tagModalOpen) return 0;
         if (st && st->page == SettingsPage::Collection && st->maxScrollY > 0.0f) {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
-            st->scrollY = std::clamp(st->scrollY - static_cast<float>(delta) * 0.65f, 0.0f, st->maxScrollY);
+            st->scrollY = std::clamp(st->scrollY - static_cast<float>(delta) * 0.65f * st->dpi, 0.0f, st->maxScrollY);
+            st->hoverCardIdx = -1;
+            st->hoverCardAct = -1;
+            st->hoverCardTagIdx = -1;
             st->tagPopoverEntryId = 0;
             st->hoverTagPopoverIdx = -1;
             closeInlineMenu(st);
@@ -3306,6 +3354,13 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
+
+    case WM_CAPTURECHANGED:
+        if (st && reinterpret_cast<HWND>(lp) != hwnd && st->draggingScroll) {
+            st->draggingScroll = false;
+            repaintNow(st);
+        }
+        return 0;
 
     case WM_LBUTTONUP:
         if (st && st->draggingScroll) {
