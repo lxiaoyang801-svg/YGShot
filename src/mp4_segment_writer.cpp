@@ -223,11 +223,11 @@ bool Mp4SegmentWriter::writeVideo(const uint8_t* nv12, size_t bytes, LONGLONG ts
         return false;
     }
 
-    // 按字节硬水位防 OOM 背压：96MB / 单帧字节（1080p 约 30 帧、4K 约 7 帧、8K 保底 4 帧），
+    // 按字节硬水位防 OOM 背压：96MB / 单帧字节（1080p 约 30 帧、4K 约 7 帧、8K 保底 2 帧），
     // 保证任意分辨率与片长内存恒定不涨；编码器快时一次检查即过（零等待）；连续 10 秒无进展判卡死。
     {
         const ULONGLONG hardPendingLimit = std::clamp<ULONGLONG>(
-            bytes > 0 ? static_cast<ULONGLONG>(kHardPendingMaxBytes / bytes) : 32ULL, 4ULL, 32ULL);
+            bytes > 0 ? static_cast<ULONGLONG>(kHardPendingMaxBytes / bytes) : 32ULL, 2ULL, 32ULL);
         MF_SINK_WRITER_STATISTICS st{};
         st.cb = sizeof(st);
         if (SUCCEEDED(writer_->GetStatistics(vs_, &st)) &&

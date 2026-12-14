@@ -227,17 +227,30 @@ bool copyFilePathToClipboard(HWND owner, const std::wstring& filePath) {
 // 3) 支持精准 Seek 与连续顺序读取，同时服务「剪辑窗实时预览」与「MP4 分块流式导出」。
 class MfAudioStreamReader {
 public:
-    bool open(const std::wstring& path) {
+    enum class OpenStatus {
+        Ok = 0,
+        NoAudioStream = 1,
+        Error = 2,
+    };
+
+    OpenStatus openWithStatus(const std::wstring& path, HRESULT* outHr = nullptr) {
         close();
-        if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, reader_.GetAddressOf())) || !reader_) {
-            return false;
+        if (outHr) *outHr = S_OK;
+        HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), nullptr, reader_.GetAddressOf());
+        if (FAILED(hr) || !reader_) {
+            if (outHr) *outHr = FAILED(hr) ? hr : E_FAIL;
+            return OpenStatus::Error;
         }
         reader_->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
-        if (FAILED(reader_->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), TRUE))) {
+        hr = reader_->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), TRUE);
+        if (FAILED(hr)) {
             close();
-            return false;
+            if (hr == MF_E_INVALIDSTREAMNUMBER) return OpenStatus::NoAudioStream;
+            if (outHr) *outHr = hr;
+            return OpenStatus::Error;
         }
 
+        HRESULT lastMtHr = S_OK;
         auto trySetAudioMt = [&](const GUID& sub, UINT32 bits, bool forceRateCh) -> bool {
             ComPtr<IMFMediaType> mt;
             MFCreateMediaType(mt.GetAddressOf());
@@ -248,7 +261,8 @@ public:
                 mt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kExportAudioRate);
                 mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kExportAudioCh);
             }
-            return SUCCEEDED(reader_->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, mt.Get()));
+            lastMtHr = reader_->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, mt.Get());
+            return SUCCEEDED(lastMtHr);
         };
         // 优先请求 48kHz/2ch；若源片为 44.1kHz/单声道/5.1 导致协商失败，回退按源片原生采样率/声道解码，
         // 再交由下方 refreshFormat() + 内置重采样器转 48kHz 立体声，杜绝非标准音轨静默无声。
@@ -257,10 +271,15 @@ public:
             !trySetAudioMt(MFAudioFormat_Float, 32, false) &&
             !trySetAudioMt(MFAudioFormat_PCM, 16, false)) {
             close();
-            return false;
+            if (outHr) *outHr = FAILED(lastMtHr) ? lastMtHr : E_FAIL;
+            return OpenStatus::Error;
         }
         refreshFormat();
-        return true;
+        return OpenStatus::Ok;
+    }
+
+    bool open(const std::wstring& path) {
+        return openWithStatus(path) == OpenStatus::Ok;
     }
 
     void close() {
@@ -1977,9 +1996,16 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                     payload->error = tr(StrId::EditorErrGifCreate);
                 }
             } else {
-                // 流式探测原片是否含音频流（静音录制 0 字节分配；有声录制按 4 秒块流式解码+变速喂 SinkWriter，无 900s 截断且峰值内存恒定 ~3MB）
+                // 流式探测原片是否含音频流（区分“真无音轨”与“有音轨但读取/格式协商失败”，后者明确报错绝不静默丢声）
                 MfAudioStreamReader audioReader;
-                const bool hasAnyAudio = audioReader.open(snap.sourceMp4Path);
+                HRESULT audioOpenHr = S_OK;
+                const auto audioStatus = audioReader.openWithStatus(snap.sourceMp4Path, &audioOpenHr);
+                if (audioStatus == MfAudioStreamReader::OpenStatus::Error) {
+                    wchar_t hrBuf[32]{};
+                    swprintf_s(hrBuf, L" (audio 0x%08lX)", static_cast<unsigned long>(audioOpenHr));
+                    payload->error = std::wstring(tr(StrId::EditorErrOpenSrc)) + hrBuf;
+                } else {
+                const bool hasAnyAudio = (audioStatus == MfAudioStreamReader::OpenStatus::Ok);
                 const int64_t totalOutAudioFrames = (totalOutMs * kExportAudioRate) / 1000LL;
 
                 const LONGLONG fDur = 10000000LL / outFps;
@@ -2681,6 +2707,7 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                     }
                     DeleteFileW(joinedPath.c_str());
                     audioReader.close();
+                }
                 }
             }
             }
