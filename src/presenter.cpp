@@ -4997,6 +4997,8 @@ void PresenterSession::onMainButtonClick(int idx) {
                : (board_ == BoardMode::White ? BoardMode::Black : BoardMode::Transparent);
         if (board_ != BoardMode::Transparent) {
             releaseDesktopSnap();
+        } else if (!desktopSnapBrush_ && hasMagnifierItem()) {
+            ensureDesktopSnap(true);
         }
         dirty_ = true;
         break;
@@ -5025,6 +5027,9 @@ void PresenterSession::onMainButtonClick(int idx) {
             items_ = std::move(undoStack_.back());
             undoStack_.pop_back();
             wheelUndoItem_ = -2;
+            if (board_ == BoardMode::Transparent && !desktopSnapBrush_ && hasMagnifierItem()) {
+                ensureDesktopSnap(true);
+            }
             layoutSubBar();
             dirty_ = true;
         }
@@ -5035,6 +5040,9 @@ void PresenterSession::onMainButtonClick(int idx) {
             items_ = std::move(redoStack_.back());
             redoStack_.pop_back();
             wheelUndoItem_ = -2;
+            if (board_ == BoardMode::Transparent && !desktopSnapBrush_ && hasMagnifierItem()) {
+                ensureDesktopSnap(true);
+            }
             layoutSubBar();
             dirty_ = true;
         }
