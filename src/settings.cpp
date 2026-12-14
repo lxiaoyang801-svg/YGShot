@@ -309,14 +309,15 @@ bool parseHotkey(const std::wstring& text, HotkeySpec& out) {
     int rawCnt = 0;
     size_t pos = 0;
     while (pos <= t.size()) {
-        size_t plus = t.find(L'+', pos);
-        // 特判 Num+（加号本身在 Num+ 末尾）
-        if (plus != std::wstring::npos && plus >= pos + 3 &&
-            _wcsnicmp(t.c_str() + pos, L"Num", 3) == 0 &&
-            (plus + 1 == t.size() || t[plus + 1] == L'+')) {
-            plus = (plus + 1 < t.size()) ? (plus + 1) : std::wstring::npos;
+        size_t tokStart = pos;
+        while (tokStart < t.size() && (t[tokStart] == L' ' || t[tokStart] == L'\t')) ++tokStart;
+        size_t plus = t.find(L'+', tokStart);
+        // 特判 Num+（加号本身是键名的一部分，需跳到其后的下一个分隔 '+'）
+        if (plus != std::wstring::npos && plus == tokStart + 3 &&
+            _wcsnicmp(t.c_str() + tokStart, L"Num", 3) == 0) {
+            plus = t.find(L'+', plus + 1);
         }
-        std::wstring part = trimW(plus == std::wstring::npos ? t.substr(pos) : t.substr(pos, plus - pos));
+        std::wstring part = trimW(plus == std::wstring::npos ? t.substr(tokStart) : t.substr(tokStart, plus - tokStart));
         if (!part.empty()) {
             if (_wcsicmp(part.c_str(), L"Ctrl") == 0 || _wcsicmp(part.c_str(), L"Control") == 0) {
                 hk.mods |= MOD_CONTROL;
