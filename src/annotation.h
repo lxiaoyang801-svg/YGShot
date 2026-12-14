@@ -476,7 +476,7 @@ struct Annotation {
     std::array<float, 4> cornerRadii{};
     float watermarkAngle = -30.0f;  // 水印旋转角度（-180°..+180°）
     float watermarkOpacity = 0.25f; // 水印透明度（0.05..1.0）
-    ImageBuffer erasePatch;         // 智能橡皮擦预计算局部修复补丁（预乘 BGRA，零帧重算）
+    std::shared_ptr<const ImageBuffer> erasePatch; // 智能橡皮擦预计算局部修复补丁（COW 共享，撤销栈零像素拷贝）
     RECT eraseRect{};               // erasePatch 对应原图坐标
 };
 

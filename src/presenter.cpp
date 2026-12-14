@@ -1,6 +1,7 @@
 #include "presenter.h"
 #include "annotation.h"
 #include "capture.h"
+#include "dxgi_capture.h"
 #include "lang.h"
 #include "smart_erase.h"
 #include <d3d11.h>
@@ -700,8 +701,8 @@ void PresenterSession::stop() {
         canvasHwnd_ = nullptr;
         DestroyWindow(h);
     }
-    desktopSnap_.reset();
-    desktopSnapDirty_ = true;
+    releaseDesktopSnap();
+    DxgiCapturer::instance().clearFrameCache();
     items_.clear(); items_.shrink_to_fit();
     undoStack_.clear(); undoStack_.shrink_to_fit();
     redoStack_.clear(); redoStack_.shrink_to_fit();
@@ -1041,11 +1042,8 @@ void PresenterSession::applyClickThroughStyle() {
             ex &= ~WS_EX_TRANSPARENT;
         }
         if (desktopSnapDirty_) {
-            bool hasMag = (tool_ == Tool::Magnifier);
-            for (const auto& it : items_) {
-                if (it.tool == Tool::Magnifier) { hasMag = true; break; }
-            }
-            if (hasMag) ensureDesktopSnap();
+            bool hasMag = (tool_ == Tool::Magnifier) || hasMagnifierItem();
+            if (hasMag) ensureDesktopSnap(true);
         }
     }
     SetWindowLongPtrW(canvasHwnd_, GWL_EXSTYLE, ex);
@@ -1179,36 +1177,65 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
         item.maskScaleY = 1.0f;
         if (board_ == BoardMode::Transparent) {
             if (desktopSnap_.width != fullW || desktopSnap_.height != fullH) {
-                ensureDesktopSnap();
+                ensureDesktopSnap(false);
             }
             if (desktopSnap_.empty()) return;
 
-            // 若已有其他智能橡皮擦补丁，先合入工作副本以支持连续多次无缝消除（跳过自身防止移动/重算自污染）
+            // 若已有其他智能橡皮擦补丁，仅在当前目标外扩 128px 局部 ROI 内叠合（> smart_erase 最大 92px 半径），
+            // 消除整屏深拷贝峰值并保持算法上下文像素完全等价。
             bool hasOtherErase = false;
             for (const auto& existing : items_) {
-                if (&existing != &item && existing.tool == Tool::SmartErase && !existing.maskImg.empty()) {
+                if (&existing != &item && existing.tool == Tool::SmartErase && hasImage(existing.maskImg)) {
                     hasOtherErase = true;
                     break;
                 }
             }
-            const ImageBuffer* srcImg = &desktopSnap_;
-            ImageBuffer workImg;
+            RECT outRect{};
+            ImageBuffer patchBuf;
+            bool ok = false;
             if (hasOtherErase) {
-                workImg = desktopSnap_;
+                constexpr int kSafePad = 128;
+                float bx0 = 0.0f, by0 = 0.0f, bx1 = 0.0f, by1 = 0.0f;
+                if (isBrush) {
+                    const float halfD = maskBrushDiameter(item.width) * dpi_ * 0.5f + 4.0f;
+                    bx0 = bx1 = item.pts[0].x;
+                    by0 = by1 = item.pts[0].y;
+                    for (const auto& pt : item.pts) {
+                        bx0 = std::min(bx0, pt.x); by0 = std::min(by0, pt.y);
+                        bx1 = std::max(bx1, pt.x); by1 = std::max(by1, pt.y);
+                    }
+                    bx0 -= halfD; by0 -= halfD; bx1 += halfD; by1 += halfD;
+                } else {
+                    bx0 = std::min(item.start.x, item.end.x);
+                    by0 = std::min(item.start.y, item.end.y);
+                    bx1 = std::max(item.start.x, item.end.x);
+                    by1 = std::max(item.start.y, item.end.y);
+                }
+                const int rx0 = std::clamp(static_cast<int>(std::floor(bx0)) - kSafePad, 0, fullW - 1);
+                const int ry0 = std::clamp(static_cast<int>(std::floor(by0)) - kSafePad, 0, fullH - 1);
+                const int rx1 = std::clamp(static_cast<int>(std::ceil(bx1)) + kSafePad, rx0 + 1, fullW);
+                const int ry1 = std::clamp(static_cast<int>(std::ceil(by1)) + kSafePad, ry0 + 1, fullH);
+                ImageBuffer roiImg = cropImage(desktopSnap_, RECT{ rx0, ry0, rx1, ry1 });
+                if (roiImg.empty()) return;
+
                 for (const auto& existing : items_) {
-                    if (&existing == &item || existing.tool != Tool::SmartErase || existing.maskImg.empty()) continue;
+                    if (&existing == &item || existing.tool != Tool::SmartErase || !hasImage(existing.maskImg)) continue;
+                    const auto& em = *existing.maskImg;
                     const int ox = static_cast<int>(std::lround(existing.maskOrigin.x));
                     const int oy = static_cast<int>(std::lround(existing.maskOrigin.y));
-                    const int pw = existing.maskImg.width;
-                    const int ph = existing.maskImg.height;
+                    const int pw = em.width;
+                    const int ph = em.height;
+                    if (ox + pw <= rx0 || ox >= rx1 || oy + ph <= ry0 || oy >= ry1) continue;
                     for (int py = 0; py < ph; ++py) {
-                        int dy = oy + py;
-                        if (dy < 0 || dy >= workImg.height) continue;
-                        const uint8_t* srcRow = existing.maskImg.pixels.data() + static_cast<size_t>(py) * pw * 4;
-                        uint8_t* dstRow = workImg.pixels.data() + static_cast<size_t>(dy) * workImg.width * 4;
+                        const int gy = oy + py;
+                        if (gy < ry0 || gy >= ry1) continue;
+                        const int dy = gy - ry0;
+                        const uint8_t* srcRow = em.pixels.data() + static_cast<size_t>(py) * pw * 4;
+                        uint8_t* dstRow = roiImg.pixels.data() + static_cast<size_t>(dy) * roiImg.width * 4;
                         for (int px = 0; px < pw; ++px) {
-                            int dx = ox + px;
-                            if (dx < 0 || dx >= workImg.width) continue;
+                            const int gx = ox + px;
+                            if (gx < rx0 || gx >= rx1) continue;
+                            const int dx = gx - rx0;
                             uint8_t a = srcRow[px * 4 + 3];
                             if (a == 0) continue;
                             uint8_t* d = dstRow + dx * 4;
@@ -1227,21 +1254,38 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
                         }
                     }
                 }
-                srcImg = &workImg;
-            }
-
-            RECT outRect{};
-            bool ok = false;
-            if (isBrush) {
-                ok = computeSmartEraseStroke(*srcImg, item.pts, maskBrushDiameter(item.width) * dpi_,
-                                             item.maskImg, outRect);
+                if (isBrush) {
+                    std::vector<D2D1_POINT_2F> localPts;
+                    localPts.reserve(item.pts.size());
+                    for (const auto& pt : item.pts) {
+                        localPts.push_back(D2D1::Point2F(pt.x - static_cast<float>(rx0), pt.y - static_cast<float>(ry0)));
+                    }
+                    ok = computeSmartEraseStroke(roiImg, localPts, maskBrushDiameter(item.width) * dpi_,
+                                                 patchBuf, outRect);
+                } else {
+                    D2D1_RECT_F norm = D2D1::RectF(
+                        std::min(item.start.x, item.end.x) - static_cast<float>(rx0),
+                        std::min(item.start.y, item.end.y) - static_cast<float>(ry0),
+                        std::max(item.start.x, item.end.x) - static_cast<float>(rx0),
+                        std::max(item.start.y, item.end.y) - static_cast<float>(ry0));
+                    ok = computeSmartEraseRect(roiImg, norm, patchBuf, outRect);
+                }
+                if (ok && !patchBuf.empty()) {
+                    OffsetRect(&outRect, rx0, ry0);
+                }
             } else {
-                D2D1_RECT_F norm = D2D1::RectF(std::min(item.start.x, item.end.x), std::min(item.start.y, item.end.y),
-                                               std::max(item.start.x, item.end.x), std::max(item.start.y, item.end.y));
-                ok = computeSmartEraseRect(*srcImg, norm, item.maskImg, outRect);
+                if (isBrush) {
+                    ok = computeSmartEraseStroke(desktopSnap_, item.pts, maskBrushDiameter(item.width) * dpi_,
+                                                 patchBuf, outRect);
+                } else {
+                    D2D1_RECT_F norm = D2D1::RectF(std::min(item.start.x, item.end.x), std::min(item.start.y, item.end.y),
+                                                   std::max(item.start.x, item.end.x), std::max(item.start.y, item.end.y));
+                    ok = computeSmartEraseRect(desktopSnap_, norm, patchBuf, outRect);
+                }
             }
-            if (ok && !item.maskImg.empty()) {
+            if (ok && !patchBuf.empty()) {
                 item.maskOrigin = D2D1::Point2F(static_cast<float>(outRect.left), static_cast<float>(outRect.top));
+                item.maskImg = std::make_shared<ImageBuffer>(std::move(patchBuf));
             } else {
                 item.maskImg.reset();
             }
@@ -1275,12 +1319,13 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
         const int eh = ey1 - ey0;
         if (ew < 2 || eh < 2) return;
         item.maskOrigin = D2D1::Point2F(static_cast<float>(ex0), static_cast<float>(ey0));
-        item.maskImg.width = ew;
-        item.maskImg.height = eh;
-        item.maskImg.pixels.assign(static_cast<size_t>(ew) * static_cast<size_t>(eh) * 4, 0);
+        ImageBuffer patchBuf;
+        patchBuf.width = ew;
+        patchBuf.height = eh;
+        patchBuf.pixels.assign(static_cast<size_t>(ew) * static_cast<size_t>(eh) * 4, 0);
         if (!isBrush) {
             for (int y = 0; y < eh; ++y) {
-                uint8_t* row = item.maskImg.pixels.data() + static_cast<size_t>(y) * ew * 4;
+                uint8_t* row = patchBuf.pixels.data() + static_cast<size_t>(y) * ew * 4;
                 for (int x = 0; x < ew; ++x) {
                     row[x * 4 + 0] = bgB;
                     row[x * 4 + 1] = bgG;
@@ -1290,7 +1335,7 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
             }
         } else {
             for (int y = 0; y < eh; ++y) {
-                uint8_t* row = item.maskImg.pixels.data() + static_cast<size_t>(y) * ew * 4;
+                uint8_t* row = patchBuf.pixels.data() + static_cast<size_t>(y) * ew * 4;
                 D2D1_POINT_2F pt{ static_cast<float>(ex0) + 0.5f, static_cast<float>(ey0 + y) + 0.5f };
                 for (int x = 0; x < ew; ++x) {
                     pt.x = static_cast<float>(ex0 + x) + 0.5f;
@@ -1312,6 +1357,7 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
                 }
             }
         }
+        item.maskImg = std::make_shared<ImageBuffer>(std::move(patchBuf));
         return;
     }
 
@@ -1348,7 +1394,7 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
     // 优先直接复用整屏缓存 desktopSnap_（零窗口闪烁、拖动实时涂抹亚毫秒响应）
     if (board_ == BoardMode::Transparent) {
         if (desktopSnap_.width != fullW || desktopSnap_.height != fullH) {
-            ensureDesktopSnap();
+            ensureDesktopSnap(false);
         }
     }
 
@@ -1358,20 +1404,26 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
 
     if (board_ == BoardMode::Transparent && desktopSnap_.width == fullW && desktopSnap_.height == fullH) {
         if (item.tool == Tool::Mosaic) {
-            // 世界像素网格对齐，涂抹扩大包围盒时马赛克格子纹丝不动不抖动
-            item.maskImg.width = w;
-            item.maskImg.height = h;
-            item.maskImg.pixels.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+            // 世界像素网格对齐 + 按格子降维存储（1 格子 = 1 像素，省 95%+ 内存；绘制时用最近邻放大，逐像素等价）
             const int gy0 = (y0 / block) * block;
             const int gx0 = (x0 / block) * block;
-            for (int gy = gy0; gy < y1; gy += block) {
-                int gyEnd = std::min(fullH, gy + block);
-                int dy0 = std::max(y0, gy);
-                int dy1 = std::min(y1, gyEnd);
-                for (int gx = gx0; gx < x1; gx += block) {
-                    int gxEnd = std::min(fullW, gx + block);
-                    int dx0 = std::max(x0, gx);
-                    int dx1 = std::min(x1, gxEnd);
+            const int cols = (x1 - gx0 + block - 1) / block;
+            const int rows = (y1 - gy0 + block - 1) / block;
+            if (cols <= 0 || rows <= 0) {
+                item.maskImg.reset();
+                return;
+            }
+            ImageBuffer gridBuf;
+            gridBuf.width = cols;
+            gridBuf.height = rows;
+            gridBuf.pixels.resize(static_cast<size_t>(cols) * static_cast<size_t>(rows) * 4);
+            for (int r = 0; r < rows; ++r) {
+                const int gy = gy0 + r * block;
+                const int gyEnd = std::min(fullH, gy + block);
+                uint8_t* dstRow = gridBuf.pixels.data() + static_cast<size_t>(r) * cols * 4;
+                for (int c = 0; c < cols; ++c) {
+                    const int gx = gx0 + c * block;
+                    const int gxEnd = std::min(fullW, gx + block);
                     uint64_t sb = 0, sg = 0, sr = 0, cnt = 0;
                     for (int py = gy; py < gyEnd; ++py) {
                         const uint8_t* srcRow = desktopSnap_.pixels.data() + (static_cast<size_t>(py) * fullW + gx) * 4;
@@ -1382,40 +1434,35 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
                             ++cnt;
                         }
                     }
-                    if (cnt == 0) continue;
-                    uint8_t b = static_cast<uint8_t>(sb / cnt);
-                    uint8_t g = static_cast<uint8_t>(sg / cnt);
-                    uint8_t r = static_cast<uint8_t>(sr / cnt);
-                    for (int py = dy0; py < dy1; ++py) {
-                        uint8_t* dstRow = item.maskImg.pixels.data() + (static_cast<size_t>(py - y0) * w + (dx0 - x0)) * 4;
-                        for (int px = 0; px < dx1 - dx0; ++px) {
-                            dstRow[px * 4 + 0] = b;
-                            dstRow[px * 4 + 1] = g;
-                            dstRow[px * 4 + 2] = r;
-                            dstRow[px * 4 + 3] = 255;
-                        }
-                    }
+                    dstRow[c * 4 + 0] = cnt ? static_cast<uint8_t>(sb / cnt) : 0;
+                    dstRow[c * 4 + 1] = cnt ? static_cast<uint8_t>(sg / cnt) : 0;
+                    dstRow[c * 4 + 2] = cnt ? static_cast<uint8_t>(sr / cnt) : 0;
+                    dstRow[c * 4 + 3] = 255;
                 }
             }
+            item.maskOrigin = D2D1::Point2F(static_cast<float>(gx0), static_cast<float>(gy0));
+            item.maskScaleX = static_cast<float>(block);
+            item.maskScaleY = static_cast<float>(block);
+            item.maskImg = std::make_shared<ImageBuffer>(std::move(gridBuf));
             return;
         }
         // 高斯模糊：从整屏缓存裁切；尺寸较大时 2x 降采样再模糊，速度提升 4 倍
-        item.maskImg = cropImage(desktopSnap_, RECT{ x0, y0, x1, y1 });
-        if (item.maskImg.empty()) return;
-        if (item.maskImg.width >= 64 && item.maskImg.height >= 64) {
+        ImageBuffer blurBuf = cropImage(desktopSnap_, RECT{ x0, y0, x1, y1 });
+        if (blurBuf.empty()) return;
+        if (blurBuf.width >= 64 && blurBuf.height >= 64) {
             ImageBuffer half;
-            half.width = std::max(2, item.maskImg.width / 2);
-            half.height = std::max(2, item.maskImg.height / 2);
+            half.width = std::max(2, blurBuf.width / 2);
+            half.height = std::max(2, blurBuf.height / 2);
             half.pixels.resize(static_cast<size_t>(half.width) * static_cast<size_t>(half.height) * 4);
             for (int y = 0; y < half.height; ++y) {
-                int sy0 = std::min(item.maskImg.height - 1, y * 2);
-                int sy1 = std::min(item.maskImg.height - 1, sy0 + 1);
-                const uint8_t* r0 = item.maskImg.pixels.data() + static_cast<size_t>(sy0) * item.maskImg.width * 4;
-                const uint8_t* r1 = item.maskImg.pixels.data() + static_cast<size_t>(sy1) * item.maskImg.width * 4;
+                int sy0 = std::min(blurBuf.height - 1, y * 2);
+                int sy1 = std::min(blurBuf.height - 1, sy0 + 1);
+                const uint8_t* r0 = blurBuf.pixels.data() + static_cast<size_t>(sy0) * blurBuf.width * 4;
+                const uint8_t* r1 = blurBuf.pixels.data() + static_cast<size_t>(sy1) * blurBuf.width * 4;
                 uint8_t* out = half.pixels.data() + static_cast<size_t>(y) * half.width * 4;
                 for (int x = 0; x < half.width; ++x) {
-                    int sx0 = std::min(item.maskImg.width - 1, x * 2) * 4;
-                    int sx1 = std::min(item.maskImg.width - 1, x * 2 + 1) * 4;
+                    int sx0 = std::min(blurBuf.width - 1, x * 2) * 4;
+                    int sx1 = std::min(blurBuf.width - 1, x * 2 + 1) * 4;
                     out[x * 4 + 0] = static_cast<uint8_t>((r0[sx0 + 0] + r0[sx1 + 0] + r1[sx0 + 0] + r1[sx1 + 0]) >> 2);
                     out[x * 4 + 1] = static_cast<uint8_t>((r0[sx0 + 1] + r0[sx1 + 1] + r1[sx0 + 1] + r1[sx1 + 1]) >> 2);
                     out[x * 4 + 2] = static_cast<uint8_t>((r0[sx0 + 2] + r0[sx1 + 2] + r1[sx0 + 2] + r1[sx1 + 2]) >> 2);
@@ -1425,9 +1472,10 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
             applyBoxBlurInPlace(half, std::max(2, blurRadius / 2));
             item.maskScaleX = static_cast<float>(w) / static_cast<float>(half.width);
             item.maskScaleY = static_cast<float>(h) / static_cast<float>(half.height);
-            item.maskImg = std::move(half);
+            item.maskImg = std::make_shared<ImageBuffer>(std::move(half));
         } else {
-            applyBoxBlurInPlace(item.maskImg, blurRadius);
+            applyBoxBlurInPlace(blurBuf, blurRadius);
+            item.maskImg = std::make_shared<ImageBuffer>(std::move(blurBuf));
         }
         return;
     }
@@ -1445,6 +1493,7 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
     bi.bmiHeader.biCompression = BI_RGB;
     void* bits = nullptr;
     HBITMAP bmp = CreateDIBSection(scr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ImageBuffer gdiBuf;
     if (dc && bmp && bits) {
         HGDIOBJ old = SelectObject(dc, bmp);
         int sx = virtualBounds_.left + x0;
@@ -1452,10 +1501,10 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
         if (!BitBlt(dc, 0, 0, w, h, scr, sx, sy, SRCCOPY | CAPTUREBLT)) {
             BitBlt(dc, 0, 0, w, h, scr, sx, sy, SRCCOPY);
         }
-        item.maskImg.width = w;
-        item.maskImg.height = h;
-        item.maskImg.pixels.resize(static_cast<size_t>(w) * h * 4);
-        std::memcpy(item.maskImg.pixels.data(), bits, item.maskImg.pixels.size());
+        gdiBuf.width = w;
+        gdiBuf.height = h;
+        gdiBuf.pixels.resize(static_cast<size_t>(w) * h * 4);
+        std::memcpy(gdiBuf.pixels.data(), bits, gdiBuf.pixels.size());
         SelectObject(dc, old);
     }
     if (bmp) DeleteObject(bmp);
@@ -1463,15 +1512,30 @@ void PresenterSession::buildMaskPatch(PresItem& item) {
     ReleaseDC(nullptr, scr);
     setCanvasHiddenForCapture(false);
 
-    if (item.maskImg.empty()) return;
+    if (gdiBuf.empty()) return;
     if (item.tool == Tool::Mosaic) {
-        applyMosaicInPlace(item.maskImg, block);
+        applyMosaicInPlace(gdiBuf, block);
     } else if (item.tool == Tool::Blur) {
-        applyBoxBlurInPlace(item.maskImg, blurRadius);
+        applyBoxBlurInPlace(gdiBuf, blurRadius);
     }
+    item.maskImg = std::make_shared<ImageBuffer>(std::move(gdiBuf));
 }
 
-void PresenterSession::ensureDesktopSnap() {
+bool PresenterSession::hasMagnifierItem() const {
+    for (const auto& it : items_) {
+        if (it.tool == Tool::Magnifier) return true;
+    }
+    return false;
+}
+
+void PresenterSession::releaseDesktopSnap() {
+    desktopSnapBrush_.Reset();
+    desktopSnapBmp_.Reset();
+    desktopSnap_.reset();
+    desktopSnapDirty_ = true;
+}
+
+void PresenterSession::ensureDesktopSnap(bool needGpuBitmap) {
     if (!ensureSurface()) return;
     int w = rectW(virtualBounds_);
     int h = rectH(virtualBounds_);
@@ -1497,6 +1561,7 @@ void PresenterSession::ensureDesktopSnap() {
         }
     }
 
+    if (!needGpuBitmap) return;
     ID2D1RenderTarget* rt = activeCanvasRt();
     if (!rt) return;
     if (!desktopSnapBmp_ && !desktopSnap_.empty()) {
@@ -2931,7 +2996,7 @@ void PresenterSession::applySubSliderFromX(int x) {
                 const ULONGLONG nowMs = GetTickCount64();
                 if (nowMs - lastDragRenderMs_ >= 12) {
                     lastDragRenderMs_ = nowMs;
-                    ensureDesktopSnap();
+                    ensureDesktopSnap(false);
                     buildMaskPatch(it);
                 } else {
                     if (subBarHwnd_) InvalidateRect(subBarHwnd_, nullptr, FALSE);
@@ -3007,18 +3072,19 @@ void PresenterSession::renderCanvas() {
         auto normR = D2D1::RectF(std::min(it.start.x, it.end.x), std::min(it.start.y, it.end.y),
                                  std::max(it.start.x, it.end.x), std::max(it.start.y, it.end.y));
         if (it.tool == Tool::SmartErase) {
-            if (!it.maskImg.empty()) {
+            if (hasImage(it.maskImg)) {
+                const auto& mImg = *it.maskImg;
                 D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
                 ComPtr<ID2D1Bitmap> bmp;
-                if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(it.maskImg.width, it.maskImg.height),
-                                               it.maskImg.pixels.data(), static_cast<UINT32>(it.maskImg.stride()),
+                if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(mImg.width, mImg.height),
+                                               mImg.pixels.data(), static_cast<UINT32>(mImg.stride()),
                                                bp, &bmp))) {
                     D2D1_RECT_F dst = D2D1::RectF(
                         it.maskOrigin.x,
                         it.maskOrigin.y,
-                        it.maskOrigin.x + static_cast<float>(it.maskImg.width) * it.maskScaleX,
-                        it.maskOrigin.y + static_cast<float>(it.maskImg.height) * it.maskScaleY);
+                        it.maskOrigin.x + static_cast<float>(mImg.width) * it.maskScaleX,
+                        it.maskOrigin.y + static_cast<float>(mImg.height) * it.maskScaleY);
                     rt->DrawBitmap(bmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                 }
             } else if (isDraft) {
@@ -3051,16 +3117,20 @@ void PresenterSession::renderCanvas() {
             return;
         }
         if (it.tool == Tool::Mosaic || it.tool == Tool::Blur) {
-            if (!it.maskImg.empty()) {
+            if (hasImage(it.maskImg)) {
+                const auto& mImg = *it.maskImg;
+                const D2D1_BITMAP_INTERPOLATION_MODE interpMode = (it.tool == Tool::Mosaic)
+                    ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                    : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
                 D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
                 ComPtr<ID2D1Bitmap> bmp;
-                if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(it.maskImg.width, it.maskImg.height),
-                                               it.maskImg.pixels.data(), static_cast<UINT32>(it.maskImg.stride()),
+                if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(mImg.width, mImg.height),
+                                               mImg.pixels.data(), static_cast<UINT32>(mImg.stride()),
                                                bp, &bmp))) {
                     if (!it.pts.empty()) {
                         D2D1_BITMAP_BRUSH_PROPERTIES bbp = D2D1::BitmapBrushProperties(
-                            D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                            D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, interpMode);
                         ComPtr<ID2D1BitmapBrush> mBr;
                         if (SUCCEEDED(rt->CreateBitmapBrush(bmp.Get(), bbp, &mBr))) {
                             mBr->SetTransform(D2D1::Matrix3x2F::Scale(it.maskScaleX, it.maskScaleY) *
@@ -3081,8 +3151,17 @@ void PresenterSession::renderCanvas() {
                                 }
                             }
                         }
+                    } else if (it.tool == Tool::Mosaic && it.maskScaleX > 1.0f) {
+                        const D2D1_RECT_F gridDst = D2D1::RectF(
+                            it.maskOrigin.x,
+                            it.maskOrigin.y,
+                            it.maskOrigin.x + static_cast<float>(mImg.width) * it.maskScaleX,
+                            it.maskOrigin.y + static_cast<float>(mImg.height) * it.maskScaleY);
+                        rt->PushAxisAlignedClip(normR, D2D1_ANTIALIAS_MODE_ALIASED);
+                        rt->DrawBitmap(bmp.Get(), gridDst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+                        rt->PopAxisAlignedClip();
                     } else {
-                        rt->DrawBitmap(bmp.Get(), normR, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                        rt->DrawBitmap(bmp.Get(), normR, 1.0f, interpMode);
                     }
                 }
             } else if (isDraft && it.pts.empty()) {
@@ -3884,7 +3963,7 @@ void PresenterSession::renderCanvas() {
                 gpu_.reset();
             }
             if (initGpuSurface()) {
-                if (!desktopSnap_.empty()) ensureDesktopSnap();
+                if (!desktopSnap_.empty() && hasMagnifierItem()) ensureDesktopSnap(true);
                 dirty_ = true;
             } else {
                 // GPU 重建失败（TDR 重置中/驱动异常）：无缝回退到 WS_EX_LAYERED 软件画布，绝不永久冻结。
@@ -3912,7 +3991,7 @@ void PresenterSession::renderCanvas() {
                     if (subBarHwnd_) SetWindowLongPtrW(subBarHwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(canvasHwnd_));
                     if (outlineBarHwnd_) SetWindowLongPtrW(outlineBarHwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(canvasHwnd_));
                     ensureSurface();
-                    if (!desktopSnap_.empty()) ensureDesktopSnap();
+                    if (!desktopSnap_.empty() && hasMagnifierItem()) ensureDesktopSnap(true);
                     renderCanvas(); // 立即用软件管线画出首帧，跳过末尾 dirty_ = false
                     return;
                 } else {
@@ -4916,6 +4995,9 @@ void PresenterSession::onMainButtonClick(int idx) {
     case MbBoard:
         board_ = (board_ == BoardMode::Transparent) ? BoardMode::White
                : (board_ == BoardMode::White ? BoardMode::Black : BoardMode::Transparent);
+        if (board_ != BoardMode::Transparent) {
+            releaseDesktopSnap();
+        }
         dirty_ = true;
         break;
     case MbLaser:
@@ -4961,6 +5043,9 @@ void PresenterSession::onMainButtonClick(int idx) {
         if (!items_.empty()) {
             pushUndo();
             items_.clear();
+        }
+        if (tool_ != Tool::Magnifier) {
+            releaseDesktopSnap();
         }
         laserStrokes_.clear();
         layoutSubBar();
@@ -6232,7 +6317,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 if (hit == selectedItem_) {
                     if (items_[hit].tool == Tool::Magnifier || items_[hit].tool == Tool::Mosaic ||
                         items_[hit].tool == Tool::Blur || items_[hit].tool == Tool::SmartErase) {
-                        ensureDesktopSnap();
+                        ensureDesktopSnap(items_[hit].tool == Tool::Magnifier);
                     }
                     itemDragLast_ = pt;
                     itemDragUndoPushed_ = false;
@@ -6282,7 +6367,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
         if (tool_ != Tool::None && tool_ != Tool::Spotlight && tool_ != Tool::Watermark) {
             if (tool_ == Tool::Magnifier || tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase) {
-                ensureDesktopSnap();
+                ensureDesktopSnap(tool_ == Tool::Magnifier);
             }
             drawing_ = true;
             shiftLineActive_ = false;
@@ -6608,7 +6693,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                             items_[selectedItem_].tool == Tool::Mosaic ||
                             items_[selectedItem_].tool == Tool::Blur ||
                             items_[selectedItem_].tool == Tool::SmartErase) {
-                            ensureDesktopSnap();
+                            ensureDesktopSnap(items_[selectedItem_].tool == Tool::Magnifier);
                         }
                         pushUndo();
                         itemDragUndoPushed_ = true;
@@ -6632,7 +6717,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     laserPropActive_ = false;
                     layoutSubBar();
                     if (tool_ == Tool::Magnifier || tool_ == Tool::Mosaic || tool_ == Tool::Blur || tool_ == Tool::SmartErase) {
-                        ensureDesktopSnap();
+                        ensureDesktopSnap(tool_ == Tool::Magnifier);
                     }
                     drawing_ = true;
                     shiftLineActive_ = false;
@@ -6964,7 +7049,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     if (needPatch) {
                         buildMaskPatch(draftItem_);
                     }
-                    if (!needPatch || !draftItem_.maskImg.empty()) {
+                    if (!needPatch || hasImage(draftItem_.maskImg)) {
                         pushUndo();
                         items_.push_back(std::move(draftItem_));
                         selectedItem_ = -1;
@@ -7055,7 +7140,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             const float nextS = wheelScaleStep(items_[selectedItem_].maskStrength, delta, 1.0f, 1.0f, kMaxMaskStrength);
             pushWheelUndoOnce(selectedItem_);
             items_[selectedItem_].maskStrength = nextS;
-            ensureDesktopSnap();
+            ensureDesktopSnap(false);
             buildMaskPatch(items_[selectedItem_]);
             dirty_ = true;
             renderCanvas();

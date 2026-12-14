@@ -88,6 +88,10 @@ struct ImageBuffer {
     }
 };
 
+inline bool hasImage(const std::shared_ptr<const ImageBuffer>& img) {
+    return img && !img->empty();
+}
+
 // 全局按需 D2D/DWrite/WIC 工厂（静态生命周期，体积极小）
 // 注意：OCR/翻译工作线程、后台 I/O 线程也会按需 init()，因此必须用锁保护，
 // 且 D2D 工厂取 MULTI_THREADED 版本，避免多线程创建资源时踩单线程工厂的未定义行为。

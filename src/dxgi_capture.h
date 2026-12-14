@@ -20,6 +20,9 @@ public:
     // 若 outFrameUpdated 非空，仅当显卡确实提交了新帧时置为 true（静止画面可零拷贝跳过后续处理）
     bool captureRectToBgra(const RECT& screenRect, uint32_t* dstBgra, bool* outFrameUpdated = nullptr);
 
+    // 仅释放 CPU 侧整屏帧缓存（保留 D3D11/DXGI 管线以维持下次抓屏秒开）
+    void clearFrameCache();
+
     // 显式释放全部 D3D11 / DXGI COM 资源（必须在 CoUninitialize 之前调用）
     void release();
 

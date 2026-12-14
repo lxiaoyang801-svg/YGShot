@@ -1,4 +1,5 @@
 #include "overlay.h"
+#include "dxgi_capture.h"
 #include "lang.h"
 #include "settings.h"
 #include "overlay_pack.h"
@@ -325,6 +326,7 @@ void OverlayWindow::close() {
         ShowWindow(hwnd_, SW_HIDE);
     }
     screenImg_.reset();
+    DxgiCapturer::instance().clearFrameCache();
     selRegion_.clear();
     clearMergedState();
     addingRegion_ = false;
@@ -699,25 +701,28 @@ bool OverlayWindow::ensureMergedBitmap() {
     if (!mergedMode_ || mergedImg_.empty() || !rt_) return false;
     if (mergedBmp_) return true;
 
-    ImageBuffer upload = mergedImg_;
+    const ImageBuffer* srcPtr = &mergedImg_;
+    ImageBuffer premulBuf;
     if (mergedHasAlpha_) {
-        for (size_t i = 0; i < upload.pixels.size(); i += 4) {
-            const uint32_t a = upload.pixels[i + 3];
+        premulBuf = mergedImg_;
+        for (size_t i = 0; i < premulBuf.pixels.size(); i += 4) {
+            const uint32_t a = premulBuf.pixels[i + 3];
             if (a == 0) {
-                upload.pixels[i + 0] = upload.pixels[i + 1] = upload.pixels[i + 2] = 0;
+                premulBuf.pixels[i + 0] = premulBuf.pixels[i + 1] = premulBuf.pixels[i + 2] = 0;
             } else if (a < 255) {
-                upload.pixels[i + 0] = static_cast<uint8_t>((upload.pixels[i + 0] * a + 127) / 255);
-                upload.pixels[i + 1] = static_cast<uint8_t>((upload.pixels[i + 1] * a + 127) / 255);
-                upload.pixels[i + 2] = static_cast<uint8_t>((upload.pixels[i + 2] * a + 127) / 255);
+                premulBuf.pixels[i + 0] = static_cast<uint8_t>((premulBuf.pixels[i + 0] * a + 127) / 255);
+                premulBuf.pixels[i + 1] = static_cast<uint8_t>((premulBuf.pixels[i + 1] * a + 127) / 255);
+                premulBuf.pixels[i + 2] = static_cast<uint8_t>((premulBuf.pixels[i + 2] * a + 127) / 255);
             }
         }
+        srcPtr = &premulBuf;
     }
     D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
                           mergedHasAlpha_ ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
         96.0f, 96.0f);
-    return SUCCEEDED(rt_->CreateBitmap(D2D1::SizeU(upload.width, upload.height),
-                                       upload.pixels.data(), static_cast<UINT32>(upload.stride()),
+    return SUCCEEDED(rt_->CreateBitmap(D2D1::SizeU(srcPtr->width, srcPtr->height),
+                                       srcPtr->pixels.data(), static_cast<UINT32>(srcPtr->stride()),
                                        bp, &mergedBmp_)) && mergedBmp_;
 }
 
@@ -801,7 +806,7 @@ void OverlayWindow::bakeSmartEraseForActiveCanvas(Annotation& item) const {
     // 构造不含水印的局部文档副本以支持合并图上连续抹除
     AnnotationDocument localDoc;
     for (const auto& existing : doc_.items()) {
-        if (&existing == &item || existing.type != ToolType::SmartErase || existing.erasePatch.empty()) continue;
+        if (&existing == &item || existing.type != ToolType::SmartErase || !hasImage(existing.erasePatch)) continue;
         Annotation copy = existing;
         copy.start.x -= ox; copy.start.y -= oy;
         copy.end.x   -= ox; copy.end.y   -= oy;
@@ -812,7 +817,7 @@ void OverlayWindow::bakeSmartEraseForActiveCanvas(Annotation& item) const {
     localDoc.bakeSmartErase(local, mergedImg_);
     item.erasePatch = std::move(local.erasePatch);
     item.eraseRect = local.eraseRect;
-    if (!item.erasePatch.empty()) {
+    if (hasImage(item.erasePatch)) {
         OffsetRect(&item.eraseRect, selRect_.left, selRect_.top);
     }
 }
@@ -2640,7 +2645,7 @@ void OverlayWindow::render() {
             shifted.end.x   -= ox; shifted.end.y   -= oy;
             shifted.angleEnd.x -= ox; shifted.angleEnd.y -= oy;
             for (auto& pt : shifted.points) { pt.x -= ox; pt.y -= oy; }
-            if (!shifted.erasePatch.empty()) OffsetRect(&shifted.eraseRect, -selRect_.left, -selRect_.top);
+            if (hasImage(shifted.erasePatch)) OffsetRect(&shifted.eraseRect, -selRect_.left, -selRect_.top);
             D2D1_MATRIX_3X2_F oldXf{};
             rt_->GetTransform(&oldXf);
             rt_->SetTransform(D2D1::Matrix3x2F::Translation(ox, oy) * oldXf);

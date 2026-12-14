@@ -551,8 +551,16 @@ public:
     }
 
     void setVisible(bool visible) {
-        if (!visible) origPreview_.close();
-        if (hwnd_) ShowWindow(hwnd_, visible ? SW_SHOWNA : SW_HIDE);
+        if (!visible) {
+            origPreview_.close();
+            if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
+            discardRenderTarget();
+            return;
+        }
+        if (hwnd_) {
+            ShowWindow(hwnd_, SW_SHOWNA);
+            requestRepaint();
+        }
     }
 
     void setClickThrough(bool enable) {
@@ -865,6 +873,13 @@ private:
                         uploadImageTiles(activeRt, mipImgs_[static_cast<size_t>(mipIdx)], mipTiles_[static_cast<size_t>(mipIdx)], layeredPerPixel_);
                     }
                 }
+            } else if (scale_ >= 0.85f && (!mipTiles_.empty() || !mipImgs_.empty())) {
+                // 滞回释放（<65% 构建，>=85% 回收）：避免临界点抖动，同时归还 Mip 显存与 CPU 金字塔内存
+                mipTiles_.clear();
+                mipTiles_.shrink_to_fit();
+                mipImgs_.clear();
+                mipImgs_.shrink_to_fit();
+                mipsBuilt_ = false;
             }
 
             if (mipIdx >= 0 && !mipTiles_[static_cast<size_t>(mipIdx)].empty()) {

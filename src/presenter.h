@@ -86,8 +86,8 @@ private:
         // 水印专用参数
         float watermarkAngle = -30.0f;
         float watermarkOpacity = 0.25f;
-        // 马赛克/高斯模糊专用局部处理后像素块（BGRA 32bpp）及在画布上的左上角原点与缩放比
-        ImageBuffer maskImg;
+        // 马赛克/高斯模糊/智能橡皮擦局部处理后像素块（COW 共享，撤销栈零像素拷贝）及原点/缩放比
+        std::shared_ptr<const ImageBuffer> maskImg;
         D2D1_POINT_2F maskOrigin{ 0.0f, 0.0f };
         float maskScaleX = 1.0f;
         float maskScaleY = 1.0f;
@@ -201,7 +201,9 @@ private:
     bool pickFontFamily(const std::wstring& currentFamily, POINT screenPt, std::wstring& outFamily,
                         const RECT* excludeScreenRect = nullptr);
     void buildMaskPatch(PresItem& item);
-    void ensureDesktopSnap();
+    void ensureDesktopSnap(bool needGpuBitmap = false);
+    void releaseDesktopSnap();
+    bool hasMagnifierItem() const;
     int nextStepNumber() const;
     D2D1_SIZE_F textSizeOf(const PresItem& it) const;
     D2D1_RECT_F boundsOfItem(const PresItem& it) const;

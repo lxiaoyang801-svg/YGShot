@@ -477,8 +477,11 @@ D2D1_SIZE_F AnnotationDocument::textBoundsFor(const std::wstring& text, float fo
 
 void AnnotationDocument::clear() {
     items_.clear();
+    items_.shrink_to_fit();
     undoStack_.clear();
+    undoStack_.shrink_to_fit();
     redoStack_.clear();
+    redoStack_.shrink_to_fit();
 }
 
 void AnnotationDocument::pushUndoSnapshot() {
@@ -527,7 +530,7 @@ void AnnotationDocument::moveAt(int index, float dx, float dy) {
         pt.x += dx;
         pt.y += dy;
     }
-    if (a.type == ToolType::SmartErase && !a.erasePatch.empty()) {
+    if (a.type == ToolType::SmartErase && hasImage(a.erasePatch)) {
         int ix = static_cast<int>(std::lround(dx));
         int iy = static_cast<int>(std::lround(dy));
         OffsetRect(&a.eraseRect, ix, iy);
@@ -538,31 +541,56 @@ void AnnotationDocument::bakeSmartErase(Annotation& item, const ImageBuffer& bas
     if (item.type != ToolType::SmartErase || baseImg.empty()) return;
     item.erasePatch.reset();
 
-    // 检查是否已有先前的 SmartErase 补丁：若有，先将其合入工作副本以支持连续多次无缝消除（跳过自身防止移动/重算自污染）
+    // 检查是否已有先前的 SmartErase 补丁：若有，仅在当前目标外扩 128px 局部 ROI 内叠合（strict > smart_erase 最大 92px 采样半径），
+    // 消除整屏深拷贝峰值，同时保持算法上下文像素与整屏完全等价。
     bool hasPrior = false;
     for (const auto& existing : items_) {
-        if (&existing != &item && existing.type == ToolType::SmartErase && !existing.erasePatch.empty()) {
+        if (&existing != &item && existing.type == ToolType::SmartErase && hasImage(existing.erasePatch)) {
             hasPrior = true;
             break;
         }
     }
 
-    ImageBuffer tmpBuf;
-    const ImageBuffer* srcImg = &baseImg;
+    ImageBuffer patchBuf;
+    bool ok = false;
     if (hasPrior) {
-        tmpBuf = baseImg;
+        constexpr int kSafePad = 128;
+        float bx0 = 0.0f, by0 = 0.0f, bx1 = 0.0f, by1 = 0.0f;
+        if (!item.points.empty()) {
+            const float halfD = maskBrushDiameter(item.strokeWidth) * 0.5f + 4.0f;
+            bx0 = bx1 = item.points[0].x;
+            by0 = by1 = item.points[0].y;
+            for (const auto& pt : item.points) {
+                bx0 = std::min(bx0, pt.x); by0 = std::min(by0, pt.y);
+                bx1 = std::max(bx1, pt.x); by1 = std::max(by1, pt.y);
+            }
+            bx0 -= halfD; by0 -= halfD; bx1 += halfD; by1 += halfD;
+        } else {
+            D2D1_RECT_F nr = makeNormRectF(item.start, item.end);
+            bx0 = nr.left; by0 = nr.top; bx1 = nr.right; by1 = nr.bottom;
+        }
+        const int rx0 = std::clamp(static_cast<int>(std::floor(bx0)) - kSafePad, 0, baseImg.width - 1);
+        const int ry0 = std::clamp(static_cast<int>(std::floor(by0)) - kSafePad, 0, baseImg.height - 1);
+        const int rx1 = std::clamp(static_cast<int>(std::ceil(bx1)) + kSafePad, rx0 + 1, baseImg.width);
+        const int ry1 = std::clamp(static_cast<int>(std::ceil(by1)) + kSafePad, ry0 + 1, baseImg.height);
+        ImageBuffer roiBuf = cropImage(baseImg, RECT{ rx0, ry0, rx1, ry1 });
+        if (roiBuf.empty()) return;
+
         for (const auto& existing : items_) {
-            if (&existing == &item || existing.type != ToolType::SmartErase || existing.erasePatch.empty()) continue;
-            const auto& p = existing.erasePatch;
+            if (&existing == &item || existing.type != ToolType::SmartErase || !hasImage(existing.erasePatch)) continue;
+            const auto& p = *existing.erasePatch;
             const RECT& er = existing.eraseRect;
+            if (er.right <= rx0 || er.left >= rx1 || er.bottom <= ry0 || er.top >= ry1) continue;
             for (int y = 0; y < p.height; ++y) {
-                int dy = er.top + y;
-                if (dy < 0 || dy >= tmpBuf.height) continue;
+                const int gy = er.top + y;
+                if (gy < ry0 || gy >= ry1) continue;
+                const int dy = gy - ry0;
                 const uint8_t* sRow = p.pixels.data() + static_cast<size_t>(y) * p.stride();
-                uint8_t* dRow = tmpBuf.pixels.data() + static_cast<size_t>(dy) * tmpBuf.stride();
+                uint8_t* dRow = roiBuf.pixels.data() + static_cast<size_t>(dy) * roiBuf.stride();
                 for (int x = 0; x < p.width; ++x) {
-                    int dx = er.left + x;
-                    if (dx < 0 || dx >= tmpBuf.width) continue;
+                    const int gx = er.left + x;
+                    if (gx < rx0 || gx >= rx1) continue;
+                    const int dx = gx - rx0;
                     uint8_t a = sRow[x * 4 + 3];
                     if (a == 0) continue;
                     if (a == 255) {
@@ -580,15 +608,34 @@ void AnnotationDocument::bakeSmartErase(Annotation& item, const ImageBuffer& bas
                 }
             }
         }
-        srcImg = &tmpBuf;
-    }
-
-    if (!item.points.empty()) {
-        computeSmartEraseStroke(*srcImg, item.points, maskBrushDiameter(item.strokeWidth),
-                                item.erasePatch, item.eraseRect);
+        if (!item.points.empty()) {
+            std::vector<D2D1_POINT_2F> localPts;
+            localPts.reserve(item.points.size());
+            for (const auto& pt : item.points) {
+                localPts.push_back(D2D1::Point2F(pt.x - static_cast<float>(rx0), pt.y - static_cast<float>(ry0)));
+            }
+            ok = computeSmartEraseStroke(roiBuf, localPts, maskBrushDiameter(item.strokeWidth),
+                                         patchBuf, item.eraseRect);
+        } else {
+            D2D1_RECT_F nr = makeNormRectF(item.start, item.end);
+            nr.left -= static_cast<float>(rx0);   nr.right -= static_cast<float>(rx0);
+            nr.top  -= static_cast<float>(ry0);   nr.bottom -= static_cast<float>(ry0);
+            ok = computeSmartEraseRect(roiBuf, nr, patchBuf, item.eraseRect);
+        }
+        if (ok && !patchBuf.empty()) {
+            OffsetRect(&item.eraseRect, rx0, ry0);
+        }
     } else {
-        computeSmartEraseRect(*srcImg, makeNormRectF(item.start, item.end),
-                              item.erasePatch, item.eraseRect);
+        if (!item.points.empty()) {
+            ok = computeSmartEraseStroke(baseImg, item.points, maskBrushDiameter(item.strokeWidth),
+                                         patchBuf, item.eraseRect);
+        } else {
+            ok = computeSmartEraseRect(baseImg, makeNormRectF(item.start, item.end),
+                                       patchBuf, item.eraseRect);
+        }
+    }
+    if (ok && !patchBuf.empty()) {
+        item.erasePatch = std::make_shared<ImageBuffer>(std::move(patchBuf));
     }
 }
 
@@ -1585,13 +1632,14 @@ void AnnotationDocument::drawItem(ID2D1RenderTarget* rt, const ImageBuffer& full
         break;
     }
     case ToolType::SmartErase: {
-        if (!a.erasePatch.empty()) {
+        if (hasImage(a.erasePatch)) {
+            const auto& ep = *a.erasePatch;
             D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
                 D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
             ComPtr<ID2D1Bitmap> bmp;
-            if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(a.erasePatch.width, a.erasePatch.height),
-                                           a.erasePatch.pixels.data(),
-                                           static_cast<UINT32>(a.erasePatch.stride()), bp, &bmp))) {
+            if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(ep.width, ep.height),
+                                           ep.pixels.data(),
+                                           static_cast<UINT32>(ep.stride()), bp, &bmp))) {
                 D2D1_RECT_F dst = D2D1::RectF(
                     static_cast<float>(a.eraseRect.left) + off.x,
                     static_cast<float>(a.eraseRect.top) + off.y,
@@ -2148,7 +2196,7 @@ ImageBuffer AnnotationDocument::composeOnMerged(const ImageBuffer& mergedBase, c
             shifted.end.x   -= ox; shifted.end.y   -= oy;
             shifted.angleEnd.x -= ox; shifted.angleEnd.y -= oy;
             for (auto& pt : shifted.points) { pt.x -= ox; pt.y -= oy; }
-            if (!shifted.erasePatch.empty()) OffsetRect(&shifted.eraseRect, -iox, -ioy);
+            if (hasImage(shifted.erasePatch)) OffsetRect(&shifted.eraseRect, -iox, -ioy);
             drawItem(rt.Get(), mergedBase, shifted, false, D2D1::Point2F(0.0f, 0.0f));
         }
     }

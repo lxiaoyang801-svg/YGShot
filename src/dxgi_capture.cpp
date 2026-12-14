@@ -100,6 +100,15 @@ DxgiCapturer::~DxgiCapturer() {
     release();
 }
 
+void DxgiCapturer::clearFrameCache() {
+    for (auto& o : outputs_) {
+        if (!o) continue;
+        o->lastFrame.clear();
+        o->lastFrame.shrink_to_fit();
+        o->hasLastFrame = false;
+    }
+}
+
 void DxgiCapturer::release() {
     for (auto& o : outputs_) {
         if (o) o->reset();
