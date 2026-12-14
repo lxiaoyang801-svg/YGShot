@@ -331,6 +331,13 @@ struct SmartSelector::Impl {
             BuildResult res = BuildResult::Failed;
             if (found && target) res = buildTree(target, vBounds, winLocal, nodes);
 
+            bool alive = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                alive = active_ && (sid_ == sid);
+            }
+            if (!alive) continue;
+
             {
                 std::lock_guard<std::mutex> lk(treeMu_);
                 WinTree& slot = trees_[target];
@@ -343,12 +350,6 @@ struct SmartSelector::Impl {
                     slot.ready = true;  // Empty 也算就绪：自绘窗口本来就没有子元素几何
                 }
                 slot.nodes = std::move(nodes);
-            }
-
-            bool alive = false;
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                alive = active_ && (sid_ == sid);
             }
             if (alive && notify && msg) PostMessageW(notify, msg, 0, 0);
         }

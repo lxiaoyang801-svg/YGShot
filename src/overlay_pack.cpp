@@ -426,6 +426,10 @@ bool extractZipMemoryToDir(const uint8_t* zipData, size_t zipSize, const std::ws
         uint16_t lfhExtraLen = rd16(zipData + lfhOff + 28);
         size_t dataOff = static_cast<size_t>(lfhOff) + 30 + lfhNameLen + lfhExtraLen;
         if (dataOff + compSz > zipSize) return fail(L"ZIP 文件数据越界");
+        if (uncompSz > 512ull * 1024 * 1024 ||
+            (method == 8 && compSz > 0 && static_cast<uint64_t>(uncompSz) / compSz > 1000)) {
+            return fail(L"ZIP 文件解压尺寸异常");
+        }
 
         std::vector<uint8_t> outBuf(uncompSz);
         if (method == 0) {
@@ -454,7 +458,10 @@ bool extractZipMemoryToDir(const uint8_t* zipData, size_t zipSize, const std::ws
             DeleteFileW(tmpFile.c_str());
             return fail(L"写入释放文件不完整");
         }
-        MoveFileExW(tmpFile.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING);
+        if (!MoveFileExW(tmpFile.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(tmpFile.c_str());
+            return fail(L"释放组件文件失败");
+        }
     }
     return true;
 }

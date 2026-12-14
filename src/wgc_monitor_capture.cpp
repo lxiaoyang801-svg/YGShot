@@ -304,12 +304,10 @@ struct WgcMonitorCapturer::Impl {
 
         for (UINT adapterIndex = 0;; ++adapterIndex) {
             ComPtr<IDXGIAdapter1> adapter;
-            if (factory->EnumAdapters1(adapterIndex, &adapter) == DXGI_ERROR_NOT_FOUND) break;
-            if (!adapter) continue;
+            if (FAILED(factory->EnumAdapters1(adapterIndex, &adapter)) || !adapter) break;
             for (UINT outputIndex = 0;; ++outputIndex) {
                 ComPtr<IDXGIOutput> output;
-                if (adapter->EnumOutputs(outputIndex, &output) == DXGI_ERROR_NOT_FOUND) break;
-                if (!output) continue;
+                if (FAILED(adapter->EnumOutputs(outputIndex, &output)) || !output) break;
                 DXGI_OUTPUT_DESC desc{};
                 if (FAILED(output->GetDesc(&desc)) || desc.Monitor != monitor) continue;
                 ComPtr<IDXGIOutput6> output6;

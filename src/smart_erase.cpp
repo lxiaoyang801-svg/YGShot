@@ -676,23 +676,36 @@ bool computeSmartEraseStroke(const ImageBuffer& fullImg, const std::vector<D2D1_
 
     const float rad2 = rad * rad;
     std::vector<uint8_t> mask(static_cast<size_t>(w) * h, 0);
-    for (int y = 0; y < h; ++y) {
-        float py = static_cast<float>(y0 + y) + 0.5f;
-        for (int x = 0; x < w; ++x) {
-            float px = static_cast<float>(x0 + x) + 0.5f;
-            bool inside = false;
-            if (points.size() == 1) {
-                float dx = px - points[0].x, dy = py - points[0].y;
-                inside = (dx * dx + dy * dy <= rad2);
-            } else {
-                for (size_t k = 1; k < points.size(); ++k) {
-                    if (distPtToSegSq(px, py, points[k - 1].x, points[k - 1].y, points[k].x, points[k].y) <= rad2) {
-                        inside = true;
-                        break;
+    if (points.size() == 1) {
+        for (int y = 0; y < h; ++y) {
+            float py = static_cast<float>(y0 + y) + 0.5f;
+            float dy = py - points[0].y;
+            for (int x = 0; x < w; ++x) {
+                float px = static_cast<float>(x0 + x) + 0.5f;
+                float dx = px - points[0].x;
+                if (dx * dx + dy * dy <= rad2) mask[static_cast<size_t>(y) * w + x] = 1;
+            }
+        }
+    } else {
+        // 逐线段仅扫描该线段外扩 rad 的局部包围盒：与全框遍历逐像素数学等价，复杂度由 O(W*H*N) 降至近似线性
+        for (size_t k = 1; k < points.size(); ++k) {
+            const float ax = points[k - 1].x, ay = points[k - 1].y;
+            const float bx = points[k].x,     by = points[k].y;
+            const int sx0 = std::clamp(static_cast<int>(std::floor(std::min(ax, bx) - rad)) - x0, 0, w);
+            const int sy0 = std::clamp(static_cast<int>(std::floor(std::min(ay, by) - rad)) - y0, 0, h);
+            const int sx1 = std::clamp(static_cast<int>(std::ceil(std::max(ax, bx) + rad)) - x0, sx0, w);
+            const int sy1 = std::clamp(static_cast<int>(std::ceil(std::max(ay, by) + rad)) - y0, sy0, h);
+            for (int y = sy0; y < sy1; ++y) {
+                float py = static_cast<float>(y0 + y) + 0.5f;
+                uint8_t* mRow = mask.data() + static_cast<size_t>(y) * w;
+                for (int x = sx0; x < sx1; ++x) {
+                    if (mRow[x]) continue;
+                    float px = static_cast<float>(x0 + x) + 0.5f;
+                    if (distPtToSegSq(px, py, ax, ay, bx, by) <= rad2) {
+                        mRow[x] = 1;
                     }
                 }
             }
-            if (inside) mask[static_cast<size_t>(y) * w + x] = 1;
         }
     }
     return solveSmartEraseCore(fullImg, RECT{ x0, y0, x1, y1 }, mask, outPatch, outRect);

@@ -90,10 +90,19 @@ bool sampleIsIdr(IMFSample* sample) {
     ComPtr<IMF2DBuffer> buf2d;
     LONG pitch2d = 0;
     bool locked2d = false;
-    if (FAILED(buffer->Lock(const_cast<BYTE**>(&p), nullptr, &len)) || !p) {
+    bool locked1d = false;
+    HRESULT hrLock = buffer->Lock(const_cast<BYTE**>(&p), nullptr, &len);
+    if (SUCCEEDED(hrLock)) {
+        locked1d = true;
+    }
+    if (!locked1d || !p) {
+        if (locked1d) {
+            buffer->Unlock();
+            locked1d = false;
+        }
         p = nullptr;
         if (SUCCEEDED(buffer->QueryInterface(IID_PPV_ARGS(buf2d.GetAddressOf()))) && buf2d &&
-            SUCCEEDED(buf2d->Lock2D(const_cast<BYTE**>(&p), &pitch2d)) && p) {
+            SUCCEEDED(buf2d->Lock2D(const_cast<BYTE**>(&p), &pitch2d))) {
             locked2d = true;
             DWORD curLen = 0;
             if (SUCCEEDED(buffer->GetCurrentLength(&curLen))) len = curLen;
@@ -101,7 +110,7 @@ bool sampleIsIdr(IMFSample* sample) {
     }
     if (!p || len < 5) {
         if (locked2d) buf2d->Unlock2D();
-        else if (p) buffer->Unlock();
+        else if (locked1d) buffer->Unlock();
         return false;
     }
 

@@ -1838,6 +1838,7 @@ LRESULT RecorderSession::handleFrameMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     case WM_CAPTURECHANGED:
         if (reinterpret_cast<HWND>(lp) != hwnd && dragHandle_ >= 0) {
             dragHandle_ = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     case WM_LBUTTONUP:
