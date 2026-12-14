@@ -184,15 +184,23 @@ bool TranslateEngine::ensurePairLoaded(const std::wstring& packDir, const std::w
 
     // 使用宽字符 SetCurrentDirectoryW 临时切入模型目录，再传纯 ASCII 文件名给 bergamot.dll：
     // 彻底规避任意中文/非 ASCII 路径下非 Unicode CRT 或缺少 8.3 短名导致 bergamot 异常终止的问题
-    wchar_t prevDir[MAX_PATH * 4]{};
-    DWORD prevLen = GetCurrentDirectoryW(ARRAYSIZE(prevDir), prevDir);
+    std::wstring prevDir;
+    if (DWORD need = GetCurrentDirectoryW(0, nullptr); need > 0) {
+        prevDir.resize(need);
+        DWORD got = GetCurrentDirectoryW(need, prevDir.data());
+        if (got > 0 && got < need) {
+            prevDir.resize(got);
+        } else {
+            prevDir.clear();
+        }
+    }
     std::wstring modelDir = cfgPath.parent_path().wstring();
     bool chdirOk = (SetCurrentDirectoryW(modelDir.c_str()) != FALSE);
     if (chdirOk) {
         const char* relPaths[1] = { "config.intgemm8bitalpha.yml" };
         handle_ = initFn_(relPaths, 1);
-        if (prevLen > 0 && prevLen < ARRAYSIZE(prevDir)) {
-            SetCurrentDirectoryW(prevDir);
+        if (!prevDir.empty()) {
+            SetCurrentDirectoryW(prevDir.c_str());
         }
     } else {
         std::wstring shortCfg = toShortPathIfPossible(cfgPath.wstring());

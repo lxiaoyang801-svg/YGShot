@@ -1362,8 +1362,9 @@ struct OcrEngine::Impl {
                         if (!failed.exchange(true)) threadErr = std::move(localErr);
                         break;
                     }
-                    int steps = std::min<int>(static_cast<int>(recDims[1]),
-                                              static_cast<int>((static_cast<int64_t>(rw) * recDims[1]) / W) + 2);
+                    const int maxSteps = static_cast<int>(recDims[1]);
+                    int steps = std::min<int>(maxSteps,
+                                              std::max<int>(8, static_cast<int>((static_cast<int64_t>(rw) * recDims[1]) / W) + 2));
                     OcrLine ln;
                     ln.rc = RECT{ bx.l, bx.t, bx.r, bx.b };
                     ln.score = decodeCtc(logits, steps, static_cast<int>(recDims[2]), ln.text);

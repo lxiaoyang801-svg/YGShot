@@ -288,6 +288,8 @@ std::wstring TranslateClient::pipeName() const {
 }
 
 bool TranslateClient::ensureWorkerRunning(std::wstring& outErr) {
+    static std::mutex spawnMu;
+    std::lock_guard<std::mutex> spawnLock(spawnMu);
     std::wstring pipe = pipeName();
     if (WaitNamedPipeW(pipe.c_str(), 120)) return true;
 

@@ -152,6 +152,7 @@ bool loadImageFileToBuffer(const std::wstring& path, ImageBuffer& out) {
                                 WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
     UINT w = 0, h = 0;
     if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0) return false;
+    if (static_cast<uint64_t>(w) * h > kMaxImagePixels) return false;
     out.width = static_cast<int>(w);
     out.height = static_cast<int>(h);
     out.pixels.resize(static_cast<size_t>(w) * h * 4);
@@ -384,6 +385,12 @@ OcrResult OcrClient::recognize(const ImageBuffer& img, float dpiScale) {
     }
     if (hPipe == INVALID_HANDLE_VALUE) {
         res.error = L"连接 OCR 后台进程失败";
+        return res;
+    }
+
+    if (static_cast<uint64_t>(img.width) * static_cast<uint64_t>(img.height) > 40000000ull) {
+        CloseHandle(hPipe);
+        res.error = L"图像像素超过 OCR 上限（4000 万像素），请缩小选区后重试";
         return res;
     }
 
