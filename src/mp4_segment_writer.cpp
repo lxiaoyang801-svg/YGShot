@@ -21,11 +21,13 @@ namespace {
 
 constexpr DWORD kNoStream = static_cast<DWORD>(-1);
 constexpr int kWriteRetryCount = 2;
-constexpr int kFinalizeStallMs = 5000;
-// 欠帧背压：openscreen FrameSlotClock 精神（不让帧挤成突发），判据用其 finalize 看门狗同款
-// GetStatistics；水位取 1 个 GOP（= fps 帧，与 openscreen CODECAPI_AVEncMPVGOPSize = fps 一致）。
-// 等待上限 50 * 2ms = 100ms，超时仍继续写，由既有重试/续段链兜底，绝不卡死导出。
-constexpr int kBackpressureMaxWaits = 0;
+// 几十分钟长视频收尾写 moov 索引表或慢核显排空 GOP 时需要更充裕的宽限，放宽至 10 秒防误杀。
+constexpr int kFinalizeStallMs = 10000;
+// 硬水位背压：最多允许 SinkWriter 内部积压 32 帧（1080p 约 96MB 上限）。
+// 编码器快时 pending 远小于 32（零等待不拖慢）；慢核显长片时严格锁死内存上限永不 OOM；
+// 若已编码帧数连续 10 秒纹丝不动则判定卡死返回失败，绝不无限死等。
+constexpr ULONGLONG kHardPendingLimit = 32;
+constexpr int kBackpressureStallMs = 10000;
 int gExportInjectFailFrame = -1;
 
 void diagLine(const char* s) {
@@ -49,7 +51,6 @@ Mp4SegmentWriter::~Mp4SegmentWriter() {
 void Mp4SegmentWriter::release() {
     writer_.Reset();
     dxgiMgr_.Reset();
-    usingSharedDxgiMgr_ = false;
     vs_ = kNoStream;
     as_ = kNoStream;
     runtime_ = EncoderRuntime::Unknown;
@@ -87,15 +88,17 @@ bool Mp4SegmentWriter::configureStreams(const SegmentConfig& cfg) {
     if (FAILED(writer_->SetInputMediaType(vs_, iv.Get(), nullptr))) return false;
 
     if (cfg.withAudio) {
-        ComPtr<IMFMediaType> oa, ia;
-        MFCreateMediaType(oa.GetAddressOf());
-        oa->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-        oa->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-        oa->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-        oa->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>(cfg.audioRate));
-        oa->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, static_cast<UINT32>(cfg.audioCh));
-        oa->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, cfg.audioBytesPerSec);
-        if (SUCCEEDED(writer_->AddStream(oa.Get(), &as_))) {
+        auto tryConfigureAudio = [&](UINT32 aBps) -> bool {
+            ComPtr<IMFMediaType> oa, ia;
+            MFCreateMediaType(oa.GetAddressOf());
+            oa->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            oa->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+            oa->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+            oa->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>(cfg.audioRate));
+            oa->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, static_cast<UINT32>(cfg.audioCh));
+            oa->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, aBps);
+            DWORD candAs = kNoStream;
+            if (FAILED(writer_->AddStream(oa.Get(), &candAs))) return false;
             MFCreateMediaType(ia.GetAddressOf());
             ia->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
             ia->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
@@ -104,9 +107,14 @@ bool Mp4SegmentWriter::configureStreams(const SegmentConfig& cfg) {
             ia->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, static_cast<UINT32>(cfg.audioCh));
             ia->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, static_cast<UINT32>(cfg.audioCh) * 2);
             ia->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, static_cast<UINT32>(cfg.audioRate) * cfg.audioCh * 2);
-            if (FAILED(writer_->SetInputMediaType(as_, ia.Get(), nullptr))) as_ = kNoStream;
-        } else {
-            as_ = kNoStream;
+            if (FAILED(writer_->SetInputMediaType(candAs, ia.Get(), nullptr))) return false;
+            as_ = candAs;
+            return true;
+        };
+        if (!tryConfigureAudio(cfg.audioBytesPerSec)) {
+            if (cfg.audioBytesPerSec == 16000 || !tryConfigureAudio(16000)) {
+                as_ = kNoStream;
+            }
         }
     }
     return true;
@@ -128,26 +136,20 @@ bool Mp4SegmentWriter::open(EncoderTier tier, const SegmentConfig& cfg) {
         // 离线导出/续写必须关闭默认实时节流，否则 WriteSample 会被限速到实时节奏。
         attr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
         if (tier == EncoderTier::HardwareFast) {
-            if (cfg.sharedDxgiMgr) {
-                dxgiMgr_ = cfg.sharedDxgiMgr;
-                attr->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgiMgr_.Get());
-                usingSharedDxgiMgr_ = true;
-            } else {
-                // openscreen 做法：独立创建带 VIDEO_SUPPORT 的 D3D 设备 + DXGI 设备管理器，
-                // 交给硬编 MFT 走 DXGI 路径。任何一步失败都不设该属性，无缝降级到原软件路径。
-                ComPtr<ID3D11Device> dev;
-                const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
-                if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-                                               fls, ARRAYSIZE(fls), D3D11_SDK_VERSION,
-                                               dev.GetAddressOf(), nullptr, nullptr)) && dev) {
-                    UINT resetToken = 0;
-                    if (SUCCEEDED(MFCreateDXGIDeviceManager(&resetToken, dxgiMgr_.GetAddressOf())) && dxgiMgr_ &&
-                        SUCCEEDED(dxgiMgr_->ResetDevice(dev.Get(), resetToken))) {
-                        attr->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgiMgr_.Get());
-                    } else {
-                        dxgiMgr_.Reset();
-                    }
+            // openscreen 做法：独立创建带 VIDEO_SUPPORT 的 D3D 设备 + DXGI 设备管理器，
+            // 交给硬编 MFT 走 DXGI 路径。任何一步失败都不设该属性，无缝降级到原软件路径。
+            ComPtr<ID3D11Device> dev;
+            const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+            const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
+            if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                                           fls, ARRAYSIZE(fls), D3D11_SDK_VERSION,
+                                           dev.GetAddressOf(), nullptr, nullptr)) && dev) {
+                UINT resetToken = 0;
+                if (SUCCEEDED(MFCreateDXGIDeviceManager(&resetToken, dxgiMgr_.GetAddressOf())) && dxgiMgr_ &&
+                    SUCCEEDED(dxgiMgr_->ResetDevice(dev.Get(), resetToken))) {
+                    attr->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgiMgr_.Get());
+                } else {
+                    dxgiMgr_.Reset();
                 }
             }
         }
@@ -189,7 +191,8 @@ EncoderRuntime Mp4SegmentWriter::detectRuntime() const {
     }
 }
 
-bool Mp4SegmentWriter::writeVideo(const uint8_t* nv12, size_t bytes, LONGLONG ts, LONGLONG dur, int frameIdx) {
+bool Mp4SegmentWriter::writeVideo(const uint8_t* nv12, size_t bytes, LONGLONG ts, LONGLONG dur, int frameIdx,
+                                  const std::atomic<bool>* cancel) {
     failedFrame_ = -1;
     if (!writer_ || vs_ == kNoStream || !nv12 || bytes == 0) return false;
     if (injectHardFrame_ == frameIdx) {
@@ -197,16 +200,37 @@ bool Mp4SegmentWriter::writeVideo(const uint8_t* nv12, size_t bytes, LONGLONG ts
         return false;
     }
 
-    // 欠帧背压：不让 SinkWriter 内部队列堆成突发（openscreen FrameSlotClock 精神）。
-    // 判据 = qwNumSamplesReceived - qwNumSamplesEncoded，与 openscreen finalize 看门狗同款。
-    const ULONGLONG waterMark = static_cast<ULONGLONG>(cfgFps_ > 0 ? cfgFps_ : 30);
-    for (int guard = 0; guard < kBackpressureMaxWaits; ++guard) {
+    // 硬水位防 OOM 背压：未编码积压 >= 32 帧时等待编码器消化，保证 60 分钟长片与慢核显内存恒定不涨；
+    // 编码器快时一次检查即过（零等待）；连续 10 秒无编码进展则判定卡死返回失败触发降级。
+    {
         MF_SINK_WRITER_STATISTICS st{};
         st.cb = sizeof(st);
-        if (FAILED(writer_->GetStatistics(vs_, &st))) break;
-        if (st.qwNumSamplesReceived <= st.qwNumSamplesEncoded) break;
-        if (st.qwNumSamplesReceived - st.qwNumSamplesEncoded < waterMark) break;
-        Sleep(2);
+        if (SUCCEEDED(writer_->GetStatistics(vs_, &st)) &&
+            st.qwNumSamplesReceived > st.qwNumSamplesEncoded &&
+            st.qwNumSamplesReceived - st.qwNumSamplesEncoded >= kHardPendingLimit) {
+            ULONGLONG lastEncoded = st.qwNumSamplesEncoded;
+            auto lastProgress = std::chrono::steady_clock::now();
+            for (;;) {
+                if (cancel && cancel->load()) return false;
+                Sleep(2);
+                st = {};
+                st.cb = sizeof(st);
+                if (FAILED(writer_->GetStatistics(vs_, &st))) break;
+                if (st.qwNumSamplesReceived <= st.qwNumSamplesEncoded ||
+                    st.qwNumSamplesReceived - st.qwNumSamplesEncoded < kHardPendingLimit) {
+                    break;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (st.qwNumSamplesEncoded != lastEncoded) {
+                    lastEncoded = st.qwNumSamplesEncoded;
+                    lastProgress = now;
+                } else if (now - lastProgress >= std::chrono::milliseconds(kBackpressureStallMs)) {
+                    lastWriteHr_ = E_ABORT;
+                    failedFrame_ = frameIdx;
+                    return false;
+                }
+            }
+        }
     }
 
     ComPtr<IMFMediaBuffer> mb;
@@ -230,85 +254,6 @@ bool Mp4SegmentWriter::writeVideo(const uint8_t* nv12, size_t bytes, LONGLONG ts
     }
     if (FAILED(hr)) {
         // 瞬时拒收（MF_E_NOTACCEPTING 一类）：先 Flush 再短暂重试同一未消费的 sample。
-        writer_->Flush(vs_);
-        for (int i = 0; i < kWriteRetryCount && FAILED(hr); ++i) {
-            Sleep(2);
-            hr = writer_->WriteSample(vs_, smp.Get());
-        }
-    }
-    if (FAILED(hr)) {
-        lastWriteHr_ = hr;
-        failedFrame_ = frameIdx;
-        return false;
-    }
-    lastWriteHr_ = S_OK;
-    return true;
-}
-
-bool Mp4SegmentWriter::writeVideoTexture(ID3D11Texture2D* nv12Tex, LONGLONG ts, LONGLONG dur, int frameIdx) {
-    failedFrame_ = -1;
-    if (!writer_ || vs_ == kNoStream || !nv12Tex) return false;
-    if (injectHardFrame_ == frameIdx) {
-        failedFrame_ = frameIdx;
-        return false;
-    }
-
-    // 硬件编码 MFT 内部异步缓冲多帧（可能超过 3 帧），绝不能把仍在复用池中的纹理直接交给 WriteSample，
-    // 否则后续帧会覆写尚未编码完成的显存表面。这里在同设备显存内快速 CopyResource 到独立纹理，
-    // 生命周期完全由 IMFSample 持有并在编码完成后自动释放，零竞态且零 CPU 拷贝。
-    ComPtr<ID3D11Device> dev;
-    ComPtr<ID3D11DeviceContext> ctx;
-    nv12Tex->GetDevice(dev.GetAddressOf());
-    if (!dev) {
-        failedFrame_ = frameIdx;
-        return false;
-    }
-    dev->GetImmediateContext(ctx.GetAddressOf());
-    if (!ctx) {
-        failedFrame_ = frameIdx;
-        return false;
-    }
-    D3D11_TEXTURE2D_DESC td{};
-    nv12Tex->GetDesc(&td);
-    td.BindFlags = 0;
-    td.MiscFlags = 0;
-    ComPtr<ID3D11Texture2D> sampleTex;
-    HRESULT hr = dev->CreateTexture2D(&td, nullptr, sampleTex.GetAddressOf());
-    if (FAILED(hr) || !sampleTex) {
-        lastWriteHr_ = hr;
-        failedFrame_ = frameIdx;
-        return false;
-    }
-    ctx->CopyResource(sampleTex.Get(), nv12Tex);
-
-    ComPtr<IMFMediaBuffer> dxBuf;
-    hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), sampleTex.Get(), 0, FALSE, dxBuf.GetAddressOf());
-    if (FAILED(hr) || !dxBuf) {
-        lastWriteHr_ = hr;
-        failedFrame_ = frameIdx;
-        return false;
-    }
-    ComPtr<IMF2DBuffer> b2d;
-    if (SUCCEEDED(dxBuf.As(&b2d)) && b2d) {
-        DWORD clen = 0;
-        if (SUCCEEDED(b2d->GetContiguousLength(&clen))) dxBuf->SetCurrentLength(clen);
-    }
-
-    ComPtr<IMFSample> smp;
-    if (FAILED(MFCreateSample(smp.GetAddressOf())) || !smp) {
-        failedFrame_ = frameIdx;
-        return false;
-    }
-    smp->AddBuffer(dxBuf.Get());
-    smp->SetSampleTime(ts);
-    smp->SetSampleDuration(dur);
-
-    hr = writer_->WriteSample(vs_, smp.Get());
-    if (injectFrame_ == frameIdx) {
-        hr = E_FAIL;
-        injectFrame_ = -1;
-    }
-    if (FAILED(hr)) {
         writer_->Flush(vs_);
         for (int i = 0; i < kWriteRetryCount && FAILED(hr); ++i) {
             Sleep(2);

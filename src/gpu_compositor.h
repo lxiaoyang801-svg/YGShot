@@ -56,12 +56,10 @@ public:
 
     // GPU 视频闭环就绪状态（D3D11 VIDEO_SUPPORT + IMFDXGIDeviceManager + ID3D11VideoProcessor）
     // 老旧显卡/虚拟机不支持时自动为 false，调用方无缝回退到 CPU 上传路径。
-    static constexpr int kNv12PoolSize = 3;
+    // 固定 1 块 NV12 输出纹理 + 1 块 Staging，显存恒定 ~25~30MB（适配低配核显与长视频）。
+    static constexpr int kNv12PoolSize = 1;
     bool isGpuVideoPipeReady() const { return gpuVideoPipeReady_; }
     IMFDXGIDeviceManager* dxgiDeviceManager() const { return dxgiMgr_.Get(); }
-    ID3D11Texture2D* nv12PoolTexture(int slot) const {
-        return (slot >= 0 && slot < kNv12PoolSize) ? nv12OutPool_[slot].Get() : nullptr;
-    }
 
     // 合成单帧并读回自顶向下紧密 32bpp BGRA 到 outBgra（长度 outW * outH * 4）
     // 传入递增 srcFrameId / camFrameId 时，若同一源帧连续出现则自动跳过重复显存上传

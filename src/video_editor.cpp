@@ -2009,8 +2009,6 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                     c.audioRate = kExportAudioRate;
                     c.audioCh = kExportAudioCh;
                     c.audioBytesPerSec = 24000;
-                    c.sharedDxgiMgr = (useGpuVideoPipe && tier == EncoderTier::HardwareFast)
-                        ? gpuComp.dxgiDeviceManager() : nullptr;
                     if (!segWriter.open(tier, c)) {
                         DeleteFileW(p.c_str());
                         return false;
@@ -2029,10 +2027,242 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                     payload->error = tr(StrId::EditorErrMp4Create);
                 } else {
 
-                    // 写帧统一走段 writer：内含 WriteSample 重试 + Flush + 失败帧留存。
-                    // 进度按全局帧号推进，切段续写时不跳回 0。
+                    // 增量交错音频推进器：
+                    // 单段导出时由编码线程每推进 500ms 视频同步写入对应 500ms 音频，让 MPEG-4 Sink 边编码边交错刷盘，
+                    // 彻底消除长视频内存囤积、Finalize 失败与偶发无声；触发多段续写时 reset() 后交由 concat 一次性写入。
+                    constexpr size_t kAudioWriteChunkF = 1024;
+                    constexpr size_t kAudioStreamSrcChunkF = static_cast<size_t>(kExportAudioRate) * 4;
+                    struct InterleavedAudioPump {
+                        std::vector<float> srcChunkBuf = std::vector<float>(kAudioStreamSrcChunkF * kExportAudioCh);
+                        std::vector<int16_t> pcm16 = std::vector<int16_t>(kAudioWriteChunkF * kExportAudioCh);
+                        size_t segIdx = 0;
+                        bool segInited = false;
+                        int64_t segOutEnd = 0;
+                        int64_t remainSrcF = 0;
+                        bool isFirstChunkOfSeg = true;
+                        bool isUnitySpeed = true;
+                        size_t overlapOutTarget = 0;
+                        size_t overlapSrcTarget = 0;
+                        std::vector<float> prevTailSrc;
+                        std::vector<float> prevTailOut;
+                        std::vector<float> stretchInputBuf;
+                        int64_t outWrittenFrames = 0;
+                        bool audioError = false;
+
+                        void reset() {
+                            segIdx = 0;
+                            segInited = false;
+                            segOutEnd = 0;
+                            remainSrcF = 0;
+                            isFirstChunkOfSeg = true;
+                            isUnitySpeed = true;
+                            overlapOutTarget = 0;
+                            overlapSrcTarget = 0;
+                            prevTailSrc.clear();
+                            prevTailOut.clear();
+                            outWrittenFrames = 0;
+                            audioError = false;
+                        }
+                    };
+                    InterleavedAudioPump audioPump;
+                    auto pumpAudioUpTo = [&](IMFSinkWriter* sink, DWORD as, int64_t targetOutMs, bool flushAll, bool reportPct) -> bool {
+                        if (!sink || as == static_cast<DWORD>(-1) || !hasAnyAudio || totalOutAudioFrames <= 0) return true;
+                        if (audioPump.audioError) return false;
+
+                        auto writeFloatAudioFrames = [&](const float* data, size_t nFrames) -> bool {
+                            for (size_t off = 0; off < nFrames && !exportCancel_.load(); off += kAudioWriteChunkF) {
+                                const size_t nf = std::min(kAudioWriteChunkF, nFrames - off);
+                                if (data) {
+                                    for (size_t i = 0; i < nf * 2; ++i) {
+                                        float v = data[off * 2 + i];
+                                        audioPump.pcm16[i] = static_cast<int16_t>(std::clamp(std::lround(v * 32767.0f), -32768L, 32767L));
+                                    }
+                                } else {
+                                    std::memset(audioPump.pcm16.data(), 0, nf * kExportAudioCh * sizeof(int16_t));
+                                }
+                                const DWORD bytes = static_cast<DWORD>(nf * kExportAudioCh * sizeof(int16_t));
+                                ComPtr<IMFMediaBuffer> ab;
+                                if (FAILED(MFCreateMemoryBuffer(bytes, ab.GetAddressOf())) || !ab) return false;
+                                BYTE* dst = nullptr;
+                                if (FAILED(ab->Lock(&dst, nullptr, nullptr)) || !dst) return false;
+                                std::memcpy(dst, audioPump.pcm16.data(), bytes);
+                                ab->Unlock();
+                                ab->SetCurrentLength(bytes);
+                                ComPtr<IMFSample> smp;
+                                if (FAILED(MFCreateSample(smp.GetAddressOf())) || !smp) return false;
+                                smp->AddBuffer(ab.Get());
+                                smp->SetSampleTime((audioPump.outWrittenFrames * 10000000LL) / kExportAudioRate);
+                                smp->SetSampleDuration((static_cast<LONGLONG>(nf) * 10000000LL) / kExportAudioRate);
+                                if (FAILED(sink->WriteSample(as, smp.Get()))) return false;
+                                audioPump.outWrittenFrames += static_cast<int64_t>(nf);
+
+                                if (reportPct) {
+                                    int pct = 90 + static_cast<int>((std::min(audioPump.outWrittenFrames, totalOutAudioFrames) * 9) / std::max<int64_t>(1, totalOutAudioFrames));
+                                    if (pct != exportPct_.load()) {
+                                        exportPct_.store(pct);
+                                        if (hwnd_) PostMessageW(hwnd_, WM_EDITOR_EXPORT_PROG, static_cast<WPARAM>(pct), 0);
+                                    }
+                                }
+                            }
+                            return true;
+                        };
+
+                        const int64_t targetFrames = flushAll
+                            ? totalOutAudioFrames
+                            : std::min(totalOutAudioFrames, (targetOutMs * kExportAudioRate) / 1000LL);
+
+                        while (audioPump.segIdx < segs.size() && !exportCancel_.load() && !audioPump.audioError &&
+                               (flushAll || audioPump.outWrittenFrames < targetFrames)) {
+                            const auto& seg = segs[audioPump.segIdx];
+                            if (!audioPump.segInited) {
+                                const int64_t segSrc0 = (seg.srcStartMs * kExportAudioRate) / 1000LL;
+                                const int64_t segSrc1 = (seg.srcEndMs * kExportAudioRate) / 1000LL;
+                                if (segSrc1 <= segSrc0) {
+                                    ++audioPump.segIdx;
+                                    continue;
+                                }
+                                const int64_t segOut0 = (seg.outStartMs * kExportAudioRate) / 1000LL;
+                                audioPump.segOutEnd = std::min(totalOutAudioFrames, (seg.outEndMs * kExportAudioRate) / 1000LL);
+                                if (segOut0 > audioPump.outWrittenFrames) {
+                                    if (!writeFloatAudioFrames(nullptr, static_cast<size_t>(segOut0 - audioPump.outWrittenFrames))) {
+                                        audioPump.audioError = true;
+                                        break;
+                                    }
+                                }
+                                audioReader.seekToFrame(segSrc0);
+                                audioPump.remainSrcF = segSrc1 - segSrc0;
+                                audioPump.isFirstChunkOfSeg = true;
+                                audioPump.isUnitySpeed = (std::fabs(seg.speed - 1.0f) < 0.01f);
+                                audioPump.overlapOutTarget = audioPump.isUnitySpeed ? 0u : static_cast<size_t>((kExportAudioRate * 40) / 1000);
+                                audioPump.overlapSrcTarget = audioPump.isUnitySpeed ? 0u : std::clamp<size_t>(
+                                    static_cast<size_t>(std::llround(static_cast<double>(audioPump.overlapOutTarget) * static_cast<double>(seg.speed))),
+                                    128u, kAudioStreamSrcChunkF / 4);
+                                audioPump.prevTailSrc.clear();
+                                audioPump.prevTailOut.clear();
+                                audioPump.segInited = true;
+                            }
+
+                            if (audioPump.remainSrcF > 0 && audioPump.outWrittenFrames < audioPump.segOutEnd) {
+                                int64_t maxWant = static_cast<int64_t>(kAudioStreamSrcChunkF);
+                                if (!flushAll && audioPump.isUnitySpeed) {
+                                    maxWant = std::min<int64_t>(maxWant, std::max<int64_t>(
+                                        static_cast<int64_t>(kAudioWriteChunkF),
+                                        targetFrames - audioPump.outWrittenFrames));
+                                }
+                                const size_t wantSrc = static_cast<size_t>(std::min<int64_t>(audioPump.remainSrcF, maxWant));
+                                const size_t gotSrc = audioReader.readFrames(audioPump.srcChunkBuf.data(), wantSrc);
+                                if (gotSrc == 0) {
+                                    audioPump.remainSrcF = 0;
+                                } else {
+                                    audioPump.remainSrcF -= static_cast<int64_t>(gotSrc);
+                                    const bool isLastChunkOfSeg = (audioPump.remainSrcF <= 0);
+                                    const float* emitPtr = audioPump.srcChunkBuf.data();
+                                    float* mutPtr = audioPump.srcChunkBuf.data();
+                                    size_t emitFrames = gotSrc;
+                                    std::vector<float> stretchedChunk;
+                                    if (!audioPump.isUnitySpeed) {
+                                        const size_t leadSrcF = audioPump.prevTailSrc.size() / 2;
+                                        const float* inPtr = audioPump.srcChunkBuf.data();
+                                        size_t inTotalF = gotSrc;
+                                        if (leadSrcF > 0) {
+                                            audioPump.stretchInputBuf.resize((leadSrcF + gotSrc) * 2);
+                                            std::memcpy(audioPump.stretchInputBuf.data(), audioPump.prevTailSrc.data(), leadSrcF * 2 * sizeof(float));
+                                            std::memcpy(audioPump.stretchInputBuf.data() + leadSrcF * 2, audioPump.srcChunkBuf.data(), gotSrc * 2 * sizeof(float));
+                                            inPtr = audioPump.stretchInputBuf.data();
+                                            inTotalF = leadSrcF + gotSrc;
+                                        }
+                                        stretchedChunk = timeStretchStereoPcm(inPtr, inTotalF, kExportAudioRate, seg.speed);
+                                        size_t totalOutF = stretchedChunk.size() / 2;
+                                        const size_t xfadeF = std::min(audioPump.prevTailOut.size() / 2, totalOutF);
+                                        if (xfadeF > 0) {
+                                            constexpr double kPi = 3.14159265358979323846;
+                                            const double denom = static_cast<double>(std::max<size_t>(1, xfadeF));
+                                            for (size_t i = 0; i < xfadeF; ++i) {
+                                                const float w = static_cast<float>(0.5 * (1.0 - std::cos(kPi * static_cast<double>(i) / denom)));
+                                                const float iw = 1.0f - w;
+                                                stretchedChunk[i * 2 + 0] = audioPump.prevTailOut[i * 2 + 0] * iw + stretchedChunk[i * 2 + 0] * w;
+                                                stretchedChunk[i * 2 + 1] = audioPump.prevTailOut[i * 2 + 1] * iw + stretchedChunk[i * 2 + 1] * w;
+                                            }
+                                        }
+                                        audioPump.prevTailOut.clear();
+                                        audioPump.prevTailSrc.clear();
+                                        if (!isLastChunkOfSeg && totalOutF > audioPump.overlapOutTarget * 2 && gotSrc > audioPump.overlapSrcTarget) {
+                                            const size_t holdOutF = audioPump.overlapOutTarget;
+                                            const size_t holdSrcF = audioPump.overlapSrcTarget;
+                                            audioPump.prevTailOut.assign(stretchedChunk.begin() + static_cast<ptrdiff_t>((totalOutF - holdOutF) * 2),
+                                                                         stretchedChunk.end());
+                                            audioPump.prevTailSrc.assign(audioPump.srcChunkBuf.begin() + static_cast<ptrdiff_t>((gotSrc - holdSrcF) * 2),
+                                                                         audioPump.srcChunkBuf.begin() + static_cast<ptrdiff_t>(gotSrc * 2));
+                                            totalOutF -= holdOutF;
+                                        }
+                                        emitPtr = stretchedChunk.data();
+                                        mutPtr = stretchedChunk.data();
+                                        emitFrames = totalOutF;
+                                    }
+
+                                    const int64_t maxAllow = std::max<int64_t>(0, audioPump.segOutEnd - audioPump.outWrittenFrames);
+                                    emitFrames = std::min<size_t>(emitFrames, static_cast<size_t>(maxAllow));
+                                    if (emitFrames == 0) {
+                                        audioPump.remainSrcF = 0;
+                                    } else {
+                                        constexpr size_t kEdgeFade = 48;
+                                        if (audioPump.isFirstChunkOfSeg && emitFrames >= kEdgeFade) {
+                                            for (size_t i = 0; i < kEdgeFade; ++i) {
+                                                float g = static_cast<float>(i) / static_cast<float>(kEdgeFade);
+                                                mutPtr[i * 2 + 0] *= g;
+                                                mutPtr[i * 2 + 1] *= g;
+                                            }
+                                        }
+                                        if (isLastChunkOfSeg && emitFrames >= kEdgeFade) {
+                                            for (size_t i = 0; i < kEdgeFade; ++i) {
+                                                float g = static_cast<float>(kEdgeFade - 1 - i) / static_cast<float>(kEdgeFade);
+                                                size_t idx = emitFrames - kEdgeFade + i;
+                                                mutPtr[idx * 2 + 0] *= g;
+                                                mutPtr[idx * 2 + 1] *= g;
+                                            }
+                                        }
+                                        audioPump.isFirstChunkOfSeg = false;
+                                        if (!writeFloatAudioFrames(emitPtr, emitFrames)) {
+                                            audioPump.audioError = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (audioPump.remainSrcF <= 0 || audioPump.outWrittenFrames >= audioPump.segOutEnd) {
+                                if (!audioPump.audioError && !exportCancel_.load() && !audioPump.prevTailOut.empty() && audioPump.outWrittenFrames < audioPump.segOutEnd) {
+                                    size_t remF = std::min<size_t>(audioPump.prevTailOut.size() / 2, static_cast<size_t>(audioPump.segOutEnd - audioPump.outWrittenFrames));
+                                    if (remF > 0 && !writeFloatAudioFrames(audioPump.prevTailOut.data(), remF)) {
+                                        audioPump.audioError = true;
+                                    }
+                                }
+                                audioPump.prevTailSrc.clear();
+                                audioPump.prevTailOut.clear();
+                                ++audioPump.segIdx;
+                                audioPump.segInited = false;
+                            }
+                        }
+                        return !audioPump.audioError && !exportCancel_.load();
+                    };
+
+                    bool interleaveAudioActive = willWriteAudio && (segWriter.audioStream() != static_cast<DWORD>(-1));
+                    int64_t lastAudioPumpMs = 0;
+                    bool interleaveAudioError = false;
+
+                    // 写帧统一走段 writer：内含 32 帧硬水位背压 + WriteSample 重试 + Flush + 失败帧留存；
+                    // 单段导出期间每推进 500ms 视频同步交错写入音频，保证长片内存恒定且音画完整。
                     auto writeFrame = [&](const uint8_t* nv12Data, LONGLONG ts, int frameIdx) -> bool {
-                        if (!segWriter.writeVideo(nv12Data, fBytes, ts, fDur, frameIdx)) return false;
+                        if (!segWriter.writeVideo(nv12Data, fBytes, ts, fDur, frameIdx, &exportCancel_)) return false;
+                        if (interleaveAudioActive && !interleaveAudioError) {
+                            const int64_t curOutMs = (static_cast<int64_t>(frameIdx + 1) * 1000LL) / outFps;
+                            if (curOutMs - lastAudioPumpMs >= 500) {
+                                lastAudioPumpMs = curOutMs;
+                                if (!pumpAudioUpTo(segWriter.rawWriter(), segWriter.audioStream(), curOutMs, false, false)) {
+                                    interleaveAudioError = true;
+                                }
+                            }
+                        }
                         int pct = ((frameIdx + 1) * videoMaxPct) / totalFrames;
                         if (pct != exportPct_.load()) {
                             exportPct_.store(pct);
@@ -2055,143 +2285,7 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                     };
                     auto runVideoRange = [&](int segStartFrame, const std::vector<PendingFrame>& inPending) -> RangeResult {
                         RangeResult res;
-
-                        int nextProduceFrame = segStartFrame + static_cast<int>(inPending.size());
-
-                        // 阶段 2 全 GPU 零拷贝闭环快路径：解码(GPU NV12) -> VP -> D2D -> VP(GPU NV12) -> DXGISurfaceBuffer 直喂硬编。
-                        // 无任何 8.3MB/3.1MB 显存回读与 CPU 拷贝；若驱动首帧拒收纹理则自动无缝降级回下方系统内存 NV12 流水线。
-                        const bool tryDirectGpuEnc =
-                            useGpuVideoPipe && inPending.empty() &&
-                            segWriter.runtimeEncoder() == EncoderRuntime::Hardware &&
-                            segWriter.usingSharedDxgiManager();
-                        if (tryDirectGpuEnc) {
-                            uint64_t lastSrcId = 0, lastCamId = 0;
-                            CameraViewRect lastCam{};
-                            bool lastValid = false;
-                            int lastPoolSlot = -1;
-                            int nextSlot = 0;
-                            bool fallbackToMemPipe = false;
-                            int fallbackFrame = segStartFrame;
-
-                            for (int f = segStartFrame; f < totalFrames && !exportCancel_.load(); ++f) {
-                                const int64_t outMs = (static_cast<int64_t>(f) * 1000LL) / outFps;
-                                int64_t srcMs = snap.trimStartMs;
-                                mapOutputMsToSourceMs(segs, outMs, srcMs);
-
-                                GpuNv12Frame gpuSrc{};
-                                GpuNv12Frame gpuCam{};
-                                bool gpuReadOk = reader.readFrameSequentialGpuNv12(srcMs, gpuSrc);
-                                if (gpuReadOk && hasCamOverlay) {
-                                    gpuReadOk = camReader.readFrameSequentialGpuNv12(srcMs, gpuCam);
-                                }
-                                if (!gpuReadOk || !gpuSrc.tex) {
-                                    useGpuVideoPipe = false;
-                                    reader.close();
-                                    if (!reader.open(snap.sourceMp4Path, true)) {
-                                        res.failFrame = f;
-                                        return res;
-                                    }
-                                    if (hasCamOverlay) {
-                                        camReader.close();
-                                        hasCamOverlay = camReader.open(snap.camMp4Path, true);
-                                    }
-                                    fallbackToMemPipe = true;
-                                    fallbackFrame = f;
-                                    break;
-                                }
-
-                                const CameraViewRect curCam = evaluateCameraAtSourceMs(snap, srcMs);
-                                const bool curDynOverlay = hasActiveDynamicOverlayAt(srcMs);
-                                bool prevZoomActive = false;
-                                bool hasMotionTrail = false;
-                                if (!snap.zooms.empty()) {
-                                    const CameraViewRect pCam = evaluateCameraAtSourceMs(snap, std::max<int64_t>(0, srcMs - 20));
-                                    if (!isSameCamView(curCam, pCam)) {
-                                        prevZoomActive = true;
-                                        hasMotionTrail = true;
-                                    } else if (pCam.scale > 1.001f) {
-                                        prevZoomActive = true;
-                                    }
-                                }
-
-                                int feedSlot = -1;
-                                if (lastValid && lastPoolSlot >= 0 &&
-                                    gpuSrc.frameId != 0 && gpuSrc.frameId == lastSrcId &&
-                                    (!hasCamOverlay || (gpuCam.frameId != 0 && gpuCam.frameId == lastCamId)) &&
-                                    !curDynOverlay && !hasMotionTrail &&
-                                    isSameCamView(curCam, lastCam)) {
-                                    // 静止同源帧直接复用显存纹理槽，零合成、零拷贝
-                                    feedSlot = lastPoolSlot;
-                                } else {
-                                    feedSlot = nextSlot;
-                                    nextSlot = (nextSlot + 1) % GpuFrameCompositor::kNv12PoolSize;
-                                    const bool isStaticFullFrame =
-                                        sameSizeFullCrop && !hasCamOverlay && !curDynOverlay &&
-                                        curCam.scale <= 1.001f &&
-                                        curCam.srcLeft <= 0.001f && curCam.srcTop <= 0.001f &&
-                                        curCam.srcRight >= 0.999f && curCam.srcBottom >= 0.999f &&
-                                        !prevZoomActive;
-                                    const int cw = hasCamOverlay ? camReader.width() : 0;
-                                    const int ch = hasCamOverlay ? camReader.height() : 0;
-                                    if (!gpuComp.composeGpuToNv12Texture(snap, gpuSrc.tex, gpuSrc.subresource, srcW, srcH, srcMs,
-                                                                         hasCamOverlay ? gpuCam.tex : nullptr, gpuCam.subresource, cw, ch,
-                                                                         isStaticFullFrame, feedSlot, gpuSrc.frameId, gpuCam.frameId)) {
-                                        useGpuVideoPipe = false;
-                                        reader.close();
-                                        if (!reader.open(snap.sourceMp4Path, true)) {
-                                            res.failFrame = f;
-                                            return res;
-                                        }
-                                        if (hasCamOverlay) {
-                                            camReader.close();
-                                            hasCamOverlay = camReader.open(snap.camMp4Path, true);
-                                        }
-                                        fallbackToMemPipe = true;
-                                        fallbackFrame = f;
-                                        break;
-                                    }
-                                    lastSrcId = gpuSrc.frameId;
-                                    lastCamId = gpuCam.frameId;
-                                    lastCam = curCam;
-                                    lastValid = (!curDynOverlay && !hasMotionTrail);
-                                    lastPoolSlot = feedSlot;
-                                }
-
-                                const LONGLONG ts = static_cast<LONGLONG>(f - segStartFrame) * fDur;
-                                if (!segWriter.writeVideoTexture(gpuComp.nv12PoolTexture(feedSlot), ts, fDur, f)) {
-                                    // 首帧拒收 DXGI 纹理（部分老旧驱动不支持）：读回当前帧并平滑切回阶段 1 系统内存喂帧，不触发切段
-                                    if (f == segStartFrame) {
-                                        std::vector<uint8_t> firstNv12(nv12Bytes);
-                                        if (gpuComp.readbackNv12Pool(feedSlot, firstNv12.data(), nv12Bytes) &&
-                                            writeFrame(firstNv12.data(), ts, f)) {
-                                            fallbackToMemPipe = true;
-                                            fallbackFrame = f + 1;
-                                            break;
-                                        }
-                                    }
-                                    // 运行期失败：将失败帧读回内存交由既有分段续写链切最稳软编，前段一帧不重编码
-                                    res.failFrame = segWriter.failedFrame() >= 0 ? segWriter.failedFrame() : f;
-                                    PendingFrame pf;
-                                    pf.frameIdx = f;
-                                    pf.nv12.resize(nv12Bytes);
-                                    if (gpuComp.readbackNv12Pool(feedSlot, pf.nv12.data(), nv12Bytes)) {
-                                        res.pending.push_back(std::move(pf));
-                                    }
-                                    return res;
-                                }
-                                int pct = ((f + 1) * videoMaxPct) / totalFrames;
-                                if (pct != exportPct_.load()) {
-                                    exportPct_.store(pct);
-                                    if (hwnd_) PostMessageW(hwnd_, WM_EDITOR_EXPORT_PROG, static_cast<WPARAM>(pct), 0);
-                                }
-                            }
-                            if (!fallbackToMemPipe) {
-                                if (!exportCancel_.load()) res.ok = true;
-                                return res;
-                            }
-                            // 降级续跑剩余帧（保持段内时间戳基准 segStartFrame 不变，从 fallbackFrame 起继续生产）
-                            nextProduceFrame = fallbackFrame;
-                        }
+                        const int nextProduceFrame = segStartFrame + static_cast<int>(inPending.size());
 
                         // 有界 3 帧预分配环形双线程解编流水线：
                         // 生产者（解码+GPU/直通+SSE2 NV12）与消费者（H.264 编码+写盘）并行重叠；
@@ -2505,182 +2599,14 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                         }
                         segStartFrame = r.failFrame;
                         if (segIdx + 1 >= kMaxSegments) break;
+                        interleaveAudioActive = false;
                         if (!openSegment(segIdx + 1, EncoderTier::SoftwarePlain)) { openFailed = true; break; }
                     }
 
-                    // 分块流式音频导出：逐段按最多 4 秒源音频块解码 -> 变速（若非 1.0x）-> 1024 帧喂 SinkWriter，
-                    // 无 900s 硬截断、不预分配整条混音数组，无论导出 10 分钟还是 3 小时峰值音频内存恒定数 MB！
-
-                    // 音频写入器：单段成品与 concat 成品共用，保证 AAC 轨一次性连续写入、段边界无接缝
+                    // 音频写入器：供多段续写 concat 阶段一次性连续写入 AAC 轨（复用同一套 InterleavedAudioPump 逻辑）
                     auto writeProjectAudio = [&](IMFSinkWriter* sink, DWORD as) -> bool {
-                        if (!sink || as == static_cast<DWORD>(-1) || !hasAnyAudio || totalOutAudioFrames <= 0) return true;
-                        bool audioError = false;
-                            constexpr size_t kWriteChunkF = 1024;
-                            constexpr size_t kStreamSrcChunkF = static_cast<size_t>(kExportAudioRate) * 4; // 每次最多处理 4 秒源音频（~1.5MB）
-                            std::vector<float> srcChunkBuf(kStreamSrcChunkF * kExportAudioCh);
-                            std::vector<int16_t> pcm16(kWriteChunkF * kExportAudioCh);
-                            int64_t outWrittenFrames = 0;
-
-                            auto writeFloatAudioFrames = [&](const float* data, size_t nFrames) -> bool {
-                                for (size_t off = 0; off < nFrames && !exportCancel_.load(); off += kWriteChunkF) {
-                                    const size_t nf = std::min(kWriteChunkF, nFrames - off);
-                                    if (data) {
-                                        for (size_t i = 0; i < nf * 2; ++i) {
-                                            float v = data[off * 2 + i];
-                                            pcm16[i] = static_cast<int16_t>(std::clamp(std::lround(v * 32767.0f), -32768L, 32767L));
-                                        }
-                                    } else {
-                                        std::memset(pcm16.data(), 0, nf * kExportAudioCh * sizeof(int16_t));
-                                    }
-                                    const DWORD bytes = static_cast<DWORD>(nf * kExportAudioCh * sizeof(int16_t));
-                                    ComPtr<IMFMediaBuffer> ab;
-                                    if (FAILED(MFCreateMemoryBuffer(bytes, ab.GetAddressOf())) || !ab) return false;
-                                    BYTE* dst = nullptr;
-                                    if (FAILED(ab->Lock(&dst, nullptr, nullptr)) || !dst) return false;
-                                    std::memcpy(dst, pcm16.data(), bytes);
-                                    ab->Unlock();
-                                    ab->SetCurrentLength(bytes);
-                                    ComPtr<IMFSample> smp;
-                                    if (FAILED(MFCreateSample(smp.GetAddressOf())) || !smp) return false;
-                                    smp->AddBuffer(ab.Get());
-                                    smp->SetSampleTime((outWrittenFrames * 10000000LL) / kExportAudioRate);
-                                    smp->SetSampleDuration((static_cast<LONGLONG>(nf) * 10000000LL) / kExportAudioRate);
-                                    if (FAILED(sink->WriteSample(as, smp.Get()))) return false;
-                                    outWrittenFrames += static_cast<int64_t>(nf);
-
-                                    int pct = 90 + static_cast<int>((std::min(outWrittenFrames, totalOutAudioFrames) * 9) / std::max<int64_t>(1, totalOutAudioFrames));
-                                    if (pct != exportPct_.load()) {
-                                        exportPct_.store(pct);
-                                        if (hwnd_) PostMessageW(hwnd_, WM_EDITOR_EXPORT_PROG, static_cast<WPARAM>(pct), 0);
-                                    }
-                                }
-                                return true;
-                            };
-
-                            for (const auto& seg : segs) {
-                                if (exportCancel_.load() || audioError) break;
-                                const int64_t segSrc0 = (seg.srcStartMs * kExportAudioRate) / 1000LL;
-                                const int64_t segSrc1 = (seg.srcEndMs * kExportAudioRate) / 1000LL;
-                                if (segSrc1 <= segSrc0) continue;
-
-                                const int64_t segOut0 = (seg.outStartMs * kExportAudioRate) / 1000LL;
-                                const int64_t segOutEnd = std::min(totalOutAudioFrames, (seg.outEndMs * kExportAudioRate) / 1000LL);
-                                if (segOut0 > outWrittenFrames) {
-                                    if (!writeFloatAudioFrames(nullptr, static_cast<size_t>(segOut0 - outWrittenFrames))) {
-                                        audioError = true;
-                                        break;
-                                    }
-                                }
-
-                                audioReader.seekToFrame(segSrc0);
-                                int64_t remainSrcF = segSrc1 - segSrc0;
-                                bool isFirstChunkOfSeg = true;
-                                const bool isUnitySpeed = (std::fabs(seg.speed - 1.0f) < 0.01f);
-
-                                // 变速分块采用 40ms 重叠（= WSOLA 窗长）+ Hann 余弦交叉淡化，彻底消除每 4 秒块边界咔嗒瞬态，且总帧数严格守恒
-                                const size_t overlapOutTarget = isUnitySpeed ? 0u : static_cast<size_t>((kExportAudioRate * 40) / 1000); // 1920 frames (40ms)
-                                const size_t overlapSrcTarget = isUnitySpeed ? 0u : std::clamp<size_t>(
-                                    static_cast<size_t>(std::llround(static_cast<double>(overlapOutTarget) * static_cast<double>(seg.speed))),
-                                    128u, kStreamSrcChunkF / 4);
-                                std::vector<float> prevTailSrc;
-                                std::vector<float> prevTailOut;
-                                std::vector<float> stretchInputBuf;
-
-                                while (remainSrcF > 0 && outWrittenFrames < segOutEnd && !exportCancel_.load()) {
-                                    const size_t wantSrc = static_cast<size_t>(std::min<int64_t>(remainSrcF, static_cast<int64_t>(kStreamSrcChunkF)));
-                                    const size_t gotSrc = audioReader.readFrames(srcChunkBuf.data(), wantSrc);
-                                    if (gotSrc == 0) break;
-                                    remainSrcF -= static_cast<int64_t>(gotSrc);
-                                    const bool isLastChunkOfSeg = (remainSrcF <= 0);
-
-                                    const float* emitPtr = srcChunkBuf.data();
-                                    float* mutPtr = srcChunkBuf.data();
-                                    size_t emitFrames = gotSrc;
-                                    std::vector<float> stretchedChunk;
-                                    if (!isUnitySpeed) {
-                                        const size_t leadSrcF = prevTailSrc.size() / 2;
-                                        const float* inPtr = srcChunkBuf.data();
-                                        size_t inTotalF = gotSrc;
-                                        if (leadSrcF > 0) {
-                                            stretchInputBuf.resize((leadSrcF + gotSrc) * 2);
-                                            std::memcpy(stretchInputBuf.data(), prevTailSrc.data(), leadSrcF * 2 * sizeof(float));
-                                            std::memcpy(stretchInputBuf.data() + leadSrcF * 2, srcChunkBuf.data(), gotSrc * 2 * sizeof(float));
-                                            inPtr = stretchInputBuf.data();
-                                            inTotalF = leadSrcF + gotSrc;
-                                        }
-
-                                        stretchedChunk = timeStretchStereoPcm(inPtr, inTotalF, kExportAudioRate, seg.speed);
-                                        size_t totalOutF = stretchedChunk.size() / 2;
-
-                                        // 开头与上一块扣留的 40ms 尾帧做 Hann 余弦平滑交叉淡化，消除相位重置瞬态
-                                        const size_t xfadeF = std::min(prevTailOut.size() / 2, totalOutF);
-                                        if (xfadeF > 0) {
-                                            constexpr double kPi = 3.14159265358979323846;
-                                            const double denom = static_cast<double>(std::max<size_t>(1, xfadeF));
-                                            for (size_t i = 0; i < xfadeF; ++i) {
-                                                const float w = static_cast<float>(0.5 * (1.0 - std::cos(kPi * static_cast<double>(i) / denom)));
-                                                const float iw = 1.0f - w;
-                                                stretchedChunk[i * 2 + 0] = prevTailOut[i * 2 + 0] * iw + stretchedChunk[i * 2 + 0] * w;
-                                                stretchedChunk[i * 2 + 1] = prevTailOut[i * 2 + 1] * iw + stretchedChunk[i * 2 + 1] * w;
-                                            }
-                                        }
-                                        prevTailOut.clear();
-                                        prevTailSrc.clear();
-
-                                        // 若非末块，扣留末尾 40ms 输出供下一块交叉淡化，并保存对应的源尾部重叠样本
-                                        if (!isLastChunkOfSeg && totalOutF > overlapOutTarget * 2 && gotSrc > overlapSrcTarget) {
-                                            const size_t holdOutF = overlapOutTarget;
-                                            const size_t holdSrcF = overlapSrcTarget;
-                                            prevTailOut.assign(stretchedChunk.begin() + static_cast<ptrdiff_t>((totalOutF - holdOutF) * 2),
-                                                               stretchedChunk.end());
-                                            prevTailSrc.assign(srcChunkBuf.begin() + static_cast<ptrdiff_t>((gotSrc - holdSrcF) * 2),
-                                                               srcChunkBuf.begin() + static_cast<ptrdiff_t>(gotSrc * 2));
-                                            totalOutF -= holdOutF;
-                                        }
-
-                                        emitPtr = stretchedChunk.data();
-                                        mutPtr = stretchedChunk.data();
-                                        emitFrames = totalOutF;
-                                    }
-
-                                    const int64_t maxAllow = std::max<int64_t>(0, segOutEnd - outWrittenFrames);
-                                    emitFrames = std::min<size_t>(emitFrames, static_cast<size_t>(maxAllow));
-                                    if (emitFrames == 0) break;
-
-                                    // 切段/删减首尾极短 1ms（48 帧）淡入淡出，消除接缝咔嗒声
-                                    constexpr size_t kEdgeFade = 48;
-                                    if (isFirstChunkOfSeg && emitFrames >= kEdgeFade) {
-                                        for (size_t i = 0; i < kEdgeFade; ++i) {
-                                            float g = static_cast<float>(i) / static_cast<float>(kEdgeFade);
-                                            mutPtr[i * 2 + 0] *= g;
-                                            mutPtr[i * 2 + 1] *= g;
-                                        }
-                                    }
-                                    if (isLastChunkOfSeg && emitFrames >= kEdgeFade) {
-                                        for (size_t i = 0; i < kEdgeFade; ++i) {
-                                            float g = static_cast<float>(kEdgeFade - 1 - i) / static_cast<float>(kEdgeFade);
-                                            size_t idx = emitFrames - kEdgeFade + i;
-                                            mutPtr[idx * 2 + 0] *= g;
-                                            mutPtr[idx * 2 + 1] *= g;
-                                        }
-                                    }
-                                    isFirstChunkOfSeg = false;
-
-                                    if (!writeFloatAudioFrames(emitPtr, emitFrames)) {
-                                        audioError = true;
-                                        break;
-                                    }
-                                }
-                                // 极端情况下（提前遇 EOF 结束循环）把残留尾帧刷出不丢失
-                                if (!audioError && !exportCancel_.load() && !prevTailOut.empty() && outWrittenFrames < segOutEnd) {
-                                    size_t remF = std::min<size_t>(prevTailOut.size() / 2, static_cast<size_t>(segOutEnd - outWrittenFrames));
-                                    if (remF > 0 && !writeFloatAudioFrames(prevTailOut.data(), remF)) {
-                                        audioError = true;
-                                    }
-                                }
-                            }
-
-                        return !audioError && !exportCancel_.load();
+                        audioPump.reset();
+                        return pumpAudioUpTo(sink, as, totalOutMs, true, true);
                     };
 
                     if (!videoOk) {
@@ -2691,7 +2617,12 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                     } else {
                         bool audioOk = true;
                         if (segFiles.size() == 1 && willWriteAudio) {
-                            audioOk = writeProjectAudio(segWriter.rawWriter(), segWriter.audioStream());
+                            if (segWriter.audioStream() == static_cast<DWORD>(-1)) {
+                                audioOk = false;
+                            } else {
+                                audioOk = !interleaveAudioError &&
+                                    pumpAudioUpTo(segWriter.rawWriter(), segWriter.audioStream(), totalOutMs, true, true);
+                            }
                         }
                         const FinalizeStatus fs = segWriter.finalize();
                         if (fs == FinalizeStatus::Stalled) {
