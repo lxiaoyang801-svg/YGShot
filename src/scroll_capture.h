@@ -3,9 +3,11 @@
 #include "wgc_monitor_capture.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <thread>
 
@@ -434,19 +436,28 @@ private:
     ScrollStitcher stitcher_;
 
     // 拼接线程（stitchAsync_ 为 false 时退回 UI 线程同步拼接）
+    // 有界环形采帧队列（最多 6 帧）：手动快滚时保留中间踏脚石帧供工作线程顺序消化，
+    // 静止帧入队前去重不占槽，满队时保队头+最新帧、淘汰中间帧，内存严格有界。
+    struct QueuedFrame {
+        std::vector<uint8_t> pixels;
+        bool refreshTail = false;
+        int wheelDelta = 0;
+        uint64_t seq = 0;
+    };
+    static constexpr size_t kMaxFrameQueue = 6;
     std::thread stitchThread_;
     mutable std::mutex stitchMx_;
     std::condition_variable stitchCv_;
-    std::vector<uint8_t> frameSlot_;     // UI 线程写入的最新待处理帧
-    std::vector<uint8_t> frameWork_;     // 工作线程本地副本，避免与投帧竞争
-    bool framePending_ = false;
+    std::deque<QueuedFrame> frameQueue_;
+    std::vector<std::vector<uint8_t>> freeFrames_;
+    size_t frameBytes_ = 0;
     bool stitchBusy_ = false;
     bool stitchPaused_ = false;
     bool stitchStop_ = false;
     bool stitchAsync_ = false;
-    bool slotRefreshTail_ = false;       // 本次投帧是否附带停稳补尾
     uint64_t submitSeq_ = 0;
     uint64_t doneSeq_ = 0;
+    std::atomic<bool> wheelWakePosted_{ false };
     StitchView sv_;
     // UI 侧上次消费到的结果，用于把异步结果对齐到原来的同步决策流程
     uint64_t consumedSeq_ = 0;

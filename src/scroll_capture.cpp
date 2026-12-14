@@ -34,14 +34,27 @@ constexpr ULONGLONG kAutoStationaryMinMs = 450;
 constexpr int kHkCancel = 9001;
 constexpr int kHkDone   = 9002;
 constexpr UINT WM_SCROLL_OCR_DONE = WM_APP + 210;
+constexpr UINT WM_SCROLL_WHEEL_WAKE = WM_APP + 211;
 
 // snow-shot 内核常量，与 estimator.rs / region.rs / state.rs 一一对应。
 constexpr float kLoweRatio       = 0.8f;
 constexpr float kMinResidualGain = 0.15f;
 constexpr float kMinConfidence   = 0.65f;
-// 单帧可接受的最大位移比例，与 snow-shot MotionEstimatorOptions 默认值一致。
-// 采集节拍自适应保证每帧位移本来就小于这个比例，超出即不采纳（交给下一帧）。
+constexpr float kExtendedMotionConfidence = 0.75f; // 超出 0.60 比例的大位移需更高置信度才采纳
+// 单帧可接受的基础/扩展最大位移比例：保留至少 max(96px, 20% h) 重叠区，提升手动快滚容错
 constexpr float kMaxMotionRatio  = 0.6f;
+constexpr float kExtendedMotionRatio = 0.78f;
+
+inline int baseMaxMotionShift(int h) {
+    return static_cast<int>(std::floor(static_cast<float>(h) * kMaxMotionRatio));
+}
+inline int extendedMaxMotionShift(int h) {
+    const int base = baseMaxMotionShift(h);
+    const int minOverlap = std::max(96, h / 5);
+    const int byRatio = static_cast<int>(std::floor(static_cast<float>(h) * kExtendedMotionRatio));
+    const int byOverlap = std::max(0, h - minOverlap);
+    return std::max(base, std::min(byRatio, byOverlap));
+}
 constexpr float kMaxHammingF     = 64.0f;   // 与 Rust MAX_HAMMING_DISTANCE 一致
 constexpr float kSsimC1          = 6.5025f;
 constexpr float kSsimC2          = 58.5225f;
@@ -1661,6 +1674,29 @@ ScrollStitcher::Estimate ScrollStitcher::estimateMotion(const uint8_t* reference
         sceneCutStreak_ = 0;
         return est;
     }
+    const int baseMaxShift = baseMaxMotionShift(h_);
+    const int maximumShift = extendedMaxMotionShift(h_);
+    const float regThresh = std::max(kMinConfidence, kMinResidualGain);
+
+    // —— 快路径：先跑轻量 64 列像素注册通道（无需先提 2500 个 ORB 特征 + 暴力匹配）——
+    // 常规滚动帧直接 Verified 返回，单帧耗时由 ~30ms 降至 ~5~8ms，大幅提升手动快滚吞吐；
+    // 若遇重复条纹/低纹理/大面积动画未能独自 Verified，再走完整 ORB 特征通道 + 联合注册。
+    RegView refView, rawView, incView;
+    buildRegView(reference, refView);
+    buildRegView(previousRaw, rawView);
+    buildRegView(incoming, incView);
+    regFullComparisons_ = 0;
+    const std::vector<int> emptyFeats;
+    RegResult reg = regRegister(refView, rawView, incView, emptyFeats, maximumShift, regThresh);
+    if (reg.state == RegState::Verified &&
+        (std::abs(reg.offset) <= baseMaxShift || reg.confidence >= kExtendedMotionConfidence)) {
+        est.outcome = Outcome::Motion;
+        est.offset = reg.offset;
+        est.confidence = reg.confidence;
+        sceneCutStreak_ = 0;
+        return est;
+    }
+
     GrayDown grays[3];
     const uint8_t* graySrc[3] = {reference, incoming, previousRaw};
     parallelFor(3, [&](int i) { grays[i] = makeGrayDown(graySrc[i], w_, h_); });
@@ -1686,17 +1722,10 @@ ScrollStitcher::Estimate ScrollStitcher::estimateMotion(const uint8_t* reference
                                      static_cast<int>(cachedRefFeatures_.size()),
                                      featB_.data(), nInc);
 
-    const int maximumShift = static_cast<int>(std::floor(static_cast<float>(h_) * kMaxMotionRatio));
     const std::vector<int> candidates = candidateOffsets(obsScratch_, maximumShift);
-
-    // —— 像素注册通道：与特征通道平行、每帧都跑（对照 estimator.rs:1350-1419）——
-    RegView refView, rawView, incView;
-    buildRegView(reference, refView);
-    buildRegView(previousRaw, rawView);
-    buildRegView(incoming, incView);
-    regFullComparisons_ = 0;
-    RegResult reg = regRegister(refView, rawView, incView, candidates, maximumShift,
-                                std::max(kMinConfidence, kMinResidualGain));
+    if (!candidates.empty()) {
+        reg = regRegister(refView, rawView, incView, candidates, maximumShift, regThresh);
+    }
     // 注册通道判"两处证据打平"时不整帧否决：那会让参考帧停摆、累积位移越过
     // kMaxMotionRatio 之后再也接不回来（这正是"滚快就永久拼不上"的成因）。
     // 打平交给特征通道的 margin/置信度门槛去裁，它本来就会拒绝证据不足的位移。
@@ -1705,7 +1734,8 @@ ScrollStitcher::Estimate ScrollStitcher::estimateMotion(const uint8_t* reference
         sceneCutStreak_ = (est.directSimilarity < 0.5f) ? (sceneCutStreak_ + 1) : 0;
         return est;
     }
-    if (reg.state == RegState::Verified) {
+    if (reg.state == RegState::Verified &&
+        (std::abs(reg.offset) <= baseMaxShift || reg.confidence >= kExtendedMotionConfidence)) {
         // 注册通道核验通过：直接采纳，不受 raw_inliers / inlier_tiles 门槛约束。
         est.outcome = Outcome::Motion;
         est.offset = reg.offset;
@@ -1775,7 +1805,8 @@ ScrollStitcher::Estimate ScrollStitcher::estimateMotion(const uint8_t* reference
     const bool support = best.rawInliers >= kMinInlierMatches
                       && best.inlierTiles >= kMinInlierTiles
                       && best.residualGain >= kMinResidualGain;
-    if (support && est.confidence >= kMinConfidence) {
+    const float minConf = (std::abs(best.offset) > baseMaxShift) ? kExtendedMotionConfidence : kMinConfidence;
+    if (support && est.confidence >= minConf) {
         est.outcome = Outcome::Motion;
         est.offset = best.offset;
         sceneCutStreak_ = 0;
@@ -1966,7 +1997,7 @@ bool ScrollStitcher::feedFrame(const uint32_t* bgraTopDown, bool scrolling) {
 
     prepareComparisonReference();
     const Estimate est = estimateMotion(syntheticRef_.data(), previousRaw_.data(), inc);
-    const int maximumShift = static_cast<int>(std::floor(static_cast<float>(h_) * kMaxMotionRatio));
+    const int maximumShift = extendedMaxMotionShift(h_);
     int offset = 0;
     if (est.outcome == Outcome::Motion && est.offset != 0 &&
         std::abs(est.offset) <= maximumShift) {
@@ -2092,6 +2123,11 @@ LRESULT CALLBACK ScrollCaptureSession::wheelHookProc(int nCode, WPARAM wp, LPARA
                 self->pendingWheelDelta_ = delta;
             } else {
                 self->pendingWheelDelta_ = std::clamp(self->pendingWheelDelta_ + delta, -4800, 4800);
+            }
+            // 若已处于 45ms 静默降频态，立刻异步唤醒 16ms 高频采集，消除停顿后再滚动的首帧盲区
+            if (self->barHwnd_ && self->quietTicks_ >= kQuietSlowAfter &&
+                !self->wheelWakePosted_.exchange(true, std::memory_order_acq_rel)) {
+                PostMessageW(self->barHwnd_, WM_SCROLL_WHEEL_WAKE, 0, 0);
             }
         }
     }
@@ -2399,18 +2435,18 @@ void ScrollCaptureSession::cancel() {
     shotBits_ = nullptr;
 
     stitcher_.reset();
-    frameSlot_.clear();
-    frameSlot_.shrink_to_fit();
-    frameWork_.clear();
-    frameWork_.shrink_to_fit();
     {
         std::lock_guard<std::mutex> lk(stitchMx_);
         sv_ = StitchView{};
-        framePending_ = false;
+        frameQueue_.clear();
+        freeFrames_.clear();
+        freeFrames_.shrink_to_fit();
+        frameBytes_ = 0;
         stitchBusy_ = false;
         stitchPaused_ = false;
         submitSeq_ = doneSeq_ = 0;
     }
+    wheelWakePosted_.store(false, std::memory_order_release);
     consumedSeq_ = 0;
     thumb_.clear();
     thumb_.shrink_to_fit();
@@ -2451,57 +2487,65 @@ bool ScrollCaptureSession::startStitcher() {
     seenFull_ = false;
     seenFirst_ = true;
     try {
-        frameSlot_.assign(bytes, 0);
-        frameWork_.assign(bytes, 0);
-        stitchStop_ = false;
-        stitchPaused_ = false;
-        stitchBusy_ = false;
-        framePending_ = false;
-        submitSeq_ = doneSeq_ = 0;
+        {
+            std::lock_guard<std::mutex> lk(stitchMx_);
+            frameQueue_.clear();
+            freeFrames_.clear();
+            frameBytes_ = bytes;
+            stitchStop_ = false;
+            stitchPaused_ = false;
+            stitchBusy_ = false;
+            submitSeq_ = doneSeq_ = 0;
+        }
         stitchThread_ = std::thread([this] { stitchLoop(); });
         stitchAsync_ = true;
     } catch (...) {
         stitchAsync_ = false;   // 内存不足或线程创建失败：无缝退回同步拼接
-        frameSlot_.clear();
-        frameSlot_.shrink_to_fit();
-        frameWork_.clear();
-        frameWork_.shrink_to_fit();
+        std::lock_guard<std::mutex> lk(stitchMx_);
+        frameQueue_.clear();
+        freeFrames_.clear();
+        freeFrames_.shrink_to_fit();
+        frameBytes_ = 0;
     }
     return stitchAsync_;
 }
 
 void ScrollCaptureSession::stitchLoop() {
     for (;;) {
-        std::unique_lock<std::mutex> lk(stitchMx_);
-        stitchCv_.wait(lk, [this] {
-            return stitchStop_ || (framePending_ && !stitchPaused_);
-        });
-        if (stitchStop_) return;
-        std::memcpy(frameWork_.data(), frameSlot_.data(), frameSlot_.size());
-        const bool tail = slotRefreshTail_;
-        slotRefreshTail_ = false;
-        framePending_ = false;
-        stitchBusy_ = true;
-        lk.unlock();
+        QueuedFrame qf;
+        {
+            std::unique_lock<std::mutex> lk(stitchMx_);
+            stitchCv_.wait(lk, [this] {
+                return stitchStop_ || (!frameQueue_.empty() && !stitchPaused_);
+            });
+            if (stitchStop_) return;
+            qf = std::move(frameQueue_.front());
+            frameQueue_.pop_front();
+            stitchBusy_ = true;
+        }
 
-        const uint32_t* pixels = reinterpret_cast<const uint32_t*>(frameWork_.data());
+        const uint32_t* pixels = reinterpret_cast<const uint32_t*>(qf.pixels.data());
         const double t0 = perfNowMs();
         const bool scrolling = lastWheelMs_ != 0 && (GetTickCount64() - lastWheelMs_) <= kScrollActiveMs;
         stitcher_.feedFrame(pixels, scrolling);
-        if (tail) stitcher_.refreshTail(pixels);
+        if (qf.refreshTail) stitcher_.refreshTail(pixels);
         const double stitchMs = perfNowMs() - t0;
         const double t1 = perfNowMs();
         updateThumb();
         const double thumbMs = perfNowMs() - t1;
 
-        lk.lock();
-        lastStitchMs_ = stitchMs;
-        lastThumbMs_ = thumbMs;
-        wheelOfDone_ = wheelOfFrame_;
-        refreshViewLocked();
-        stitchBusy_ = false;
-        doneSeq_ = submitSeq_;
-        lk.unlock();
+        {
+            std::lock_guard<std::mutex> lk(stitchMx_);
+            if (freeFrames_.size() < kMaxFrameQueue && qf.pixels.size() == frameBytes_) {
+                freeFrames_.push_back(std::move(qf.pixels));
+            }
+            lastStitchMs_ = stitchMs;
+            lastThumbMs_ = thumbMs;
+            wheelOfDone_ = qf.wheelDelta;
+            refreshViewLocked();
+            stitchBusy_ = false;
+            doneSeq_ = qf.seq;
+        }
         stitchCv_.notify_all();
     }
 }
@@ -2514,7 +2558,7 @@ void ScrollCaptureSession::stopStitcher() {
     {
         std::lock_guard<std::mutex> lk(stitchMx_);
         stitchStop_ = true;
-        framePending_ = false;
+        frameQueue_.clear();
     }
     stitchCv_.notify_all();
     stitchThread_.join();
@@ -2527,7 +2571,12 @@ bool ScrollCaptureSession::pauseStitcher() {
     if (!stitchAsync_) return true;
     std::unique_lock<std::mutex> lk(stitchMx_);
     stitchPaused_ = true;
-    framePending_ = false;
+    for (auto& qf : frameQueue_) {
+        if (freeFrames_.size() < kMaxFrameQueue && qf.pixels.size() == frameBytes_) {
+            freeFrames_.push_back(std::move(qf.pixels));
+        }
+    }
+    frameQueue_.clear();
     const bool ok = stitchCv_.wait_for(lk, std::chrono::milliseconds(300),
                                        [this] { return !stitchBusy_; });
     return ok;
@@ -2542,17 +2591,37 @@ void ScrollCaptureSession::resumeStitcher() {
     stitchCv_.notify_all();
 }
 
-// UI 线程投帧：帧槽只保留最新一帧，覆盖式写入，因此永不积压、内存有界。
+// UI 线程投帧：写入有界队列（容量 kMaxFrameQueue），静止重复帧去重不占槽；
+// 满队时保队头（紧贴参考帧的桥接帧）并淘汰次旧帧，避免手动快滚时跳过中间踏脚石。
 void ScrollCaptureSession::postFrame(bool tailRefresh) {
-    if (!stitchAsync_ || !shotBits_ || frameSlot_.empty()) return;
+    if (!stitchAsync_ || !shotBits_ || frameBytes_ == 0) return;
     {
         std::lock_guard<std::mutex> lk(stitchMx_);
-        if (stitchPaused_) return;
-        std::memcpy(frameSlot_.data(), shotBits_, frameSlot_.size());
-        slotRefreshTail_ = tailRefresh;
-        framePending_ = true;
-        ++submitSeq_;
-        wheelOfFrame_ = pendingWheelDelta_;
+        if (stitchPaused_ || frameBytes_ == 0) return;
+        if (!frameQueue_.empty() && !tailRefresh &&
+            frameQueue_.back().pixels.size() == frameBytes_ &&
+            std::memcmp(frameQueue_.back().pixels.data(), shotBits_, frameBytes_) == 0) {
+            return;
+        }
+        std::vector<uint8_t> buf;
+        if (frameQueue_.size() >= kMaxFrameQueue) {
+            const size_t dropIdx = (frameQueue_.size() >= 2) ? 1 : 0;
+            buf = std::move(frameQueue_[dropIdx].pixels);
+            frameQueue_.erase(frameQueue_.begin() + static_cast<std::ptrdiff_t>(dropIdx));
+        } else if (!freeFrames_.empty()) {
+            buf = std::move(freeFrames_.back());
+            freeFrames_.pop_back();
+        }
+        if (buf.size() != frameBytes_) {
+            buf.resize(frameBytes_);
+        }
+        std::memcpy(buf.data(), shotBits_, frameBytes_);
+        QueuedFrame qf;
+        qf.pixels = std::move(buf);
+        qf.refreshTail = tailRefresh;
+        qf.wheelDelta = pendingWheelDelta_;
+        qf.seq = ++submitSeq_;
+        frameQueue_.push_back(std::move(qf));
     }
     stitchCv_.notify_one();
 }
@@ -2578,11 +2647,11 @@ uint64_t ScrollCaptureSession::doneStamp() const {
     return doneSeq_;
 }
 
-// 拼接线程还有一帧没消化完（帧槽待取或正在算）：此时抓帧只会被覆盖丢弃。
+// 拼接线程还有帧没消化完（队列非空或正在算）
 bool ScrollCaptureSession::stitchBehind() const {
     if (!stitchAsync_) return false;
     std::lock_guard<std::mutex> lk(stitchMx_);
-    return framePending_ || stitchBusy_;
+    return !frameQueue_.empty() || stitchBusy_;
 }
 
 bool ScrollCaptureSession::grabFrame() {
@@ -2896,10 +2965,9 @@ void ScrollCaptureSession::onTick() {
         seenFirst_ = s.first;
     }
 
-    // ---- 2) 抓帧（约 5.5ms）并投给拼接线程，拼接不再占用 UI 线程 ----
-    // 上一帧还没消化完就先不抓：帧槽是覆盖式的，抓了也会被丢掉，只白付一次整帧抓取和拷贝。
-    // 抓帧节拍因此自动跟随拼接耗时（对照 snow-shot 按估算耗时定采集节拍），不再是固定 16ms 空转。
-    if (stitchBehind()) return;
+    // ---- 2) 抓帧并投给拼接线程，拼接不再占用 UI 线程 ----
+    // 自动滚动保留严格闭环背压；手动滚动不因 stitchBehind() 跳过中间帧，而是投进有界环形队列当踏脚石。
+    if (autoScroll_ && stitchBehind()) return;
     const double perfT0 = perfNowMs();
     const bool frameReady = grabFrame();
     const double perfGrab = perfNowMs() - perfT0;
@@ -3503,6 +3571,15 @@ LRESULT ScrollCaptureSession::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPAR
         InvalidateRect(hwnd, nullptr, FALSE);
         if (hit >= 0 && hit == was) {
             handleButton(hit);
+        }
+        return 0;
+    }
+    case WM_SCROLL_WHEEL_WAKE: {
+        wheelWakePosted_.store(false, std::memory_order_release);
+        if (active_ && !hoverActive_ && !readingOcr_ && quietTicks_ >= kQuietSlowAfter) {
+            quietTicks_ = 0;
+            SetTimer(barHwnd_, kTimerGrab, kTickActiveMs, nullptr);
+            onTick();
         }
         return 0;
     }
