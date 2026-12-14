@@ -2645,6 +2645,7 @@ void OverlayWindow::render() {
             shifted.start.x -= ox; shifted.start.y -= oy;
             shifted.end.x   -= ox; shifted.end.y   -= oy;
             shifted.angleEnd.x -= ox; shifted.angleEnd.y -= oy;
+            shifted.arrowMid.x -= ox; shifted.arrowMid.y -= oy;
             for (auto& pt : shifted.points) { pt.x -= ox; pt.y -= oy; }
             if (hasImage(shifted.erasePatch)) OffsetRect(&shifted.eraseRect, -selRect_.left, -selRect_.top);
             D2D1_MATRIX_3X2_F oldXf{};

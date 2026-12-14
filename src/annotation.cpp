@@ -879,7 +879,11 @@ int AnnotationDocument::hitTest(D2D1_POINT_2F pt) const {
             }
             break;
         }
-        case ToolType::Step:
+        case ToolType::Step: {
+            const float r = std::clamp(11.0f + a.strokeWidth * 1.15f, 12.0f, 57.0f);
+            if (std::hypot(pt.x - a.start.x, pt.y - a.start.y) <= r + 4.0f) return i;
+            break;
+        }
         case ToolType::Text: {
             // 旋转后按文字自身局部矩形判定：通用件内部把点逆旋转回未旋转坐标系，避免外接框误命中
             auto sz = measureTextBounds(a.text, a.fontSize, a.bold, a.italic, a.fontFamily);
@@ -907,7 +911,7 @@ D2D1_SIZE_F AnnotationDocument::textMetricsFor(const std::wstring& text, float f
         bool italic = false;
         D2D1_SIZE_F size{ 0.0f, 0.0f };
     };
-    static std::vector<Entry> cache;
+    thread_local std::vector<Entry> cache;
     constexpr size_t kMaxEntries = 16;
     for (const auto& e : cache) {
         if (e.fontSize == fontSize && e.bold == bold && e.italic == italic &&
@@ -1937,6 +1941,10 @@ ImageBuffer AnnotationDocument::compose(const ImageBuffer& fullImg, const Select
     const int sw = rectW(bounds);
     const int sh = rectH(bounds);
     if (sw <= 0 || sh <= 0 || plan.outputWidth <= 0 || plan.outputHeight <= 0) return {};
+    if (static_cast<uint64_t>(sw) * sh > kMaxImagePixels ||
+        static_cast<uint64_t>(plan.outputWidth) * plan.outputHeight > kMaxImagePixels) {
+        return {};
+    }
 
     std::vector<uint8_t> srcMask;
     if (!region.buildPixelMask(bounds, srcMask)) return {};
@@ -2198,6 +2206,7 @@ ImageBuffer AnnotationDocument::composeOnMerged(const ImageBuffer& mergedBase, c
             shifted.start.x -= ox; shifted.start.y -= oy;
             shifted.end.x   -= ox; shifted.end.y   -= oy;
             shifted.angleEnd.x -= ox; shifted.angleEnd.y -= oy;
+            shifted.arrowMid.x -= ox; shifted.arrowMid.y -= oy;
             for (auto& pt : shifted.points) { pt.x -= ox; pt.y -= oy; }
             if (hasImage(shifted.erasePatch)) OffsetRect(&shifted.eraseRect, -iox, -ioy);
             drawItem(rt.Get(), mergedBase, shifted, false, D2D1::Point2F(0.0f, 0.0f));
@@ -2482,11 +2491,12 @@ void paintDarkPopup(HWND hwnd, DarkPopupState& st) {
             }
 
             HRESULT hr = st.rt->EndDraw();
-            if (hr == D2DERR_RECREATE_TARGET) {
+            if (SUCCEEDED(hr)) {
+                BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+                painted = true;
+            } else if (hr == D2DERR_RECREATE_TARGET) {
                 st.rt.Reset();
             }
-            BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
-            painted = true;
         }
     }
 
