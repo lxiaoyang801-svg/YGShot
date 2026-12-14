@@ -2182,10 +2182,17 @@ void ScreenRecorder::captureThreadMain() {
     PixelBuf cleanBase(static_cast<size_t>(outW_) * static_cast<size_t>(outH_) * 4);
     PixelBuf workBgra(static_cast<size_t>(outW_) * static_cast<size_t>(outH_) * 4);
     if (!cleanBase || !workBgra) {
-        std::lock_guard<std::mutex> lk(errMu_);
-        lastError_ = L"not enough memory for capture buffers";
+        {
+            std::lock_guard<std::mutex> lk(errMu_);
+            lastError_ = L"not enough memory for capture buffers";
+        }
         recordOk_.store(false);
         stopRequested_.store(true);
+        {
+            std::lock_guard<std::mutex> lk(capReadyMu_);
+            capFailed_ = true;
+        }
+        capReadyCv_.notify_all();
         return;
     }
     bool hasCleanBase = false;
@@ -2624,6 +2631,7 @@ void ScreenRecorder::recordThreadMain() {
     {
         std::lock_guard<std::mutex> lk(capReadyMu_);
         capReady_ = false;
+        capFailed_ = false;
     }
     captureStop_.store(false);
     captureThread_ = std::thread(&ScreenRecorder::captureThreadMain, this);
@@ -2631,7 +2639,7 @@ void ScreenRecorder::recordThreadMain() {
         std::unique_lock<std::mutex> lk(capReadyMu_);
         // 采集线程可能在就绪前就退出（内存不足 / DXGI 初始化异常）。绝不允许无限等待：
         // 否则用户只看到「录制中」却永远没有画面，还得手动点停止才知道失败。
-        if (!capReadyCv_.wait_for(lk, std::chrono::seconds(10), [this] { return capReady_; })) {
+        if (!capReadyCv_.wait_for(lk, std::chrono::seconds(10), [this] { return capReady_ || capFailed_; }) || !capReady_) {
             {
                 std::lock_guard<std::mutex> elk(errMu_);
                 if (lastError_.empty()) lastError_ = L"capture did not start";
@@ -2764,6 +2772,8 @@ void ScreenRecorder::recordThreadMain() {
                     sample->SetSampleDuration(frameDur100ns);
                     if (SUCCEEDED(writer->WriteSample(vStream, sample.Get()))) {
                         ++videoFramesWritten;
+                    } else {
+                        missedSlots_.fetch_add(1);
                     }
                 }
             }
@@ -2841,7 +2851,8 @@ void ScreenRecorder::recordThreadMain() {
         }
     }
 
-    auto finalizeWithTimeout = [](ComPtr<IMFSinkWriter>& w, int timeoutMs) -> bool {
+    bool anyFinalizeStalled = false;
+    auto finalizeWithTimeout = [&](ComPtr<IMFSinkWriter>& w, int timeoutMs) -> bool {
         if (!w) return false;
         auto prom = std::make_shared<std::promise<HRESULT>>();
         auto fut = prom->get_future();
@@ -2856,6 +2867,7 @@ void ScreenRecorder::recordThreadMain() {
             return SUCCEEDED(fut.get());
         }
         // 硬编 Finalize 超过宽限仍未返回：分离线程防止 UI 线程 stop() 永久假死
+        anyFinalizeStalled = true;
         wt.detach();
         return false;
     };
@@ -2876,7 +2888,7 @@ void ScreenRecorder::recordThreadMain() {
         camWriter.Reset();
     }
 
-    MFShutdown();
+    if (!anyFinalizeStalled) MFShutdown();
     if (SUCCEEDED(coHr)) CoUninitialize();
 }
 

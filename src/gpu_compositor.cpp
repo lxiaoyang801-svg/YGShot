@@ -38,12 +38,16 @@ D2D1_RECT_F computeCamOverlayRect(const D2D1_RECT_F& dstRect, const CamOverlayCo
     float cw = 0.0f;
     float ch = 0.0f;
     if (cfg.style == 1 || cfg.style == 2) {
-        // 圆形或圆角方形：等宽高
-        cw = ch = std::clamp(minSide * ratio * 1.15f, 44.0f, minSide * 0.45f);
+        // 圆形或圆角方形：等宽高（极端小画布下保证 lo <= hi 防止 std::clamp UB）
+        const float hi = std::max(1.0f, minSide * 0.45f);
+        const float lo = std::min(44.0f, hi);
+        cw = ch = std::clamp(minSide * ratio * 1.15f, lo, hi);
     } else {
         // 矩形圆角：保持摄像头真实宽高比（默认 4:3 或 16:9）
         float asp = std::clamp(camAspect, 1.0f, 1.9f);
-        cw = std::clamp(fw * ratio, 64.0f, fw * 0.42f);
+        const float hi = std::max(1.0f, fw * 0.42f);
+        const float lo = std::min(64.0f, hi);
+        cw = std::clamp(fw * ratio, lo, hi);
         ch = cw / asp;
         if (ch > fh * 0.42f) {
             ch = fh * 0.42f;
@@ -822,6 +826,7 @@ bool GpuFrameCompositor::composeGpuToNv12Texture(const VideoEditProject& proj,
     }
 
     if (!ensureGpuInputPipe(srcGpuPipe_, static_cast<int>(srcDesc.Width), static_cast<int>(srcDesc.Height), srcW, srcH)) {
+        gpuVideoPipeReady_ = false;
         return false;
     }
 
@@ -851,28 +856,32 @@ bool GpuFrameCompositor::composeGpuToNv12Texture(const VideoEditProject& proj,
     if (proj.camOverlay.enabled && camNv12Tex && camW > 0 && camH > 0) {
         D3D11_TEXTURE2D_DESC camDesc{};
         camNv12Tex->GetDesc(&camDesc);
-        if (ensureGpuInputPipe(camGpuPipe_, static_cast<int>(camDesc.Width), static_cast<int>(camDesc.Height), camW, camH)) {
-            if (camFrameId == 0 || camFrameId != camGpuPipe_.lastFrameId) {
-                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
-                ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-                ivd.Texture2D.MipSlice = 0;
-                ivd.Texture2D.ArraySlice = camSubIdx;
-                ComPtr<ID3D11VideoProcessorInputView> iv;
-                if (SUCCEEDED(vdev_->CreateVideoProcessorInputView(camNv12Tex, camGpuPipe_.vpEnum.Get(), &ivd, iv.GetAddressOf())) && iv) {
-                    RECT rc{ 0, 0, camW, camH };
-                    vctx_->VideoProcessorSetStreamSourceRect(camGpuPipe_.vp.Get(), 0, TRUE, &rc);
-                    vctx_->VideoProcessorSetStreamDestRect(camGpuPipe_.vp.Get(), 0, TRUE, &rc);
-                    vctx_->VideoProcessorSetOutputTargetRect(camGpuPipe_.vp.Get(), TRUE, &rc);
-                    D3D11_VIDEO_PROCESSOR_STREAM st{};
-                    st.Enable = TRUE;
-                    st.pInputSurface = iv.Get();
-                    if (SUCCEEDED(vctx_->VideoProcessorBlt(camGpuPipe_.vp.Get(), camGpuPipe_.ovBgra.Get(), 0, 1, &st))) {
-                        camGpuPipe_.lastFrameId = camFrameId;
-                    }
-                }
-            }
-            activeCamBmp = camGpuPipe_.d2dBmp.Get();
+        if (!ensureGpuInputPipe(camGpuPipe_, static_cast<int>(camDesc.Width), static_cast<int>(camDesc.Height), camW, camH)) {
+            gpuVideoPipeReady_ = false;
+            return false;
         }
+        if (camFrameId == 0 || camFrameId != camGpuPipe_.lastFrameId) {
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+            ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            ivd.Texture2D.MipSlice = 0;
+            ivd.Texture2D.ArraySlice = camSubIdx;
+            ComPtr<ID3D11VideoProcessorInputView> iv;
+            if (FAILED(vdev_->CreateVideoProcessorInputView(camNv12Tex, camGpuPipe_.vpEnum.Get(), &ivd, iv.GetAddressOf())) || !iv) {
+                return false;
+            }
+            RECT rc{ 0, 0, camW, camH };
+            vctx_->VideoProcessorSetStreamSourceRect(camGpuPipe_.vp.Get(), 0, TRUE, &rc);
+            vctx_->VideoProcessorSetStreamDestRect(camGpuPipe_.vp.Get(), 0, TRUE, &rc);
+            vctx_->VideoProcessorSetOutputTargetRect(camGpuPipe_.vp.Get(), TRUE, &rc);
+            D3D11_VIDEO_PROCESSOR_STREAM st{};
+            st.Enable = TRUE;
+            st.pInputSurface = iv.Get();
+            if (FAILED(vctx_->VideoProcessorBlt(camGpuPipe_.vp.Get(), camGpuPipe_.ovBgra.Get(), 0, 1, &st))) {
+                return false;
+            }
+            camGpuPipe_.lastFrameId = camFrameId;
+        }
+        activeCamBmp = camGpuPipe_.d2dBmp.Get();
     }
 
     const D2D1_RECT_F dstRect = D2D1::RectF(0.0f, 0.0f, static_cast<float>(outW_), static_cast<float>(outH_));

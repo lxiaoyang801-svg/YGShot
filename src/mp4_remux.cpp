@@ -463,15 +463,35 @@ bool concatSegmentFiles(const ConcatSegmentOptions& opt) {
     if (FAILED(writer->AddStream(vOut.Get(), &vO)) || FAILED(writer->SetInputMediaType(vO, vIn.Get(), nullptr))) return false;
 
     if (opt.writeAudio) {
+        // opt.writeAudio 写入的是 16-bit 48kHz 立体声 PCM：必须构造干净的 AAC 输出类型与 PCM 输入类型，
+        // 不能克隆源文件的 audioNative（其自带容器 USER_DATA 会导致 AAC 编码器 MFT 拒收 PCM 输入）。
+        UINT32 rate = 48000, ch = 2;
         for (const auto& s : srcs) {
             if (!s.audioNative) continue;
-            GUID sub{};
-            if (FAILED(s.audioNative->GetGUID(MF_MT_SUBTYPE, &sub)) || sub != MFAudioFormat_AAC) continue;
-            ComPtr<IMFMediaType> aOut, aIn;
-            if (!cloneMediaType(s.audioNative.Get(), aOut) || !cloneMediaType(s.audioNative.Get(), aIn)) return false;
-            if (FAILED(writer->AddStream(aOut.Get(), &aO)) || FAILED(writer->SetInputMediaType(aO, aIn.Get(), nullptr))) return false;
+            s.audioNative->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+            s.audioNative->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
             break;
         }
+        if (rate == 0) rate = 48000;
+        if (ch == 0) ch = 2;
+        ComPtr<IMFMediaType> aOut, aIn;
+        MFCreateMediaType(aOut.GetAddressOf());
+        aOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        aOut->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        aOut->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        aOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
+        aOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, ch);
+        aOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000);
+
+        MFCreateMediaType(aIn.GetAddressOf());
+        aIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        aIn->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        aIn->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        aIn->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
+        aIn->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, ch);
+        aIn->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, ch * 2);
+        aIn->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * ch * 2);
+        if (FAILED(writer->AddStream(aOut.Get(), &aO)) || FAILED(writer->SetInputMediaType(aO, aIn.Get(), nullptr))) return false;
     }
     if (FAILED(writer->BeginWriting())) return false;
 

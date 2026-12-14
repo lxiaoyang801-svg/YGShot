@@ -1801,6 +1801,7 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                 payload->error = tr(StrId::EditorErrOpenSrc);
             }
         }
+        bool anyFinalizeStalled = false;
         if (payload->error.empty()) {
             MfVideoFrameReader camReader;
             bool hasCamOverlay = false;
@@ -2586,7 +2587,7 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                         if (exportCancel_.load()) break;
                         // 收尾失败段：前 f-1 帧的编码成果完整落盘，绝不丢弃重来
                         const FinalizeStatus fs = segWriter.finalize();
-                        if (fs == FinalizeStatus::Stalled) { stalled = true; break; }
+                        if (fs == FinalizeStatus::Stalled) { anyFinalizeStalled = true; stalled = true; break; }
                         if (fs != FinalizeStatus::Ok) { finalizeFailed = true; break; }
                         pending = std::move(r.pending);
                         if (r.failFrame < 0 || pending.empty()) { finalizeFailed = true; break; }
@@ -2626,6 +2627,7 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                         }
                         const FinalizeStatus fs = segWriter.finalize();
                         if (fs == FinalizeStatus::Stalled) {
+                            anyFinalizeStalled = true;
                             payload->error = tr(StrId::EditorErrMp4Stalled);
                         } else if (fs != FinalizeStatus::Ok || !audioOk) {
                             payload->error = tr(audioOk ? StrId::EditorErrMp4Finalize : StrId::EditorErrMp4Write);
@@ -2667,7 +2669,8 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
         }
         reader.close();
         gpuComp.release();
-        MFShutdown();
+        // 若有 detached Finalize 线程仍在运行，跳过本次 MFShutdown 防止抽离 MF 全局状态导致崩溃
+        if (!anyFinalizeStalled) MFShutdown();
     }
     if (SUCCEEDED(coHr)) CoUninitialize();
     payload->copied = copyToClipboard;

@@ -833,10 +833,13 @@ void renderCroppedZoomedFrameBgra(const uint8_t* srcBgra, int srcW, int srcH,
         return;
     }
 
-    // 预计算 X 轴双线性定点插值索引与权重（8-bit 定点数，速度比逐像素浮点快 4 倍）
-    std::vector<int> x0Arr(static_cast<size_t>(dstW));
-    std::vector<int> x1Arr(static_cast<size_t>(dstW));
-    std::vector<uint32_t> wxArr(static_cast<size_t>(dstW));
+    // 预计算 X 轴双线性定点插值索引与权重（thread_local 复用缓冲，消除热路径每帧 3 次堆分配）
+    thread_local std::vector<int> x0Arr;
+    thread_local std::vector<int> x1Arr;
+    thread_local std::vector<uint32_t> wxArr;
+    x0Arr.resize(static_cast<size_t>(dstW));
+    x1Arr.resize(static_cast<size_t>(dstW));
+    wxArr.resize(static_cast<size_t>(dstW));
     const float scaleX = sw / static_cast<float>(dstW);
     const float scaleY = sh / static_cast<float>(dstH);
     for (int x = 0; x < dstW; ++x) {

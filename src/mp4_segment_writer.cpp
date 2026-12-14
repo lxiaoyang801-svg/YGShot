@@ -88,34 +88,26 @@ bool Mp4SegmentWriter::configureStreams(const SegmentConfig& cfg) {
     if (FAILED(writer_->SetInputMediaType(vs_, iv.Get(), nullptr))) return false;
 
     if (cfg.withAudio) {
-        auto tryConfigureAudio = [&](UINT32 aBps) -> bool {
-            ComPtr<IMFMediaType> oa, ia;
-            MFCreateMediaType(oa.GetAddressOf());
-            oa->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-            oa->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-            oa->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-            oa->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>(cfg.audioRate));
-            oa->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, static_cast<UINT32>(cfg.audioCh));
-            oa->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, aBps);
-            DWORD candAs = kNoStream;
-            if (FAILED(writer_->AddStream(oa.Get(), &candAs))) return false;
-            MFCreateMediaType(ia.GetAddressOf());
-            ia->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-            ia->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-            ia->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-            ia->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>(cfg.audioRate));
-            ia->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, static_cast<UINT32>(cfg.audioCh));
-            ia->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, static_cast<UINT32>(cfg.audioCh) * 2);
-            ia->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, static_cast<UINT32>(cfg.audioRate) * cfg.audioCh * 2);
-            if (FAILED(writer_->SetInputMediaType(candAs, ia.Get(), nullptr))) return false;
-            as_ = candAs;
-            return true;
-        };
-        if (!tryConfigureAudio(cfg.audioBytesPerSec)) {
-            if (cfg.audioBytesPerSec == 16000 || !tryConfigureAudio(16000)) {
-                as_ = kNoStream;
-            }
-        }
+        ComPtr<IMFMediaType> oa, ia;
+        MFCreateMediaType(oa.GetAddressOf());
+        oa->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        oa->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        oa->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        oa->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>(cfg.audioRate));
+        oa->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, static_cast<UINT32>(cfg.audioCh));
+        oa->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, cfg.audioBytesPerSec);
+        DWORD candAs = kNoStream;
+        if (FAILED(writer_->AddStream(oa.Get(), &candAs))) return false;
+        MFCreateMediaType(ia.GetAddressOf());
+        ia->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        ia->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        ia->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        ia->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>(cfg.audioRate));
+        ia->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, static_cast<UINT32>(cfg.audioCh));
+        ia->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, static_cast<UINT32>(cfg.audioCh) * 2);
+        ia->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, static_cast<UINT32>(cfg.audioRate) * cfg.audioCh * 2);
+        if (FAILED(writer_->SetInputMediaType(candAs, ia.Get(), nullptr))) return false;
+        as_ = candAs;
     }
     return true;
 }
@@ -124,40 +116,63 @@ bool Mp4SegmentWriter::open(EncoderTier tier, const SegmentConfig& cfg) {
     release();
     if (cfg.path.empty() || cfg.width <= 0 || cfg.height <= 0 || cfg.fps <= 0) return false;
     tier_ = tier;
-
     cfgFps_ = cfg.fps;
-    ComPtr<IMFAttributes> attr;
-    MFCreateAttributes(attr.GetAddressOf(), 3);
-    if (attr) {
-        // 该属性默认为 FALSE：不显式请求硬件变换，SinkWriter 永远不会考虑硬编 MFT。
-        attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-                        tier == EncoderTier::HardwareFast ? TRUE : FALSE);
-        // 离线导出不需要低延迟档（openscreen 的 WMF 编码链路零处设置 MF_LOW_LATENCY）。
-        // 离线导出/续写必须关闭默认实时节流，否则 WriteSample 会被限速到实时节奏。
-        attr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
-        if (tier == EncoderTier::HardwareFast) {
-            // openscreen 做法：独立创建带 VIDEO_SUPPORT 的 D3D 设备 + DXGI 设备管理器，
-            // 交给硬编 MFT 走 DXGI 路径。任何一步失败都不设该属性，无缝降级到原软件路径。
-            ComPtr<ID3D11Device> dev;
-            const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-            const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
-            if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-                                           fls, ARRAYSIZE(fls), D3D11_SDK_VERSION,
-                                           dev.GetAddressOf(), nullptr, nullptr)) && dev) {
-                UINT resetToken = 0;
-                if (SUCCEEDED(MFCreateDXGIDeviceManager(&resetToken, dxgiMgr_.GetAddressOf())) && dxgiMgr_ &&
-                    SUCCEEDED(dxgiMgr_->ResetDevice(dev.Get(), resetToken))) {
-                    attr->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgiMgr_.Get());
-                } else {
-                    dxgiMgr_.Reset();
+
+    auto tryOpenWithCfg = [&](const SegmentConfig& attemptCfg) -> bool {
+        writer_.Reset();
+        dxgiMgr_.Reset();
+        vs_ = kNoStream;
+        as_ = kNoStream;
+        ComPtr<IMFAttributes> attr;
+        MFCreateAttributes(attr.GetAddressOf(), 3);
+        if (attr) {
+            // 该属性默认为 FALSE：不显式请求硬件变换，SinkWriter 永远不会考虑硬编 MFT。
+            attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                            tier == EncoderTier::HardwareFast ? TRUE : FALSE);
+            // 离线导出不需要低延迟档（openscreen 的 WMF 编码链路零处设置 MF_LOW_LATENCY）。
+            // 离线导出/续写必须关闭默认实时节流，否则 WriteSample 会被限速到实时节奏。
+            attr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+            if (tier == EncoderTier::HardwareFast) {
+                // openscreen 做法：独立创建带 VIDEO_SUPPORT 的 D3D 设备 + DXGI 设备管理器，
+                // 交给硬编 MFT 走 DXGI 路径。任何一步失败都不设该属性，无缝降级到原软件路径。
+                ComPtr<ID3D11Device> dev;
+                const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
+                if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                                               fls, ARRAYSIZE(fls), D3D11_SDK_VERSION,
+                                               dev.GetAddressOf(), nullptr, nullptr)) && dev) {
+                    UINT resetToken = 0;
+                    if (SUCCEEDED(MFCreateDXGIDeviceManager(&resetToken, dxgiMgr_.GetAddressOf())) && dxgiMgr_ &&
+                        SUCCEEDED(dxgiMgr_->ResetDevice(dev.Get(), resetToken))) {
+                        attr->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgiMgr_.Get());
+                    } else {
+                        dxgiMgr_.Reset();
+                    }
                 }
             }
         }
+        if (FAILED(MFCreateSinkWriterFromURL(attemptCfg.path.c_str(), nullptr, attr.Get(), writer_.GetAddressOf())) || !writer_) {
+            return false;
+        }
+        if (!configureStreams(attemptCfg) || FAILED(writer_->BeginWriting())) {
+            writer_.Reset();
+            dxgiMgr_.Reset();
+            vs_ = kNoStream;
+            as_ = kNoStream;
+            return false;
+        }
+        return true;
+    };
+
+    bool ok = tryOpenWithCfg(cfg);
+    // 音频 192kbps 失败时重建干净 SinkWriter 回退 128kbps，绝不二次 AddStream 残留坏流
+    if (!ok && cfg.withAudio && cfg.audioBytesPerSec != 16000) {
+        SegmentConfig fallbackCfg = cfg;
+        fallbackCfg.audioBytesPerSec = 16000;
+        DeleteFileW(cfg.path.c_str());
+        ok = tryOpenWithCfg(fallbackCfg);
     }
-    if (FAILED(MFCreateSinkWriterFromURL(cfg.path.c_str(), nullptr, attr.Get(), writer_.GetAddressOf())) || !writer_) {
-        return false;
-    }
-    if (!configureStreams(cfg) || FAILED(writer_->BeginWriting())) {
+    if (!ok) {
         release();
         return false;
     }
@@ -271,11 +286,8 @@ bool Mp4SegmentWriter::writeVideo(const uint8_t* nv12, size_t bytes, LONGLONG ts
 
 FinalizeStatus Mp4SegmentWriter::finalize() {
     if (!writer_) return FinalizeStatus::Failed;
-    if (runtime_ != EncoderRuntime::Hardware) {
-        return SUCCEEDED(writer_->Finalize()) ? FinalizeStatus::Ok : FinalizeStatus::Failed;
-    }
 
-    // 硬编 MFT 的 drain 可能永不返回。放到独立线程上跑 Finalize()，主线程纯 wait_for 等待，
+    // 硬编与软编均统一走 10 秒看门狗：放到独立线程跑 Finalize()，主线程纯 wait_for 等待，
     // 期间绝不跨线程并发调用 writer_->GetStatistics()（避免与硬编 MFT 内部锁竞争/死锁）。
     // 超时未返回则 detach 线程并报 Stalled，调用方立即停止并提示。
     auto result = std::make_shared<std::promise<HRESULT>>();

@@ -322,6 +322,7 @@ private:
     std::mutex capReadyMu_;
     std::condition_variable capReadyCv_;
     bool capReady_ = false;
+    bool capFailed_ = false;
 };
 
 } // namespace yg
