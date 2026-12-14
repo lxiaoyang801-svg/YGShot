@@ -94,7 +94,10 @@ struct ModernMenuState {
         const float W = static_cast<float>(width);
         const float H = static_cast<float>(height);
         ComPtr<ID2D1SolidColorBrush> br;
-        rt->CreateSolidColorBrush(colorFromRGB(0xFFFFFF), br.GetAddressOf());
+        if (FAILED(rt->CreateSolidColorBrush(colorFromRGB(0xFFFFFF), br.GetAddressOf())) || !br) {
+            rt.Reset();
+            return;
+        }
         auto col = [&](uint32_t rgb, float a = 1.0f) -> ID2D1SolidColorBrush* {
             br->SetColor(colorFromRGB(rgb, a));
             return br.Get();
@@ -449,7 +452,12 @@ int showModernPopupMenu(HWND owner, POINT screenPt, const std::vector<std::wstri
 
     gModernMenuOpenCount.fetch_add(1);
     MSG msg{};
-    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!st.done) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm <= 0) {
+            if (gm == 0) PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
         if ((msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN || msg.message == WM_NCLBUTTONDOWN) &&
             msg.hwnd != st.hwnd) {
             st.done = true;
@@ -592,7 +600,10 @@ void ModernTooltip::render() {
     const float W = static_cast<float>(width_);
     const float H = static_cast<float>(height_);
     ComPtr<ID2D1SolidColorBrush> br;
-    rt_->CreateSolidColorBrush(colorFromRGB(0xF1F5F9), br.GetAddressOf());
+    if (FAILED(rt_->CreateSolidColorBrush(colorFromRGB(0xF1F5F9), br.GetAddressOf())) || !br) {
+        rt_.Reset();
+        return;
+    }
     rt_->BeginDraw();
     rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     rt_->Clear(colorFromRGB(0x111318));
@@ -728,7 +739,10 @@ void FloatingToast::render() {
     const float W = static_cast<float>(width_);
     const float H = static_cast<float>(height_);
     ComPtr<ID2D1SolidColorBrush> br;
-    rt_->CreateSolidColorBrush(colorFromRGB(0xFBBF24), br.GetAddressOf());
+    if (FAILED(rt_->CreateSolidColorBrush(colorFromRGB(0xFBBF24), br.GetAddressOf())) || !br) {
+        rt_.Reset();
+        return;
+    }
     rt_->BeginDraw();
     rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     rt_->Clear(colorFromRGB(0x181A20));
@@ -748,7 +762,10 @@ bool RecorderSession::open(HINSTANCE hInst, HWND ownerMsgHwnd, const AppSettings
         if (barHwnd_) SetWindowPos(barHwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return true;
     }
-    if (!gfx().init()) return false;
+    if (!gfx().init()) {
+        if (cb.onNotify) cb.onNotify(kAppName, tr(StrId::ErrInitD2D));
+        return false;
+    }
 
     hInst_ = hInst;
     ownerMsgHwnd_ = ownerMsgHwnd;
@@ -792,7 +809,9 @@ bool RecorderSession::open(HINSTANCE hInst, HWND ownerMsgHwnd, const AppSettings
 
     // 复刻截图/SnowAir 体验：冻结屏幕快照 + 智能窗口吸附 + 自由框选
     if (!beginAreaSelection()) {
+        auto notify = cb_.onNotify;
         close();
+        if (notify) notify(kAppName, tr(StrId::ErrCaptureScreen));
         return false;
     }
     return true;
@@ -1261,6 +1280,12 @@ LRESULT RecorderSession::handleSelectMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        if (reinterpret_cast<HWND>(lp) != hwnd && selDragging_) {
+            selDragging_ = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
     case WM_LBUTTONUP: {
         if (!selDragging_) return 0;
         selDragging_ = false;
@@ -1432,6 +1457,9 @@ void RecorderSession::syncCameraPreview() {
             cameraWin_.setStyle(settings_.recCamStyle);
             cameraWin_.setMirror(settings_.recCamMirror);
             cameraWin_.setDevice(settings_.recCamDeviceId);
+            if (recorder_.isRecording()) {
+                cameraWin_.setExcludeFromCapture(true);
+            }
         }
     } else {
         cameraWin_.close();
@@ -1758,6 +1786,10 @@ LRESULT RecorderSession::handleFrameMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         MONITORINFO mi{ sizeof(mi) };
         GetMonitorInfoW(MonitorFromRect(&recRc_, MONITOR_DEFAULTTONEAREST), &mi);
         recRc_ = mi.rcMonitor;
+        if (windowFollowOn_) {
+            windowFollowOn_ = false;
+            if (barHwnd_) InvalidateRect(barHwnd_, nullptr, FALSE);
+        }
         updateFrameGeometry(false);
         positionBarBelowFrame();
         return 0;
@@ -1803,6 +1835,11 @@ LRESULT RecorderSession::handleFrameMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         positionBarBelowFrame();
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        if (reinterpret_cast<HWND>(lp) != hwnd && dragHandle_ >= 0) {
+            dragHandle_ = -1;
+        }
+        return 0;
     case WM_LBUTTONUP:
         if (dragHandle_ >= 0) { dragHandle_ = -1; ReleaseCapture(); }
         return 0;
@@ -1859,7 +1896,10 @@ void RecorderSession::drawBarD2D() {
     const float W = static_cast<float>(barW_);
     const float H = static_cast<float>(barH_);
     ComPtr<ID2D1SolidColorBrush> br;
-    barRt_->CreateSolidColorBrush(colorFromRGB(0xF1F5F9), br.GetAddressOf());
+    if (FAILED(barRt_->CreateSolidColorBrush(colorFromRGB(0xF1F5F9), br.GetAddressOf())) || !br) {
+        barRt_.Reset();
+        return;
+    }
     auto col = [&](uint32_t rgb, float a = 1.0f) -> ID2D1SolidColorBrush* {
         br->SetColor(colorFromRGB(rgb, a));
         return br.Get();
@@ -2103,6 +2143,11 @@ LRESULT RecorderSession::handleBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         downBtn_ = hit;
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        if (reinterpret_cast<HWND>(lp) != hwnd && barDragging_) {
+            barDragging_ = false;
+        }
+        return 0;
     case WM_LBUTTONUP: {
         if (barDragging_) { barDragging_ = false; ReleaseCapture(); return 0; }
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -2317,7 +2362,10 @@ void RecorderSession::drawSettingsDialog() {
     const float H = static_cast<float>(rectH(rc));
 
     ComPtr<ID2D1SolidColorBrush> br;
-    setRt_->CreateSolidColorBrush(colorFromRGB(0xF1F5F9), br.GetAddressOf());
+    if (FAILED(setRt_->CreateSolidColorBrush(colorFromRGB(0xF1F5F9), br.GetAddressOf())) || !br) {
+        setRt_.Reset();
+        return;
+    }
     auto col = [&](uint32_t rgb, float a = 1.0f) -> ID2D1SolidColorBrush* {
         br->SetColor(colorFromRGB(rgb, a));
         return br.Get();
@@ -2527,7 +2575,6 @@ LRESULT RecorderSession::handleSettingsMsg(HWND hwnd, UINT msg, WPARAM wp, LPARA
         q = std::clamp(q, 10, 100);
         if (q != settings_.recQuality) {
             settings_.recQuality = q;
-            persistSettings();
             InvalidateRect(hwnd, nullptr, FALSE);
         }
     };
@@ -2583,6 +2630,8 @@ LRESULT RecorderSession::handleSettingsMsg(HWND hwnd, UINT msg, WPARAM wp, LPARA
         if (wp == VK_ESCAPE) { closeSettingsDialog(); return 0; }
         break;
     case WM_MOUSEMOVE: {
+        TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&tme);
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         if (draggingQuality_) { updateQualityFromX(pt.x); return 0; }
         int nh = -1;
@@ -2707,8 +2756,24 @@ LRESULT RecorderSession::handleSettingsMsg(HWND hwnd, UINT msg, WPARAM wp, LPARA
         }
         return 0;
     }
+    case WM_MOUSELEAVE:
+        if (hoverSetCtrl_ != -1) {
+            hoverSetCtrl_ = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (reinterpret_cast<HWND>(lp) != hwnd && draggingQuality_) {
+            draggingQuality_ = false;
+            persistSettings();
+        }
+        return 0;
     case WM_LBUTTONUP:
-        if (draggingQuality_) { draggingQuality_ = false; ReleaseCapture(); }
+        if (draggingQuality_) {
+            draggingQuality_ = false;
+            ReleaseCapture();
+            persistSettings();
+        }
         return 0;
     case WM_CLOSE:
         closeSettingsDialog();
