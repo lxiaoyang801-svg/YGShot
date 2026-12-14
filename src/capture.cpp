@@ -705,9 +705,10 @@ bool readClipboardImageOrText(ImageBuffer& outImg) {
     if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
         HANDLE h = GetClipboardData(CF_UNICODETEXT);
         if (h) {
+            const size_t maxW = std::min<size_t>(GlobalSize(h) / sizeof(wchar_t), 4096);
             const auto* s = static_cast<const wchar_t*>(GlobalLock(h));
             if (s) {
-                clipText = s;
+                clipText.assign(s, wcsnlen(s, maxW));
                 GlobalUnlock(h);
             }
         }
