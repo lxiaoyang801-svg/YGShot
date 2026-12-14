@@ -469,20 +469,26 @@ AppSettings loadAppSettings() {
             s.editorKeyOsd = (_wcsicmp(v.c_str(), L"1") == 0 || _wcsicmp(v.c_str(), L"true") == 0);
         } else if (_wcsicmp(k.c_str(), L"groups") == 0) {
             s.customGroups.clear();
-            size_t gp = 0;
-            while (gp <= v.size()) {
-                size_t bar = v.find(L'|', gp);
-                std::wstring item = trimW(bar == std::wstring::npos ? v.substr(gp) : v.substr(gp, bar - gp));
-                if (!item.empty()) {
-                    bool dup = false;
-                    for (const auto& ex : s.customGroups) {
-                        if (_wcsicmp(ex.c_str(), item.c_str()) == 0) { dup = true; break; }
-                    }
-                    if (!dup) s.customGroups.push_back(std::move(item));
+            auto pushGroup = [&](const std::wstring& raw) {
+                std::wstring item = trimW(raw);
+                if (item.empty()) return;
+                for (const auto& ex : s.customGroups) {
+                    if (_wcsicmp(ex.c_str(), item.c_str()) == 0) return;
                 }
-                if (bar == std::wstring::npos) break;
-                gp = bar + 1;
+                s.customGroups.push_back(std::move(item));
+            };
+            std::wstring cur;
+            for (size_t gp = 0; gp < v.size(); ++gp) {
+                if (v[gp] == L'\\' && gp + 1 < v.size() && (v[gp + 1] == L'|' || v[gp + 1] == L'\\')) {
+                    cur.push_back(v[++gp]);
+                } else if (v[gp] == L'|') {
+                    pushGroup(cur);
+                    cur.clear();
+                } else {
+                    cur.push_back(v[gp]);
+                }
             }
+            pushGroup(cur);
         }
     }
     return s;
@@ -504,7 +510,11 @@ bool saveAppSettings(const AppSettings& s) {
     std::wstring groupsJoined;
     for (size_t i = 0; i < s.customGroups.size(); ++i) {
         if (i > 0) groupsJoined += L'|';
-        groupsJoined += s.customGroups[i];
+        for (wchar_t ch : s.customGroups[i]) {
+            if (ch == L'\r' || ch == L'\n') continue;
+            if (ch == L'\\' || ch == L'|') groupsJoined.push_back(L'\\');
+            groupsJoined.push_back(ch);
+        }
     }
 
     std::wstring body =
