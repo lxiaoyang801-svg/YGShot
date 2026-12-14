@@ -814,6 +814,16 @@ private:
             activeRt->Clear(D2D1::ColorF(0x0F172A, 1.0f));
         }
 
+        auto releaseMipsIfAny = [&]() {
+            if (!mipTiles_.empty() || !mipImgs_.empty()) {
+                mipTiles_.clear();
+                mipTiles_.shrink_to_fit();
+                mipImgs_.clear();
+                mipImgs_.shrink_to_fit();
+                mipsBuilt_ = false;
+            }
+        };
+
         if (thumbnail_) {
             if (layeredPerPixel_) {
                 ComPtr<ID2D1SolidColorBrush> cardBg;
@@ -830,16 +840,20 @@ private:
             D2D1_RECT_F fullDst = layeredPerPixel_
                 ? D2D1::RectF((w - cw) * 0.5f, (h - ch) * 0.5f, (w + cw) * 0.5f, (h + ch) * 0.5f)
                 : D2D1::RectF((w - cw) * 0.5f, 0.0f, (w + cw) * 0.5f, ch);
-            ensureMipsBuilt();
             int mipIdx = -1;
-            if (sc < 0.16f && mipImgs_.size() >= 3) mipIdx = 2;
-            else if (sc < 0.32f && mipImgs_.size() >= 2) mipIdx = 1;
-            else if (sc < 0.65f && mipImgs_.size() >= 1) mipIdx = 0;
-            if (mipIdx >= 0) {
-                if (mipTiles_.size() <= static_cast<size_t>(mipIdx)) mipTiles_.resize(static_cast<size_t>(mipIdx) + 1);
-                if (mipTiles_[static_cast<size_t>(mipIdx)].empty()) {
-                    uploadImageTiles(activeRt, mipImgs_[static_cast<size_t>(mipIdx)], mipTiles_[static_cast<size_t>(mipIdx)], layeredPerPixel_);
+            if (sc < 0.65f) {
+                ensureMipsBuilt();
+                if (sc < 0.16f && mipImgs_.size() >= 3) mipIdx = 2;
+                else if (sc < 0.32f && mipImgs_.size() >= 2) mipIdx = 1;
+                else if (mipImgs_.size() >= 1) mipIdx = 0;
+                if (mipIdx >= 0) {
+                    if (mipTiles_.size() <= static_cast<size_t>(mipIdx)) mipTiles_.resize(static_cast<size_t>(mipIdx) + 1);
+                    if (mipTiles_[static_cast<size_t>(mipIdx)].empty()) {
+                        uploadImageTiles(activeRt, mipImgs_[static_cast<size_t>(mipIdx)], mipTiles_[static_cast<size_t>(mipIdx)], layeredPerPixel_);
+                    }
                 }
+            } else if (sc >= 0.85f) {
+                releaseMipsIfAny();
             }
             if (mipIdx >= 0 && !mipTiles_[static_cast<size_t>(mipIdx)].empty()) {
                 const auto& mi = mipImgs_[static_cast<size_t>(mipIdx)];
@@ -865,13 +879,9 @@ private:
                         uploadImageTiles(activeRt, mipImgs_[static_cast<size_t>(mipIdx)], mipTiles_[static_cast<size_t>(mipIdx)], layeredPerPixel_);
                     }
                 }
-            } else if (scale_ >= 0.85f && (!mipTiles_.empty() || !mipImgs_.empty())) {
+            } else if (scale_ >= 0.85f) {
                 // 滞回释放（<65% 构建，>=85% 回收）：避免临界点抖动，同时归还 Mip 显存与 CPU 金字塔内存
-                mipTiles_.clear();
-                mipTiles_.shrink_to_fit();
-                mipImgs_.clear();
-                mipImgs_.shrink_to_fit();
-                mipsBuilt_ = false;
+                releaseMipsIfAny();
             }
 
             if (mipIdx >= 0 && !mipTiles_[static_cast<size_t>(mipIdx)].empty()) {
