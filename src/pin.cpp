@@ -1913,12 +1913,7 @@ bool PinManager::createPin(HINSTANCE hInst, const ImageBuffer& img, POINT screen
     if (img.empty()) return false;
     auto pin = std::make_unique<PinWindow>(this, hInst, img, std::move(onNotify));
     if (!pin->create(screenPos)) return false;
-    if (hidden_) {
-        hidden_ = false;
-        for (auto& p : pins_) {
-            p->setVisible(true);
-        }
-    }
+    hidden_ = false;
     pins_.push_back(std::move(pin));
     return true;
 }
