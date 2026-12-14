@@ -2505,6 +2505,10 @@ void ScreenRecorder::recordThreadMain() {
         outV->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
         outV->SetUINT32(MF_MT_AVG_BITRATE, bitrate);
         outV->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        outV->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601);
+        outV->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        outV->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        outV->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
         MFSetAttributeSize(outV.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(outW_), static_cast<UINT32>(outH_));
         MFSetAttributeRatio(outV.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(cfg_.fps), 1);
         MFSetAttributeRatio(outV.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
@@ -2516,6 +2520,10 @@ void ScreenRecorder::recordThreadMain() {
         inV->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         inV->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
         inV->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        inV->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601);
+        inV->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        inV->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        inV->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
         inV->SetUINT32(MF_MT_DEFAULT_STRIDE, static_cast<UINT32>(outW_));
         MFSetAttributeSize(inV.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(outW_), static_cast<UINT32>(outH_));
         MFSetAttributeRatio(inV.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(cfg_.fps), 1);
@@ -2606,6 +2614,10 @@ void ScreenRecorder::recordThreadMain() {
             cov->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
             cov->SetUINT32(MF_MT_AVG_BITRATE, 900000);
             cov->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            cov->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601);
+            cov->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+            cov->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+            cov->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
             MFSetAttributeSize(cov.Get(), MF_MT_FRAME_SIZE, kCamW, kCamH);
             MFSetAttributeRatio(cov.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(cfg_.fps), 1);
             MFSetAttributeRatio(cov.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
@@ -2614,6 +2626,10 @@ void ScreenRecorder::recordThreadMain() {
             civ->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             civ->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
             civ->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            civ->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601);
+            civ->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+            civ->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+            civ->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
             civ->SetUINT32(MF_MT_DEFAULT_STRIDE, kCamW);
             MFSetAttributeSize(civ.Get(), MF_MT_FRAME_SIZE, kCamW, kCamH);
             MFSetAttributeRatio(civ.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(cfg_.fps), 1);

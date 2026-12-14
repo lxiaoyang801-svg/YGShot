@@ -71,6 +71,10 @@ bool Mp4SegmentWriter::configureStreams(const SegmentConfig& cfg) {
     ov->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
     ov->SetUINT32(MF_MT_AVG_BITRATE, cfg.bitrate);
     ov->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    ov->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601);
+    ov->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    ov->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    ov->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
     MFSetAttributeSize(ov.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(cfg.width), static_cast<UINT32>(cfg.height));
     MFSetAttributeRatio(ov.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(cfg.fps), 1);
     MFSetAttributeRatio(ov.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
@@ -81,6 +85,10 @@ bool Mp4SegmentWriter::configureStreams(const SegmentConfig& cfg) {
     iv->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     iv->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
     iv->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    iv->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601);
+    iv->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    iv->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    iv->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
     iv->SetUINT32(MF_MT_DEFAULT_STRIDE, static_cast<UINT32>(cfg.width));
     MFSetAttributeSize(iv.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(cfg.width), static_cast<UINT32>(cfg.height));
     MFSetAttributeRatio(iv.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(cfg.fps), 1);
