@@ -470,7 +470,6 @@ bool GpuFrameCompositor::init(int outW, int outH) {
 
     outW_ = outW;
     outH_ = outH;
-    useBt709_ = (outH >= 720);
     ready_ = true;
 
     // 尝试初始化全 GPU 视频闭环（IMFDXGIDeviceManager + ID3D11VideoProcessor + NV12 环形池）。
@@ -537,7 +536,7 @@ bool GpuFrameCompositor::init(int outW, int outH) {
                 pipeOk = SUCCEEDED(d3dDev_->CreateTexture2D(&nsd, nullptr, nv12StagingTex_.ReleaseAndGetAddressOf())) && nv12StagingTex_;
             }
             if (pipeOk) {
-                // 显式 Studio Range (16-235) <-> Full RGB (0-255)，与阶段 0 探针实测一致（往返 Y_mad=0.03, UV_mad=0.21）
+                // 全片统一锁定 BT.601 Studio Range (16-235) <-> Full RGB (0-255)，与录屏、预览、CPU 回退严格一致
                 D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgbCs{};
                 rgbCs.Usage = 0;
                 rgbCs.RGB_Range = 0;
@@ -545,7 +544,7 @@ bool GpuFrameCompositor::init(int outW, int outH) {
                 D3D11_VIDEO_PROCESSOR_COLOR_SPACE yuvCs{};
                 yuvCs.Usage = 0;
                 yuvCs.RGB_Range = 0;
-                yuvCs.YCbCr_Matrix = useBt709_ ? 1u : 0u;
+                yuvCs.YCbCr_Matrix = 0u; // BT.601
                 yuvCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
                 vctx_->VideoProcessorSetStreamColorSpace(vpOut_.Get(), 0, &rgbCs);
                 vctx_->VideoProcessorSetOutputColorSpace(vpOut_.Get(), &yuvCs);
@@ -572,7 +571,6 @@ bool GpuFrameCompositor::init(int outW, int outH) {
 void GpuFrameCompositor::release() {
     ready_ = false;
     gpuVideoPipeReady_ = false;
-    useBt709_ = false;
     outW_ = outH_ = 0;
     srcBmpW_ = srcBmpH_ = 0;
     camBmpW_ = camBmpH_ = 0;
@@ -780,7 +778,7 @@ bool GpuFrameCompositor::ensureGpuInputPipe(GpuInputPipe& pipe, int texW, int te
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE yuvCs{};
     yuvCs.Usage = 0;
     yuvCs.RGB_Range = 0;
-    yuvCs.YCbCr_Matrix = useBt709_ ? 1u : 0u;
+    yuvCs.YCbCr_Matrix = 0u; // BT.601，与 vpOut_/录屏/预览严格配对
     yuvCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgbCs{};
     rgbCs.Usage = 0;
@@ -812,12 +810,14 @@ bool GpuFrameCompositor::composeGpuToNv12Texture(const VideoEditProject& proj,
     D3D11_TEXTURE2D_DESC srcDesc{};
     srcNv12Tex->GetDesc(&srcDesc);
 
-    // 静态全幅帧且源输出同尺寸：直接显存内 CopySubresourceRegion 透传原生 NV12（零转换、与源片逐字节一致）
+    // 静态全幅帧且源输出完全同尺寸单切片纹理：直接整张 CopyResource 零转换透传；
+    // 若源纹理带 16px 对齐 padding 或纹理数组切片，避免在部分老旧驱动上对 NV12 做 partial box 拷贝，
+    // 改走下方带 HRESULT 校验的硬件 VideoProcessor 路径（跳过 D2D 绘制，仅 ~0.3ms 且严格 601 闭合）。
     if (isStaticFullFrame && srcW == outW_ && srcH == outH_ &&
         srcDesc.Format == DXGI_FORMAT_NV12 &&
-        static_cast<int>(srcDesc.Width) >= outW_ && static_cast<int>(srcDesc.Height) >= outH_) {
-        D3D11_BOX box{ 0, 0, 0, static_cast<UINT>(outW_), static_cast<UINT>(outH_), 1 };
-        d3dCtx_->CopySubresourceRegion(nv12OutPool_[outPoolSlot].Get(), 0, 0, 0, 0, srcNv12Tex, srcSubIdx, &box);
+        static_cast<int>(srcDesc.Width) == outW_ && static_cast<int>(srcDesc.Height) == outH_ &&
+        srcDesc.ArraySize == 1 && srcSubIdx == 0) {
+        d3dCtx_->CopyResource(nv12OutPool_[outPoolSlot].Get(), srcNv12Tex);
         return true;
     }
 

@@ -103,7 +103,6 @@ private:
 
     bool ready_ = false;
     bool gpuVideoPipeReady_ = false;
-    bool useBt709_ = false;
     int outW_ = 0;
     int outH_ = 0;
 

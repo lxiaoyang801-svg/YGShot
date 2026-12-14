@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 
 namespace yg {
 
@@ -2637,6 +2638,15 @@ void ScreenRecorder::recordThreadMain() {
             }
             recordOk_.store(false);
             stopRequested_.store(true);
+            lk.unlock();
+            captureStop_.store(true);
+            if (captureThread_.joinable()) captureThread_.join();
+            writer.Reset();
+            camWriter.Reset();
+            signalStart(-1);
+            MFShutdown();
+            if (SUCCEEDED(coHr)) CoUninitialize();
+            return;
         }
     }
 
@@ -2831,12 +2841,36 @@ void ScreenRecorder::recordThreadMain() {
         }
     }
 
-    if (videoFramesWritten > 0 && SUCCEEDED(writer->Finalize())) {
-        recordOk_.store(true);
+    auto finalizeWithTimeout = [](ComPtr<IMFSinkWriter>& w, int timeoutMs) -> bool {
+        if (!w) return false;
+        auto prom = std::make_shared<std::promise<HRESULT>>();
+        auto fut = prom->get_future();
+        ComPtr<IMFSinkWriter> wCopy = w;
+        std::thread wt([wCopy, prom]() {
+            const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            prom->set_value(wCopy->Finalize());
+            if (SUCCEEDED(co)) CoUninitialize();
+        });
+        if (fut.wait_for(std::chrono::milliseconds(timeoutMs)) == std::future_status::ready) {
+            wt.join();
+            return SUCCEEDED(fut.get());
+        }
+        // 硬编 Finalize 超过宽限仍未返回：分离线程防止 UI 线程 stop() 永久假死
+        wt.detach();
+        return false;
+    };
+
+    if (videoFramesWritten > 0) {
+        if (finalizeWithTimeout(writer, 10000)) {
+            recordOk_.store(true);
+        } else {
+            std::lock_guard<std::mutex> elk(errMu_);
+            if (lastError_.empty()) lastError_ = L"recorder finalize failed or timed out";
+        }
     }
     writer.Reset();
     if (camWriter) {
-        if (camFramesWritten > 0 && SUCCEEDED(camWriter->Finalize())) {
+        if (camFramesWritten > 0 && finalizeWithTimeout(camWriter, 10000)) {
             camStreamOk_.store(true);
         }
         camWriter.Reset();

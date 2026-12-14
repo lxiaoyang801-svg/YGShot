@@ -275,8 +275,9 @@ FinalizeStatus Mp4SegmentWriter::finalize() {
         return SUCCEEDED(writer_->Finalize()) ? FinalizeStatus::Ok : FinalizeStatus::Failed;
     }
 
-    // 硬编 MFT 的 drain 可能永不返回。放到独立线程上跑，用 GetStatistics 监控：
-    // 只要还在产出就一直等；确实欠帧且 5 秒毫无进展 -> Stalled，调用方立即停止并提示。
+    // 硬编 MFT 的 drain 可能永不返回。放到独立线程上跑 Finalize()，主线程纯 wait_for 等待，
+    // 期间绝不跨线程并发调用 writer_->GetStatistics()（避免与硬编 MFT 内部锁竞争/死锁）。
+    // 超时未返回则 detach 线程并报 Stalled，调用方立即停止并提示。
     auto result = std::make_shared<std::promise<HRESULT>>();
     std::future<HRESULT> done = result->get_future();
     ComPtr<IMFSinkWriter> w = writer_;
@@ -286,34 +287,10 @@ FinalizeStatus Mp4SegmentWriter::finalize() {
         if (SUCCEEDED(co)) CoUninitialize();
     });
 
-    auto readProgress = [&](ULONGLONG& progress, bool& owesFrames) -> bool {
-        MF_SINK_WRITER_STATISTICS stats{};
-        stats.cb = sizeof(stats);
-        if (FAILED(writer_->GetStatistics(vs_, &stats))) return false;
-        progress = stats.qwNumSamplesEncoded + stats.qwNumSamplesProcessed + stats.qwByteCountProcessed;
-        owesFrames = stats.qwNumSamplesEncoded < stats.qwNumSamplesReceived;
-        return true;
-    };
-
-    ULONGLONG lastProgress = 0;
-    bool owesFrames = false;
-    bool watching = readProgress(lastProgress, owesFrames);
-    auto lastChange = std::chrono::steady_clock::now();
-    while (done.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
-        ULONGLONG progress = 0;
-        if (!watching || !readProgress(progress, owesFrames)) {
-            watching = false;
-            continue;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        if (progress != lastProgress || !owesFrames) {
-            lastProgress = progress;
-            lastChange = now;
-        } else if (now - lastChange >= std::chrono::milliseconds(kFinalizeStallMs)) {
-            // Finalize() 可能永远不返回：线程留给它自己结束，绝不 join 卡死导出流程。
-            worker.detach();
-            return FinalizeStatus::Stalled;
-        }
+    if (done.wait_for(std::chrono::milliseconds(kFinalizeStallMs)) != std::future_status::ready) {
+        // Finalize() 可能永远不返回：线程留给它自己结束，绝不 join 卡死导出流程。
+        worker.detach();
+        return FinalizeStatus::Stalled;
     }
     worker.join();
     return SUCCEEDED(done.get()) ? FinalizeStatus::Ok : FinalizeStatus::Failed;
