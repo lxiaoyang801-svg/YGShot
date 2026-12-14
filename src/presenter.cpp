@@ -6888,10 +6888,12 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
         if (pendingSelect_) {
+            const int selIdx = pendingSelectIdx_;
             pendingSelect_ = false;
+            pendingSelectIdx_ = -1;
             if (GetCapture() == hwnd) ReleaseCapture();
-            if (pendingSelectIdx_ >= 0 && pendingSelectIdx_ < static_cast<int>(items_.size())) {
-                selectedItem_ = pendingSelectIdx_;
+            if (selIdx >= 0 && selIdx < static_cast<int>(items_.size())) {
+                selectedItem_ = selIdx;
                 hoverItem_ = selectedItem_;
                 adoptSelectedTool(items_[selectedItem_].tool, tool_,
                                   lastShapeTool_, lastBrushTool_, lastMaskTool_);
@@ -6901,20 +6903,20 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 renderCanvas();
                 SendMessageW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
             }
-            pendingSelectIdx_ = -1;
             return 0;
         }
         if (movingItem_) {
+            const bool wasUndoPushed = itemDragUndoPushed_;
             movingItem_ = false;
+            itemDragUndoPushed_ = false;
             if (GetCapture() == hwnd) ReleaseCapture();
             // 若拖动的是马赛克/模糊/智能橡皮擦块，松手时按新位置刷新局部遮挡像素（放大镜直接走整屏缓存零闪烁实时渲染）
-            if (itemDragUndoPushed_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size())) {
+            if (wasUndoPushed && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size())) {
                 auto& it = items_[selectedItem_];
                 if (it.tool == Tool::Mosaic || it.tool == Tool::Blur || it.tool == Tool::SmartErase) {
                     buildMaskPatch(it);
                 }
             }
-            itemDragUndoPushed_ = false;
             dirty_ = true;
             renderCanvas();
             return 0;
