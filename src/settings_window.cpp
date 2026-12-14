@@ -255,6 +255,7 @@ struct PreviewPopup {
                 hwnd, D2D1::SizeU(static_cast<UINT32>(w), static_cast<UINT32>(h)));
             if (SUCCEEDED(gfx().d2d->CreateHwndRenderTarget(props, hprops, &rt))) {
                 rt->SetDpi(96.0f, 96.0f); // 严格 1:1 物理像素，防止高 DPI 二次缩放
+                rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
         } else {
             rt->Resize(D2D1::SizeU(static_cast<UINT32>(w), static_cast<UINT32>(h)));

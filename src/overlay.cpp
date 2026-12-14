@@ -444,6 +444,7 @@ bool OverlayWindow::ensureRenderTarget() {
 
         if (FAILED(gfx().d2d->CreateHwndRenderTarget(rtProps, hwndProps, &rt_))) return false;
         rt_->SetDpi(96.0f, 96.0f); // 1:1 物理像素坐标，根治多屏混合 DPI 偏移
+        rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         brushCache_.clear();       // 画刷绑在渲染目标上，新建目标后必须丢弃旧缓存
     }
 
