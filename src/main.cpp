@@ -21,6 +21,7 @@
 #include "mp4_segment_writer.h"
 #include "mp4_remux.h"
 #include "export_project.h"
+#include "gpu_compositor.h"
 #include <shlobj.h>
 #include <cstdio>
 #include <cstdlib>
@@ -743,6 +744,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
     }
     if (args.find(L"--clip-diff=") != std::wstring::npos) {
         return yg::runClipDiffCli(args);
+    }
+    if (args.find(L"--gpu-pipe-probe=") != std::wstring::npos) {
+        return yg::runGpuPipeProbeCli(args);
     }
     if (args.find(L"--segment-writer-test") != std::wstring::npos) {
         return yg::runSegmentWriterTestCli();

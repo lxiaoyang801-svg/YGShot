@@ -49,6 +49,7 @@ Mp4SegmentWriter::~Mp4SegmentWriter() {
 void Mp4SegmentWriter::release() {
     writer_.Reset();
     dxgiMgr_.Reset();
+    usingSharedDxgiMgr_ = false;
     vs_ = kNoStream;
     as_ = kNoStream;
     runtime_ = EncoderRuntime::Unknown;
@@ -127,20 +128,26 @@ bool Mp4SegmentWriter::open(EncoderTier tier, const SegmentConfig& cfg) {
         // 离线导出/续写必须关闭默认实时节流，否则 WriteSample 会被限速到实时节奏。
         attr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
         if (tier == EncoderTier::HardwareFast) {
-            // openscreen 做法：独立创建带 VIDEO_SUPPORT 的 D3D 设备 + DXGI 设备管理器，
-            // 交给硬编 MFT 走 DXGI 路径。任何一步失败都不设该属性，无缝降级到原软件路径。
-            ComPtr<ID3D11Device> dev;
-            const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-            const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
-            if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-                                           fls, ARRAYSIZE(fls), D3D11_SDK_VERSION,
-                                           dev.GetAddressOf(), nullptr, nullptr)) && dev) {
-                UINT resetToken = 0;
-                if (SUCCEEDED(MFCreateDXGIDeviceManager(&resetToken, dxgiMgr_.GetAddressOf())) && dxgiMgr_ &&
-                    SUCCEEDED(dxgiMgr_->ResetDevice(dev.Get(), resetToken))) {
-                    attr->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgiMgr_.Get());
-                } else {
-                    dxgiMgr_.Reset();
+            if (cfg.sharedDxgiMgr) {
+                dxgiMgr_ = cfg.sharedDxgiMgr;
+                attr->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgiMgr_.Get());
+                usingSharedDxgiMgr_ = true;
+            } else {
+                // openscreen 做法：独立创建带 VIDEO_SUPPORT 的 D3D 设备 + DXGI 设备管理器，
+                // 交给硬编 MFT 走 DXGI 路径。任何一步失败都不设该属性，无缝降级到原软件路径。
+                ComPtr<ID3D11Device> dev;
+                const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
+                if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                                               fls, ARRAYSIZE(fls), D3D11_SDK_VERSION,
+                                               dev.GetAddressOf(), nullptr, nullptr)) && dev) {
+                    UINT resetToken = 0;
+                    if (SUCCEEDED(MFCreateDXGIDeviceManager(&resetToken, dxgiMgr_.GetAddressOf())) && dxgiMgr_ &&
+                        SUCCEEDED(dxgiMgr_->ResetDevice(dev.Get(), resetToken))) {
+                        attr->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgiMgr_.Get());
+                    } else {
+                        dxgiMgr_.Reset();
+                    }
                 }
             }
         }
@@ -223,6 +230,85 @@ bool Mp4SegmentWriter::writeVideo(const uint8_t* nv12, size_t bytes, LONGLONG ts
     }
     if (FAILED(hr)) {
         // 瞬时拒收（MF_E_NOTACCEPTING 一类）：先 Flush 再短暂重试同一未消费的 sample。
+        writer_->Flush(vs_);
+        for (int i = 0; i < kWriteRetryCount && FAILED(hr); ++i) {
+            Sleep(2);
+            hr = writer_->WriteSample(vs_, smp.Get());
+        }
+    }
+    if (FAILED(hr)) {
+        lastWriteHr_ = hr;
+        failedFrame_ = frameIdx;
+        return false;
+    }
+    lastWriteHr_ = S_OK;
+    return true;
+}
+
+bool Mp4SegmentWriter::writeVideoTexture(ID3D11Texture2D* nv12Tex, LONGLONG ts, LONGLONG dur, int frameIdx) {
+    failedFrame_ = -1;
+    if (!writer_ || vs_ == kNoStream || !nv12Tex) return false;
+    if (injectHardFrame_ == frameIdx) {
+        failedFrame_ = frameIdx;
+        return false;
+    }
+
+    // 硬件编码 MFT 内部异步缓冲多帧（可能超过 3 帧），绝不能把仍在复用池中的纹理直接交给 WriteSample，
+    // 否则后续帧会覆写尚未编码完成的显存表面。这里在同设备显存内快速 CopyResource 到独立纹理，
+    // 生命周期完全由 IMFSample 持有并在编码完成后自动释放，零竞态且零 CPU 拷贝。
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    nv12Tex->GetDevice(dev.GetAddressOf());
+    if (!dev) {
+        failedFrame_ = frameIdx;
+        return false;
+    }
+    dev->GetImmediateContext(ctx.GetAddressOf());
+    if (!ctx) {
+        failedFrame_ = frameIdx;
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    nv12Tex->GetDesc(&td);
+    td.BindFlags = 0;
+    td.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> sampleTex;
+    HRESULT hr = dev->CreateTexture2D(&td, nullptr, sampleTex.GetAddressOf());
+    if (FAILED(hr) || !sampleTex) {
+        lastWriteHr_ = hr;
+        failedFrame_ = frameIdx;
+        return false;
+    }
+    ctx->CopyResource(sampleTex.Get(), nv12Tex);
+
+    ComPtr<IMFMediaBuffer> dxBuf;
+    hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), sampleTex.Get(), 0, FALSE, dxBuf.GetAddressOf());
+    if (FAILED(hr) || !dxBuf) {
+        lastWriteHr_ = hr;
+        failedFrame_ = frameIdx;
+        return false;
+    }
+    ComPtr<IMF2DBuffer> b2d;
+    if (SUCCEEDED(dxBuf.As(&b2d)) && b2d) {
+        DWORD clen = 0;
+        if (SUCCEEDED(b2d->GetContiguousLength(&clen))) dxBuf->SetCurrentLength(clen);
+    }
+
+    ComPtr<IMFSample> smp;
+    if (FAILED(MFCreateSample(smp.GetAddressOf())) || !smp) {
+        failedFrame_ = frameIdx;
+        return false;
+    }
+    smp->AddBuffer(dxBuf.Get());
+    smp->SetSampleTime(ts);
+    smp->SetSampleDuration(dur);
+
+    hr = writer_->WriteSample(vs_, smp.Get());
+    if (injectFrame_ == frameIdx) {
+        hr = E_FAIL;
+        injectFrame_ = -1;
+    }
+    if (FAILED(hr)) {
         writer_->Flush(vs_);
         for (int i = 0; i < kWriteRetryCount && FAILED(hr); ++i) {
             Sleep(2);

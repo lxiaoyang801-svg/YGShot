@@ -2,6 +2,7 @@
 #include "gpu_compositor.h"
 #include "wgc_capture.h"
 #include "gif_encoder.h"
+#include <d3d11.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -1178,6 +1179,55 @@ bool MfVideoFrameReader::openNv12(const std::wstring& path, bool preferHardware)
     return tryOpen(false);
 }
 
+bool MfVideoFrameReader::openGpuNv12(const std::wstring& path, IMFDXGIDeviceManager* dxgiMgr) {
+    close();
+    if (!dxgiMgr || path.empty()) return false;
+    ComPtr<IMFAttributes> attr;
+    MFCreateAttributes(attr.GetAddressOf(), 3);
+    if (!attr) return false;
+    attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    attr->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, dxgiMgr);
+    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), attr.Get(), reader_.GetAddressOf())) || !reader_) {
+        close();
+        return false;
+    }
+    reader_->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+    if (FAILED(reader_->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE))) {
+        close();
+        return false;
+    }
+    ComPtr<IMFMediaType> nativeMt;
+    if (SUCCEEDED(reader_->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, nativeMt.GetAddressOf())) && nativeMt) {
+        UINT32 nw = 0, nh = 0;
+        if (SUCCEEDED(MFGetAttributeSize(nativeMt.Get(), MF_MT_FRAME_SIZE, &nw, &nh)) && nw > 0 && nh > 0) {
+            visW_ = static_cast<int>(nw);
+            visH_ = static_cast<int>(nh);
+        }
+    }
+    ComPtr<IMFMediaType> mt;
+    MFCreateMediaType(mt.GetAddressOf());
+    mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+    if (FAILED(reader_->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, mt.Get()))) {
+        close();
+        return false;
+    }
+    refreshMediaType();
+    PROPVARIANT pv{};
+    PropVariantInit(&pv);
+    if (SUCCEEDED(reader_->GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &pv))) {
+        if (pv.vt == VT_UI8 && pv.uhVal.QuadPart > 0) durationMs_ = static_cast<int64_t>(pv.uhVal.QuadPart / 10000ULL);
+    }
+    PropVariantClear(&pv);
+    openedPath_ = path;
+    usingHardware_ = true;
+    lastDecodedMs_ = -1;
+    frameId_ = 0;
+    gpuFrameId_ = 0;
+    gpuNv12Mode_ = true;
+    return visW_ > 0 && visH_ > 0;
+}
+
 void MfVideoFrameReader::close() {
     reader_.Reset();
     openedPath_.clear();
@@ -1186,6 +1236,11 @@ void MfVideoFrameReader::close() {
     lastFrameNv12_.clear();
     lastFrameNv12_.shrink_to_fit();
     nv12FrameId_ = 0;
+    gpuNv12Mode_ = false;
+    lastGpuTex_.Reset();
+    lastGpuSample_.Reset();
+    lastGpuSubresource_ = 0;
+    gpuFrameId_ = 0;
     visW_ = visH_ = bufW_ = bufH_ = 0;
     stride_ = 0;
     fps_ = 0;
@@ -2079,6 +2134,100 @@ const uint8_t* MfVideoFrameReader::readFrameSequentialNv12(int64_t targetMs, uin
         return lastFrameNv12_.data();
     }
     return nullptr;
+}
+
+bool MfVideoFrameReader::readFrameSequentialGpuNv12(int64_t targetMs, GpuNv12Frame& out) {
+    out = {};
+    if (!reader_ || !gpuNv12Mode_ || visW_ <= 0 || visH_ <= 0) return false;
+    if (durationMs_ > 0) targetMs = std::clamp<int64_t>(targetMs, 0, std::max<int64_t>(0, durationMs_ - 1));
+    else targetMs = std::max<int64_t>(0, targetMs);
+
+    if (lastDecodedMs_ >= 0 && lastGpuTex_ && targetMs <= lastDecodedMs_ + 14) {
+        out.tex = lastGpuTex_.Get();
+        out.subresource = lastGpuSubresource_;
+        out.frameId = gpuFrameId_;
+        return true;
+    }
+    if ((lastDecodedMs_ < 0 && targetMs > 80) || (lastDecodedMs_ >= 0 && targetMs - lastDecodedMs_ > 650)) {
+        PROPVARIANT pos{};
+        pos.vt = VT_I8;
+        pos.hVal.QuadPart = targetMs * 10000LL;
+        reader_->SetCurrentPosition(GUID_NULL, pos);
+        lastDecodedMs_ = -1;
+    }
+
+    auto extractTex = [&](IMFSample* s, ComPtr<ID3D11Texture2D>& texOut, UINT& subOut) -> bool {
+        if (!s) return false;
+        ComPtr<IMFMediaBuffer> buf;
+        if (FAILED(s->GetBufferByIndex(0, buf.GetAddressOf())) || !buf) return false;
+        ComPtr<IMFDXGIBuffer> db;
+        if (FAILED(buf.As(&db)) || !db) return false;
+        if (FAILED(db->GetResource(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(texOut.ReleaseAndGetAddressOf()))) || !texOut) {
+            return false;
+        }
+        if (FAILED(db->GetSubresourceIndex(&subOut))) return false;
+        return true;
+    };
+
+    ComPtr<IMFSample> lastSkippedSample;
+    int64_t lastSkippedMs = -1;
+    for (int iter = 0; iter < 240; ++iter) {
+        DWORD streamIdx = 0, flags = 0;
+        LONGLONG ts = 0;
+        ComPtr<IMFSample> sample;
+        HRESULT hr = reader_->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+                                         0, &streamIdx, &flags, &ts, sample.GetAddressOf());
+        if (FAILED(hr)) return false;
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+            refreshMediaType();
+        }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+        if (!sample) continue;
+
+        const int64_t curMs = ts / 10000LL;
+        lastDecodedMs_ = curMs;
+        if (curMs + 14 < targetMs) {
+            lastSkippedSample = sample;
+            lastSkippedMs = curMs;
+            continue;
+        }
+        ComPtr<ID3D11Texture2D> tex;
+        UINT sub = 0;
+        if (!extractTex(sample.Get(), tex, sub)) return false;
+        lastGpuSample_ = sample;
+        lastGpuTex_ = tex;
+        lastGpuSubresource_ = sub;
+        ++frameId_;
+        gpuFrameId_ = frameId_;
+        out.tex = lastGpuTex_.Get();
+        out.subresource = lastGpuSubresource_;
+        out.frameId = gpuFrameId_;
+        return true;
+    }
+
+    if (!lastGpuTex_ && lastSkippedSample) {
+        ComPtr<ID3D11Texture2D> tex;
+        UINT sub = 0;
+        if (extractTex(lastSkippedSample.Get(), tex, sub)) {
+            lastGpuSample_ = lastSkippedSample;
+            lastGpuTex_ = tex;
+            lastGpuSubresource_ = sub;
+            lastDecodedMs_ = lastSkippedMs;
+            ++frameId_;
+            gpuFrameId_ = frameId_;
+            out.tex = lastGpuTex_.Get();
+            out.subresource = lastGpuSubresource_;
+            out.frameId = gpuFrameId_;
+            return true;
+        }
+    }
+    if (lastGpuTex_) {
+        out.tex = lastGpuTex_.Get();
+        out.subresource = lastGpuSubresource_;
+        out.frameId = gpuFrameId_;
+        return true;
+    }
+    return false;
 }
 
 void convertBgraTopDownToNv12(const uint8_t* bgra, int w, int h, uint8_t* nv12Out) {

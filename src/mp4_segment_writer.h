@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <string>
 
+struct ID3D11Texture2D;
+
 namespace yg {
 
 // 导出/录制共用的编码器档位（与 openscreen configureSinkWriterAttempt 的降级链同构）：
@@ -45,6 +47,8 @@ struct SegmentConfig {
     int audioRate = 48000;
     int audioCh = 2;
     UINT32 audioBytesPerSec = 24000;
+    // 可选：外部共享的 IMFDXGIDeviceManager（硬编档复用合成器同一 D3D11 设备以支持 DXGI 纹理零拷贝直喂）
+    IMFDXGIDeviceManager* sharedDxgiMgr = nullptr;
 };
 
 // 单个 MP4 段 writer：封装档位构造、事后硬编核验、WriteSample 失败重试/Flush、
@@ -56,10 +60,13 @@ public:
 
     bool open(EncoderTier tier, const SegmentConfig& cfg);
     EncoderRuntime runtimeEncoder() const { return runtime_; }
+    bool usingSharedDxgiManager() const { return usingSharedDxgiMgr_; }
 
     // 写一帧紧凑 NV12。失败时（重试与 Flush 之后）记下 frameIdx 并返回 false，
     // 调用方据此从该帧起续写新段，保证已成功帧一帧不重编码。
     bool writeVideo(const uint8_t* nv12, size_t bytes, LONGLONG ts, LONGLONG dur, int frameIdx);
+    // 零拷贝直喂 GPU 显存上的 NV12 ID3D11Texture2D（仅 usingSharedDxgiManager() 且硬编生效时使用）。
+    bool writeVideoTexture(ID3D11Texture2D* nv12Tex, LONGLONG ts, LONGLONG dur, int frameIdx);
     int failedFrame() const { return failedFrame_; }
     HRESULT lastWriteHr() const { return lastWriteHr_; }
 
@@ -82,6 +89,7 @@ private:
 
     ComPtr<IMFSinkWriter> writer_;
     ComPtr<IMFDXGIDeviceManager> dxgiMgr_;
+    bool usingSharedDxgiMgr_ = false;
     DWORD vs_ = static_cast<DWORD>(-1);
     DWORD as_ = static_cast<DWORD>(-1);
     EncoderTier tier_ = EncoderTier::HardwareFast;

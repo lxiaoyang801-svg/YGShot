@@ -1775,21 +1775,54 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
             !snap.showClickRipples && !snap.showKeyOsd &&
             snap.sourceWidth == outW && snap.sourceHeight == outH;
 
+        // gpuComp 声明在 reader / camReader 之前，确保析构时先释放共享 IMFDXGIDeviceManager 的解码器再释放 D3D 设备
+        GpuFrameCompositor gpuComp;
+        bool useGpuComp = false;
+        bool useGpuVideoPipe = false;
+        if (!asGif && !nv12Candidate) {
+            useGpuComp = gpuComp.init(outW, outH);
+        }
+
         MfVideoFrameReader reader;
         bool nv12Input = nv12Candidate && reader.openNv12(snap.sourceMp4Path, true);
         if (nv12Input && (reader.width() != outW || reader.height() != outH)) {
             nv12Input = false; // 原生尺寸与输出尺寸不一致（极少见）：整体回退 BGRA 路径
             reader.close();
         }
+        if (!reader.isOpen() && useGpuComp && gpuComp.isGpuVideoPipeReady()) {
+            if (reader.openGpuNv12(snap.sourceMp4Path, gpuComp.dxgiDeviceManager())) {
+                useGpuVideoPipe = true;
+            }
+        }
         if (!reader.isOpen()) {
             nv12Input = false;
+            useGpuVideoPipe = false;
             if (!reader.open(snap.sourceMp4Path, true)) {
                 payload->error = tr(StrId::EditorErrOpenSrc);
             }
         }
         if (payload->error.empty()) {
             MfVideoFrameReader camReader;
-            const bool hasCamOverlay = snap.camOverlay.enabled && !snap.camMp4Path.empty() && camReader.open(snap.camMp4Path, true);
+            bool hasCamOverlay = false;
+            if (snap.camOverlay.enabled && !snap.camMp4Path.empty()) {
+                if (useGpuVideoPipe) {
+                    if (camReader.openGpuNv12(snap.camMp4Path, gpuComp.dxgiDeviceManager())) {
+                        hasCamOverlay = true;
+                    } else {
+                        // 摄像头流不支持 GPU NV12 时整体平滑回退 BGRA 路径，保证双路一致
+                        useGpuVideoPipe = false;
+                        reader.close();
+                        if (!reader.open(snap.sourceMp4Path, true)) {
+                            payload->error = tr(StrId::EditorErrOpenSrc);
+                        } else {
+                            hasCamOverlay = camReader.open(snap.camMp4Path, true);
+                        }
+                    }
+                } else {
+                    hasCamOverlay = camReader.open(snap.camMp4Path, true);
+                }
+            }
+            if (payload->error.empty()) {
 
             const int srcW = reader.width();
             const int srcH = reader.height();
@@ -1840,8 +1873,9 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
             };
 
             // 导出管线：D3D11 + Direct2D GPU 离屏合成（支持源纹理帧 ID 去重，无可用硬件设备自动透明回退 CPU 渲染）
-            GpuFrameCompositor gpuComp;
-            const bool useGpuComp = !canAlwaysBypass && gpuComp.init(outW, outH);
+            if (!useGpuComp && !canAlwaysBypass) {
+                useGpuComp = gpuComp.init(outW, outH);
+            }
 
             struct ProducedFrameMeta {
                 const uint8_t* bgra = nullptr;
@@ -1975,6 +2009,8 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                     c.audioRate = kExportAudioRate;
                     c.audioCh = kExportAudioCh;
                     c.audioBytesPerSec = 24000;
+                    c.sharedDxgiMgr = (useGpuVideoPipe && tier == EncoderTier::HardwareFast)
+                        ? gpuComp.dxgiDeviceManager() : nullptr;
                     if (!segWriter.open(tier, c)) {
                         DeleteFileW(p.c_str());
                         return false;
@@ -2019,6 +2055,144 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                     };
                     auto runVideoRange = [&](int segStartFrame, const std::vector<PendingFrame>& inPending) -> RangeResult {
                         RangeResult res;
+
+                        int nextProduceFrame = segStartFrame + static_cast<int>(inPending.size());
+
+                        // 阶段 2 全 GPU 零拷贝闭环快路径：解码(GPU NV12) -> VP -> D2D -> VP(GPU NV12) -> DXGISurfaceBuffer 直喂硬编。
+                        // 无任何 8.3MB/3.1MB 显存回读与 CPU 拷贝；若驱动首帧拒收纹理则自动无缝降级回下方系统内存 NV12 流水线。
+                        const bool tryDirectGpuEnc =
+                            useGpuVideoPipe && inPending.empty() &&
+                            segWriter.runtimeEncoder() == EncoderRuntime::Hardware &&
+                            segWriter.usingSharedDxgiManager();
+                        if (tryDirectGpuEnc) {
+                            uint64_t lastSrcId = 0, lastCamId = 0;
+                            CameraViewRect lastCam{};
+                            bool lastValid = false;
+                            int lastPoolSlot = -1;
+                            int nextSlot = 0;
+                            bool fallbackToMemPipe = false;
+                            int fallbackFrame = segStartFrame;
+
+                            for (int f = segStartFrame; f < totalFrames && !exportCancel_.load(); ++f) {
+                                const int64_t outMs = (static_cast<int64_t>(f) * 1000LL) / outFps;
+                                int64_t srcMs = snap.trimStartMs;
+                                mapOutputMsToSourceMs(segs, outMs, srcMs);
+
+                                GpuNv12Frame gpuSrc{};
+                                GpuNv12Frame gpuCam{};
+                                bool gpuReadOk = reader.readFrameSequentialGpuNv12(srcMs, gpuSrc);
+                                if (gpuReadOk && hasCamOverlay) {
+                                    gpuReadOk = camReader.readFrameSequentialGpuNv12(srcMs, gpuCam);
+                                }
+                                if (!gpuReadOk || !gpuSrc.tex) {
+                                    useGpuVideoPipe = false;
+                                    reader.close();
+                                    if (!reader.open(snap.sourceMp4Path, true)) {
+                                        res.failFrame = f;
+                                        return res;
+                                    }
+                                    if (hasCamOverlay) {
+                                        camReader.close();
+                                        hasCamOverlay = camReader.open(snap.camMp4Path, true);
+                                    }
+                                    fallbackToMemPipe = true;
+                                    fallbackFrame = f;
+                                    break;
+                                }
+
+                                const CameraViewRect curCam = evaluateCameraAtSourceMs(snap, srcMs);
+                                const bool curDynOverlay = hasActiveDynamicOverlayAt(srcMs);
+                                bool prevZoomActive = false;
+                                bool hasMotionTrail = false;
+                                if (!snap.zooms.empty()) {
+                                    const CameraViewRect pCam = evaluateCameraAtSourceMs(snap, std::max<int64_t>(0, srcMs - 20));
+                                    if (!isSameCamView(curCam, pCam)) {
+                                        prevZoomActive = true;
+                                        hasMotionTrail = true;
+                                    } else if (pCam.scale > 1.001f) {
+                                        prevZoomActive = true;
+                                    }
+                                }
+
+                                int feedSlot = -1;
+                                if (lastValid && lastPoolSlot >= 0 &&
+                                    gpuSrc.frameId != 0 && gpuSrc.frameId == lastSrcId &&
+                                    (!hasCamOverlay || (gpuCam.frameId != 0 && gpuCam.frameId == lastCamId)) &&
+                                    !curDynOverlay && !hasMotionTrail &&
+                                    isSameCamView(curCam, lastCam)) {
+                                    // 静止同源帧直接复用显存纹理槽，零合成、零拷贝
+                                    feedSlot = lastPoolSlot;
+                                } else {
+                                    feedSlot = nextSlot;
+                                    nextSlot = (nextSlot + 1) % GpuFrameCompositor::kNv12PoolSize;
+                                    const bool isStaticFullFrame =
+                                        sameSizeFullCrop && !hasCamOverlay && !curDynOverlay &&
+                                        curCam.scale <= 1.001f &&
+                                        curCam.srcLeft <= 0.001f && curCam.srcTop <= 0.001f &&
+                                        curCam.srcRight >= 0.999f && curCam.srcBottom >= 0.999f &&
+                                        !prevZoomActive;
+                                    const int cw = hasCamOverlay ? camReader.width() : 0;
+                                    const int ch = hasCamOverlay ? camReader.height() : 0;
+                                    if (!gpuComp.composeGpuToNv12Texture(snap, gpuSrc.tex, gpuSrc.subresource, srcW, srcH, srcMs,
+                                                                         hasCamOverlay ? gpuCam.tex : nullptr, gpuCam.subresource, cw, ch,
+                                                                         isStaticFullFrame, feedSlot, gpuSrc.frameId, gpuCam.frameId)) {
+                                        useGpuVideoPipe = false;
+                                        reader.close();
+                                        if (!reader.open(snap.sourceMp4Path, true)) {
+                                            res.failFrame = f;
+                                            return res;
+                                        }
+                                        if (hasCamOverlay) {
+                                            camReader.close();
+                                            hasCamOverlay = camReader.open(snap.camMp4Path, true);
+                                        }
+                                        fallbackToMemPipe = true;
+                                        fallbackFrame = f;
+                                        break;
+                                    }
+                                    lastSrcId = gpuSrc.frameId;
+                                    lastCamId = gpuCam.frameId;
+                                    lastCam = curCam;
+                                    lastValid = (!curDynOverlay && !hasMotionTrail);
+                                    lastPoolSlot = feedSlot;
+                                }
+
+                                const LONGLONG ts = static_cast<LONGLONG>(f - segStartFrame) * fDur;
+                                if (!segWriter.writeVideoTexture(gpuComp.nv12PoolTexture(feedSlot), ts, fDur, f)) {
+                                    // 首帧拒收 DXGI 纹理（部分老旧驱动不支持）：读回当前帧并平滑切回阶段 1 系统内存喂帧，不触发切段
+                                    if (f == segStartFrame) {
+                                        std::vector<uint8_t> firstNv12(nv12Bytes);
+                                        if (gpuComp.readbackNv12Pool(feedSlot, firstNv12.data(), nv12Bytes) &&
+                                            writeFrame(firstNv12.data(), ts, f)) {
+                                            fallbackToMemPipe = true;
+                                            fallbackFrame = f + 1;
+                                            break;
+                                        }
+                                    }
+                                    // 运行期失败：将失败帧读回内存交由既有分段续写链切最稳软编，前段一帧不重编码
+                                    res.failFrame = segWriter.failedFrame() >= 0 ? segWriter.failedFrame() : f;
+                                    PendingFrame pf;
+                                    pf.frameIdx = f;
+                                    pf.nv12.resize(nv12Bytes);
+                                    if (gpuComp.readbackNv12Pool(feedSlot, pf.nv12.data(), nv12Bytes)) {
+                                        res.pending.push_back(std::move(pf));
+                                    }
+                                    return res;
+                                }
+                                int pct = ((f + 1) * videoMaxPct) / totalFrames;
+                                if (pct != exportPct_.load()) {
+                                    exportPct_.store(pct);
+                                    if (hwnd_) PostMessageW(hwnd_, WM_EDITOR_EXPORT_PROG, static_cast<WPARAM>(pct), 0);
+                                }
+                            }
+                            if (!fallbackToMemPipe) {
+                                if (!exportCancel_.load()) res.ok = true;
+                                return res;
+                            }
+                            // 降级续跑剩余帧（保持段内时间戳基准 segStartFrame 不变，从 fallbackFrame 起继续生产）
+                            nextProduceFrame = fallbackFrame;
+                        }
+
                         // 有界 3 帧预分配环形双线程解编流水线：
                         // 生产者（解码+GPU/直通+SSE2 NV12）与消费者（H.264 编码+写盘）并行重叠；
                         // 内存严格受限于 3 帧固定槽（1080p 仅 ~9MB / 4K ~36MB），杜绝低配机 OOM 与堆抖动。
@@ -2043,7 +2217,6 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                             pipeTail = (pipeTail + 1) % kPipeSlots;
                             ++pipeCount;
                         }
-                        const int nextProduceFrame = segStartFrame + static_cast<int>(inPending.size());
                         bool prodDone = false;
                         bool pipeError = false;
 
@@ -2122,7 +2295,39 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                             uint64_t peekSrcId = 0, peekCamId = 0;
                             const uint8_t* peekNv12 = nullptr;
                             const uint8_t* peekSrc = nullptr;
-                            if (useNv12Input) {
+                            GpuNv12Frame gpuSrc{};
+                            GpuNv12Frame gpuCam{};
+                            auto fallbackGpuPipeToBgra = [&]() -> bool {
+                                useGpuVideoPipe = false;
+                                reader.close();
+                                if (!reader.open(snap.sourceMp4Path, true)) return false;
+                                if (hasCamOverlay) {
+                                    camReader.close();
+                                    hasCamOverlay = camReader.open(snap.camMp4Path, true);
+                                }
+                                peekSrc = reader.readFrameSequential(srcMs, &peekSrcId);
+                                if (hasCamOverlay) (void)camReader.readFrameSequential(srcMs, &peekCamId);
+                                return true;
+                            };
+                            if (useGpuVideoPipe) {
+                                bool gpuReadOk = reader.readFrameSequentialGpuNv12(srcMs, gpuSrc);
+                                if (gpuReadOk) {
+                                    peekSrcId = gpuSrc.frameId;
+                                    if (hasCamOverlay) {
+                                        if (camReader.readFrameSequentialGpuNv12(srcMs, gpuCam)) {
+                                            peekCamId = gpuCam.frameId;
+                                        } else {
+                                            gpuReadOk = false;
+                                        }
+                                    }
+                                }
+                                if (!gpuReadOk) {
+                                    if (!fallbackGpuPipeToBgra()) {
+                                        pipeError = true;
+                                        break;
+                                    }
+                                }
+                            } else if (useNv12Input) {
                                 peekNv12 = reader.readFrameSequentialNv12(srcMs, &peekSrcId);
                                 if (!peekNv12) {
                                     // NV12 布局中途失效（如码流参数变化）：切回 BGRA 路径续跑，输出格式仍是 NV12，无接缝
@@ -2136,8 +2341,8 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                             } else {
                                 peekSrc = reader.readFrameSequential(srcMs, &peekSrcId);
                             }
-                            if (!peekSrc && !peekNv12) peekSrc = fallbackBlack.data();
-                            if (hasCamOverlay) {
+                            if (!useGpuVideoPipe && !peekSrc && !peekNv12) peekSrc = fallbackBlack.data();
+                            if (!useGpuVideoPipe && hasCamOverlay) {
                                 (void)camReader.readFrameSequential(srcMs, &peekCamId);
                             }
                             const CameraViewRect curCam = evaluateCameraAtSourceMs(snap, srcMs);
@@ -2164,7 +2369,48 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                             }
 
                             if (!reusedPrevNv12) {
-                                if (peekNv12) {
+                                if (useGpuVideoPipe && gpuSrc.tex) {
+                                    bool prevZoomActive = false;
+                                    bool hasMotionTrail = false;
+                                    if (!snap.zooms.empty()) {
+                                        const CameraViewRect prevCam = evaluateCameraAtSourceMs(snap, std::max<int64_t>(0, srcMs - 20));
+                                        if (!isSameCamView(curCam, prevCam)) {
+                                            prevZoomActive = true;
+                                            hasMotionTrail = true;
+                                        } else if (prevCam.scale > 1.001f) {
+                                            prevZoomActive = true;
+                                        }
+                                    }
+                                    const bool isStaticFullFrame =
+                                        sameSizeFullCrop && !hasCamOverlay && !curDynOverlay &&
+                                        curCam.scale <= 1.001f &&
+                                        curCam.srcLeft <= 0.001f && curCam.srcTop <= 0.001f &&
+                                        curCam.srcRight >= 0.999f && curCam.srcBottom >= 0.999f &&
+                                        !prevZoomActive;
+                                    const int cw = hasCamOverlay ? camReader.width() : 0;
+                                    const int ch = hasCamOverlay ? camReader.height() : 0;
+                                    if (gpuComp.composeGpuToNv12Texture(snap, gpuSrc.tex, gpuSrc.subresource, srcW, srcH, srcMs,
+                                                                        hasCamOverlay ? gpuCam.tex : nullptr, gpuCam.subresource, cw, ch,
+                                                                        isStaticFullFrame, 0, gpuSrc.frameId, gpuCam.frameId) &&
+                                        gpuComp.readbackNv12Pool(0, slots[targetSlot].nv12.data(), nv12Bytes)) {
+                                        lastNv12SrcId = gpuSrc.frameId;
+                                        lastNv12CamId = gpuCam.frameId;
+                                        lastNv12Cam = curCam;
+                                        lastNv12Valid = (!curDynOverlay && !hasMotionTrail);
+                                    } else {
+                                        // GPU 闭环中途失败：透明回退 BGRA 路径处理当前帧及后续帧
+                                        if (!fallbackGpuPipeToBgra()) {
+                                            pipeError = true;
+                                            break;
+                                        }
+                                        const ProducedFrameMeta fm = produceExportFrame(srcMs);
+                                        convertBgraTopDownToNv12(fm.bgra, outW, outH, slots[targetSlot].nv12.data());
+                                        lastNv12SrcId = fm.srcId;
+                                        lastNv12CamId = fm.camId;
+                                        lastNv12Cam = fm.cam;
+                                        lastNv12Valid = (!fm.hasDynamicOverlay && !fm.hasMotionTrail);
+                                    }
+                                } else if (peekNv12) {
                                     // NV12 直通：解码器原生输出直接进编码槽，零色彩转换
                                     std::memcpy(slots[targetSlot].nv12.data(), peekNv12, nv12Bytes);
                                     lastNv12SrcId = peekSrcId;
@@ -2485,7 +2731,11 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                     audioReader.close();
                 }
             }
+            }
+            camReader.close();
         }
+        reader.close();
+        gpuComp.release();
         MFShutdown();
     }
     if (SUCCEEDED(coHr)) CoUninitialize();

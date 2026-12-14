@@ -4,6 +4,8 @@
 struct IMFMediaType;
 struct IMFSample;
 struct IMFSourceReader;
+struct ID3D11Texture2D;
+struct IMFDXGIDeviceManager;
 
 namespace yg {
 
@@ -206,6 +208,12 @@ void renderProjectFrameBgra(const VideoEditProject& proj, const uint8_t* srcBgra
 bool copyMfRgb32SampleToBgra(IMFSample* sample, int visW, int visH, int bufH,
                              LONG defaultStride, std::vector<uint8_t>& outBgra);
 
+struct GpuNv12Frame {
+    ID3D11Texture2D* tex = nullptr;
+    UINT subresource = 0;
+    uint64_t frameId = 0;
+};
+
 // 统一 Media Foundation 视频帧读取器（供预览、胶片缩略图、导出、自测复用，强制处理 CURRENTMEDIATYPECHANGED）
 class MfVideoFrameReader {
 public:
@@ -216,7 +224,11 @@ public:
     // 直接以 H.264 解码器原生 NV12 输出打开（跳过 RGB32 色彩转换），仅供"无任何画面处理的整段导出"使用。
     // 打开失败或输出布局非常规时返回 false，调用方必须回退到 open(BGRA) 路径。
     bool openNv12(const std::wstring& path, bool preferHardware = true);
+    // 绑定共享 IMFDXGIDeviceManager，让硬解直接输出 GPU 显存上的 NV12 ID3D11Texture2D（零 CPU 色彩转换）。
+    // 不支持或失败时返回 false，调用方必须回退到 open(BGRA) 路径。
+    bool openGpuNv12(const std::wstring& path, IMFDXGIDeviceManager* dxgiMgr);
     bool nv12Mode() const { return nv12Mode_; }
+    bool gpuNv12Mode() const { return gpuNv12Mode_; }
     void close();
     bool isOpen() const { return reader_ != nullptr; }
 
@@ -234,6 +246,10 @@ public:
     // NV12 模式专用顺序读帧：返回紧凑 width*height*3/2 的内部缓冲指针（同样带 frameId 去重）。
     // 布局无法保证（负步长 / 奇异 pitch）时返回 nullptr，调用方据此整体回退。
     const uint8_t* readFrameSequentialNv12(int64_t targetMs, uint64_t* outFrameId = nullptr);
+
+    // GPU NV12 显存纹理顺序读帧：返回的 tex 在下次调用或 close() 前由内部 sample 持有有效。
+    // 若某帧驱动未返回 DXGI 表面则返回 false，调用方据此降级。
+    bool readFrameSequentialGpuNv12(int64_t targetMs, GpuNv12Frame& out);
 
 private:
     bool openInternal(const std::wstring& path, bool enableHw);
@@ -255,6 +271,11 @@ private:
     bool nv12Mode_ = false;
     std::vector<uint8_t> lastFrameNv12_;
     uint64_t nv12FrameId_ = 0;
+    bool gpuNv12Mode_ = false;
+    ComPtr<IMFSample> lastGpuSample_;
+    ComPtr<ID3D11Texture2D> lastGpuTex_;
+    UINT lastGpuSubresource_ = 0;
+    uint64_t gpuFrameId_ = 0;
 };
 
 // 自顶向下 32bpp BGRA -> 紧凑 NV12（BT.601 Studio Range Y[16..235] UV[16..240]，供 MF H.264 硬/软编零花屏直写）
