@@ -238,20 +238,26 @@ public:
             return false;
         }
 
-        ComPtr<IMFMediaType> mt;
-        MFCreateMediaType(mt.GetAddressOf());
-        mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-        mt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
-        mt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
-        mt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kExportAudioRate);
-        mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kExportAudioCh);
-        if (FAILED(reader_->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, mt.Get()))) {
-            mt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-            mt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-            if (FAILED(reader_->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, mt.Get()))) {
-                close();
-                return false;
+        auto trySetAudioMt = [&](const GUID& sub, UINT32 bits, bool forceRateCh) -> bool {
+            ComPtr<IMFMediaType> mt;
+            MFCreateMediaType(mt.GetAddressOf());
+            mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            mt->SetGUID(MF_MT_SUBTYPE, sub);
+            if (bits > 0) mt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, bits);
+            if (forceRateCh) {
+                mt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kExportAudioRate);
+                mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kExportAudioCh);
             }
+            return SUCCEEDED(reader_->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, mt.Get()));
+        };
+        // 优先请求 48kHz/2ch；若源片为 44.1kHz/单声道/5.1 导致协商失败，回退按源片原生采样率/声道解码，
+        // 再交由下方 refreshFormat() + 内置重采样器转 48kHz 立体声，杜绝非标准音轨静默无声。
+        if (!trySetAudioMt(MFAudioFormat_Float, 32, true) &&
+            !trySetAudioMt(MFAudioFormat_PCM, 16, true) &&
+            !trySetAudioMt(MFAudioFormat_Float, 32, false) &&
+            !trySetAudioMt(MFAudioFormat_PCM, 16, false)) {
+            close();
+            return false;
         }
         refreshFormat();
         return true;
@@ -2610,11 +2616,19 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                         return pumpAudioUpTo(sink, as, totalOutMs, true, true);
                     };
 
+                    auto appendHrSuffix = [](std::wstring msg, HRESULT hr) -> std::wstring {
+                        if (FAILED(hr)) {
+                            wchar_t buf[32]{};
+                            swprintf_s(buf, L" (0x%08lX)", static_cast<unsigned long>(hr));
+                            msg += buf;
+                        }
+                        return msg;
+                    };
                     if (!videoOk) {
                         if (exportCancel_.load()) payload->cancelled = true;
                         else if (stalled) payload->error = tr(StrId::EditorErrMp4Stalled);
-                        else if (finalizeFailed || openFailed) payload->error = tr(StrId::EditorErrMp4Finalize);
-                        else payload->error = tr(StrId::EditorErrMp4Write);
+                        else if (finalizeFailed || openFailed) payload->error = appendHrSuffix(tr(StrId::EditorErrMp4Finalize), segWriter.lastFinalizeHr());
+                        else payload->error = appendHrSuffix(tr(StrId::EditorErrMp4Write), segWriter.lastWriteHr());
                     } else {
                         bool audioOk = true;
                         if (segFiles.size() == 1 && willWriteAudio) {
@@ -2630,7 +2644,9 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                             anyFinalizeStalled = true;
                             payload->error = tr(StrId::EditorErrMp4Stalled);
                         } else if (fs != FinalizeStatus::Ok || !audioOk) {
-                            payload->error = tr(audioOk ? StrId::EditorErrMp4Finalize : StrId::EditorErrMp4Write);
+                            payload->error = appendHrSuffix(
+                                tr(audioOk ? StrId::EditorErrMp4Finalize : StrId::EditorErrMp4Write),
+                                audioOk ? segWriter.lastFinalizeHr() : segWriter.lastWriteHr());
                         } else {
                             exportPct_.store(99);
                             if (hwnd_) PostMessageW(hwnd_, WM_EDITOR_EXPORT_PROG, static_cast<WPARAM>(99), 0);
@@ -2659,7 +2675,10 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
                         }
                     }
                     payload->segments = static_cast<int>(segFiles.size());
-                    for (const auto& sp : segFiles) DeleteFileW(sp.c_str());
+                    // Stalled 时 detached Finalize 线程仍持有最后一段文件句柄，跳过删除避免竞争
+                    if (!anyFinalizeStalled) {
+                        for (const auto& sp : segFiles) DeleteFileW(sp.c_str());
+                    }
                     DeleteFileW(joinedPath.c_str());
                     audioReader.close();
                 }

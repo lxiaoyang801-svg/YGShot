@@ -20,13 +20,12 @@ namespace yg {
 namespace {
 
 constexpr DWORD kNoStream = static_cast<DWORD>(-1);
-constexpr int kWriteRetryCount = 2;
-// 几十分钟长视频收尾写 moov 索引表或慢核显排空 GOP 时需要更充裕的宽限，放宽至 10 秒防误杀。
-constexpr int kFinalizeStallMs = 10000;
-// 硬水位背压：最多允许 SinkWriter 内部积压 32 帧（1080p 约 96MB 上限）。
-// 编码器快时 pending 远小于 32（零等待不拖慢）；慢核显长片时严格锁死内存上限永不 OOM；
-// 若已编码帧数连续 10 秒纹丝不动则判定卡死返回失败，绝不无限死等。
-constexpr ULONGLONG kHardPendingLimit = 32;
+constexpr int kWriteRetryCount = 3;
+// 绝对总超时看门狗：给几十分钟长视频写 moov 索引表与慢核显留足 20 秒宽限，到点即 Stalled。
+constexpr int kFinalizeStallMs = 20000;
+// 按字节硬水位背压（96MB 上限）：1080p 约 30 帧、4K 约 7 帧、8K 保底 4 帧，彻底防止高分辨率长片撑爆内存；
+// 编码器快时零等待；连续 10 秒无编码进展则判定卡死返回失败触发降级。
+constexpr size_t kHardPendingMaxBytes = 96ULL * 1024ULL * 1024ULL;
 constexpr int kBackpressureStallMs = 10000;
 int gExportInjectFailFrame = -1;
 
@@ -56,6 +55,7 @@ void Mp4SegmentWriter::release() {
     runtime_ = EncoderRuntime::Unknown;
     cfgFps_ = 30;
     lastWriteHr_ = S_OK;
+    lastFinalizeHr_ = S_OK;
     failedFrame_ = -1;
     injectFrame_ = -1;
     injectHardFrame_ = -1;
@@ -215,14 +215,16 @@ bool Mp4SegmentWriter::writeVideo(const uint8_t* nv12, size_t bytes, LONGLONG ts
         return false;
     }
 
-    // 硬水位防 OOM 背压：未编码积压 >= 32 帧时等待编码器消化，保证 60 分钟长片与慢核显内存恒定不涨；
-    // 编码器快时一次检查即过（零等待）；连续 10 秒无编码进展则判定卡死返回失败触发降级。
+    // 按字节硬水位防 OOM 背压：96MB / 单帧字节（1080p 约 30 帧、4K 约 7 帧、8K 保底 4 帧），
+    // 保证任意分辨率与片长内存恒定不涨；编码器快时一次检查即过（零等待）；连续 10 秒无进展判卡死。
     {
+        const ULONGLONG hardPendingLimit = std::clamp<ULONGLONG>(
+            bytes > 0 ? static_cast<ULONGLONG>(kHardPendingMaxBytes / bytes) : 32ULL, 4ULL, 32ULL);
         MF_SINK_WRITER_STATISTICS st{};
         st.cb = sizeof(st);
         if (SUCCEEDED(writer_->GetStatistics(vs_, &st)) &&
             st.qwNumSamplesReceived > st.qwNumSamplesEncoded &&
-            st.qwNumSamplesReceived - st.qwNumSamplesEncoded >= kHardPendingLimit) {
+            st.qwNumSamplesReceived - st.qwNumSamplesEncoded >= hardPendingLimit) {
             ULONGLONG lastEncoded = st.qwNumSamplesEncoded;
             auto lastProgress = std::chrono::steady_clock::now();
             for (;;) {
@@ -232,7 +234,7 @@ bool Mp4SegmentWriter::writeVideo(const uint8_t* nv12, size_t bytes, LONGLONG ts
                 st.cb = sizeof(st);
                 if (FAILED(writer_->GetStatistics(vs_, &st))) break;
                 if (st.qwNumSamplesReceived <= st.qwNumSamplesEncoded ||
-                    st.qwNumSamplesReceived - st.qwNumSamplesEncoded < kHardPendingLimit) {
+                    st.qwNumSamplesReceived - st.qwNumSamplesEncoded < hardPendingLimit) {
                     break;
                 }
                 const auto now = std::chrono::steady_clock::now();
@@ -268,10 +270,11 @@ bool Mp4SegmentWriter::writeVideo(const uint8_t* nv12, size_t bytes, LONGLONG ts
         injectFrame_ = -1;
     }
     if (FAILED(hr)) {
-        // 瞬时拒收（MF_E_NOTACCEPTING 一类）：先 Flush 再短暂重试同一未消费的 sample。
-        writer_->Flush(vs_);
+        // 瞬时拒收（MF_E_NOTACCEPTING 一类）：纯退避重试，绝不调 Flush(vs_) 避免丢弃队列中尚未编码的帧
+        constexpr DWORD kBackoffMs[kWriteRetryCount] = { 5, 15, 30 };
         for (int i = 0; i < kWriteRetryCount && FAILED(hr); ++i) {
-            Sleep(2);
+            if (cancel && cancel->load()) break;
+            Sleep(kBackoffMs[i]);
             hr = writer_->WriteSample(vs_, smp.Get());
         }
     }
@@ -301,11 +304,13 @@ FinalizeStatus Mp4SegmentWriter::finalize() {
 
     if (done.wait_for(std::chrono::milliseconds(kFinalizeStallMs)) != std::future_status::ready) {
         // Finalize() 可能永远不返回：线程留给它自己结束，绝不 join 卡死导出流程。
+        lastFinalizeHr_ = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
         worker.detach();
         return FinalizeStatus::Stalled;
     }
     worker.join();
-    return SUCCEEDED(done.get()) ? FinalizeStatus::Ok : FinalizeStatus::Failed;
+    lastFinalizeHr_ = done.get();
+    return SUCCEEDED(lastFinalizeHr_) ? FinalizeStatus::Ok : FinalizeStatus::Failed;
 }
 
 // CLI 自测：三档各自真实编码 12 帧、注入一次写失败验证重试链、正常 Finalize，最后清理全部临时文件。

@@ -64,6 +64,7 @@ public:
                     const std::atomic<bool>* cancel = nullptr);
     int failedFrame() const { return failedFrame_; }
     HRESULT lastWriteHr() const { return lastWriteHr_; }
+    HRESULT lastFinalizeHr() const { return lastFinalizeHr_; }
 
     FinalizeStatus finalize();
     void release();
@@ -90,6 +91,7 @@ private:
     EncoderRuntime runtime_ = EncoderRuntime::Unknown;
     int cfgFps_ = 30;
     HRESULT lastWriteHr_ = S_OK;
+    HRESULT lastFinalizeHr_ = S_OK;
     int failedFrame_ = -1;
     int injectFrame_ = -1;
     int injectHardFrame_ = -1;
