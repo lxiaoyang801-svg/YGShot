@@ -375,17 +375,20 @@ bool copyImageToClipboard(HWND owner, const ImageBuffer& img) {
         return false;
     }
     EmptyClipboard();
-    if (!SetClipboardData(CF_DIB, hDib)) {
+    bool dibOk = (SetClipboardData(CF_DIB, hDib) != nullptr);
+    if (!dibOk) {
         GlobalFree(hDib);
     }
+    bool pngOk = false;
     if (hPng) {
         UINT pngFmt = RegisterClipboardFormatW(L"PNG");
-        if (!pngFmt || !SetClipboardData(pngFmt, hPng)) {
+        pngOk = (pngFmt != 0 && SetClipboardData(pngFmt, hPng) != nullptr);
+        if (!pngOk) {
             GlobalFree(hPng);
         }
     }
     CloseClipboard();
-    return true;
+    return dibOk || pngOk;
 }
 
 bool copyTextToClipboard(HWND owner, const std::wstring& text) {
