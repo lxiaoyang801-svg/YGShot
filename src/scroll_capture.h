@@ -249,7 +249,8 @@ private:
     float regCompare(RegOffsetFit& a, RegOffsetFit& b, const RegView& ref, const RegView& raw,
                      const RegView& inc, float threshold) const;
     RegResult regRegister(const RegView& ref, const RegView& raw, const RegView& inc,
-                          const std::vector<int>& features, int limit, float threshold);
+                          const std::vector<int>& features, int limit, float threshold,
+                          std::vector<int>* outTested = nullptr);
     // 像素级 ±2 精修（对照 estimator.rs refine_motion_offset）
     int refineMotionOffset(const uint8_t* reference, const uint8_t* incoming, int strongest,
                            int maximumShift, const std::vector<Observation>& obs,
@@ -370,6 +371,8 @@ private:
     struct StitchView {
         int w = 0, fh = 0, rows = 0, pos = 0;
         bool first = true, lost = false, syncLost = false, full = false;
+        uint64_t seq = 0;
+        int wheelDelta = 0;
     };
     bool startStitcher();
     void stopStitcher();
@@ -379,8 +382,8 @@ private:
     void stitchLoop();
     void refreshViewLocked();
     StitchView viewState() const;
-    uint64_t doneStamp() const;
     bool stitchBehind() const;
+    bool frameQueueFull() const;
 
     HINSTANCE hInst_ = nullptr;
     HWND ownerMsgHwnd_ = nullptr;
@@ -436,21 +439,24 @@ private:
     ScrollStitcher stitcher_;
 
     // 拼接线程（stitchAsync_ 为 false 时退回 UI 线程同步拼接）
-    // 有界环形采帧队列（最多 6 帧）：手动快滚时保留中间踏脚石帧供工作线程顺序消化，
-    // 静止帧入队前去重不占槽，满队时保队头+最新帧、淘汰中间帧，内存严格有界。
+    // 有界采帧队列（按 48MB 字节预算夹取 [2, 6] 帧）：吸收短时抖动、保留中间踏脚石帧，
+    // 静止帧去重不占槽，满队时背压停抓（既保帧间连续性又避免过载空耗拷贝带宽）。
     struct QueuedFrame {
         std::vector<uint8_t> pixels;
         bool refreshTail = false;
+        bool scrolling = false;
         int wheelDelta = 0;
         uint64_t seq = 0;
     };
     static constexpr size_t kMaxFrameQueue = 6;
+    static constexpr size_t kMaxQueueBytes = 48ull << 20;
     std::thread stitchThread_;
     mutable std::mutex stitchMx_;
     std::condition_variable stitchCv_;
     std::deque<QueuedFrame> frameQueue_;
     std::vector<std::vector<uint8_t>> freeFrames_;
     size_t frameBytes_ = 0;
+    size_t maxQueueDepth_ = kMaxFrameQueue;
     bool stitchBusy_ = false;
     bool stitchPaused_ = false;
     bool stitchStop_ = false;
@@ -467,8 +473,6 @@ private:
     bool seenSyncLost_ = false;
     bool seenFull_ = false;
     bool seenFirst_ = true;
-    int wheelOfFrame_ = 0;               // 投递该帧时累计的滚轮增量，用于到位移标定配对
-    int wheelOfDone_ = 0;                // 已完成帧对应的滚轮增量
     double lastStitchMs_ = 0.0;          // 工作线程实测的单帧拼接/缩略图耗时
     double lastThumbMs_ = 0.0;
 
