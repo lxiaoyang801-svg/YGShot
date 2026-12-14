@@ -510,6 +510,8 @@ bool concatSegmentFiles(const ConcatSegmentOptions& opt) {
     bool failed = false;
     for (size_t i = 0; i < srcs.size() && !cancelled(); ++i) {
         auto& s = srcs[i];
+        bool hasFirstTs = false;
+        LONGLONG firstTs = 0;
         for (;;) {
             DWORD flags = 0, got = 0;
             LONGLONG ts = 0;
@@ -522,16 +524,21 @@ bool concatSegmentFiles(const ConcatSegmentOptions& opt) {
             }
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
             if (!sample || got != s.videoStream) continue; // 音频样本跳过：由 writeAudio 一次性连续写
+            if (!hasFirstTs) {
+                firstTs = ts;
+                hasFirstTs = true;
+            }
             LONGLONG dur = 0;
             if (FAILED(sample->GetSampleDuration(&dur)) || dur <= 0) dur = s.frameDurNs;
-            const LONGLONG outTs = outBaseNs + ts;
+            const LONGLONG relTs = std::max<LONGLONG>(0, ts - firstTs);
+            const LONGLONG outTs = outBaseNs + relTs;
             sample->SetSampleTime(outTs);
             if (FAILED(writer->WriteSample(vO, sample.Get()))) {
                 failed = true;
                 break;
             }
             ++videoWritten;
-            lastEndNs = outTs + dur;
+            lastEndNs = std::max(lastEndNs, outTs + dur);
         }
         if (failed) break;
         outBaseNs = lastEndNs; // 下一段紧接上一段最后一个样本的结束时刻

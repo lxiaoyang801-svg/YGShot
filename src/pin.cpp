@@ -1200,7 +1200,9 @@ private:
 
         switch (cmd) {
         case IDM_PIN_COPY:
-            copyImageToClipboard(hwnd_, img_);
+            if (!copyImageToClipboard(hwnd_, img_) && onNotify_) {
+                onNotify_(kAppName, L"复制到剪贴板失败，可能被其他程序占用");
+            }
             break;
         case IDM_PIN_SAVE: {
             std::wstring p;

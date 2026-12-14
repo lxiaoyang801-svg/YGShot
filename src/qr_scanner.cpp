@@ -129,13 +129,14 @@ void presentQrScanResult(HWND owner, const QrScanResult& res,
         if (i > 0) joined += L"\r\n";
         joined += res.payloads[i];
     }
-    copyTextToClipboard(owner, joined);
+    const bool copied = copyTextToClipboard(owner, joined);
 
     if (res.payloads.size() == 1 && isHttpUrl(res.payloads[0])) {
         const std::wstring& url = res.payloads[0];
         std::wstring msg(url.size() + 256, L'\0');
         int n = swprintf_s(msg.data(), msg.size(), tr(StrId::QrLinkPromptFmt), url.c_str());
         if (n > 0) msg.resize(static_cast<size_t>(n));
+        if (!copied) msg += L"\r\n（剪贴板被占用，未能自动复制）";
         if (MessageBoxW(owner, msg.c_str(), tr(StrId::QrTitle), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES) {
             ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
@@ -143,6 +144,7 @@ void presentQrScanResult(HWND owner, const QrScanResult& res,
         std::wstring msg(joined.size() + 256, L'\0');
         int n = swprintf_s(msg.data(), msg.size(), tr(StrId::QrTextPromptFmt), joined.c_str());
         if (n > 0) msg.resize(static_cast<size_t>(n));
+        if (!copied) msg += L"\r\n（剪贴板被占用，未能自动复制）";
         MessageBoxW(owner, msg.c_str(), tr(StrId::QrTitle), MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
     }
 }

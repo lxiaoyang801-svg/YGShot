@@ -3427,15 +3427,19 @@ void ScrollCaptureSession::handleButton(int idx) {
     }
 
     // BtOk：复制到剪贴板 + 写入历史记录
-    copyImageToClipboard(ownerMsgHwnd_, img);
+    const bool copied = copyImageToClipboard(ownerMsgHwnd_, img);
     auto histFn = cb_.onRecordHistory;
     auto notifyFn = cb_.onNotify;
     cancel();
     if (histFn) histFn(img, L"长截图");
     if (notifyFn) {
-        wchar_t msg[96]{};
-        swprintf_s(msg, tr(StrId::ScrollCopiedFmt), img.width, img.height);
-        notifyFn(kAppName, msg);
+        if (copied) {
+            wchar_t msg[96]{};
+            swprintf_s(msg, tr(StrId::ScrollCopiedFmt), img.width, img.height);
+            notifyFn(kAppName, msg);
+        } else {
+            notifyFn(kAppName, L"复制到剪贴板失败，可能被其他程序占用");
+        }
     }
 }
 

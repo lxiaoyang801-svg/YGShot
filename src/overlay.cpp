@@ -4613,12 +4613,14 @@ void OverlayWindow::finishCopyAndClose() {
     commitWmTextEdit(true);
     if (hasSelection_ && rectW(selRect_) > 0 && rectH(selRect_) > 0) {
         ImageBuffer out = composeActiveOutput();
-        copyImageToClipboard(ownerMsgHwnd_, out);
+        const bool copied = copyImageToClipboard(ownerMsgHwnd_, out);
         auto histFn = cb_.onRecordHistory;
+        auto notifyFn = cb_.onNotify;
         std::wstring ocrTxt = lastOcrText_;
         std::wstring trTxt = lastTransText_;
         close();
         if (histFn) histFn(out, L"截图", ocrTxt, trTxt);
+        if (!copied && notifyFn) notifyFn(kAppName, L"复制到剪贴板失败，可能被其他程序占用");
         return;
     }
     close();
