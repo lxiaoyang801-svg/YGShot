@@ -825,9 +825,22 @@ void OcrOverlayLayer::ensureBlockLayout(Block& blk, float scaleX, float scaleY) 
 }
 
 void OcrOverlayLayer::layoutBar(const D2D1_RECT_F& targetRect, float dpi) {
+    if (!active_ || !gfx().init()) {
+        barBtns_.clear();
+        barRect_ = {};
+        barCacheValid_ = false;
+        return;
+    }
+    if (barCacheValid_ &&
+        barCacheTarget_.left == targetRect.left && barCacheTarget_.top == targetRect.top &&
+        barCacheTarget_.right == targetRect.right && barCacheTarget_.bottom == targetRect.bottom &&
+        barCacheDpi_ == dpi && barCacheTransMode_ == isTranslateMode_ &&
+        barCacheShowTrans_ == showTranslation_ && barCacheBlurFill_ == blurFill_) {
+        return;
+    }
     barBtns_.clear();
     barRect_ = {};
-    if (!active_ || !gfx().init()) return;
+    barCacheValid_ = false;
 
     ComPtr<IDWriteTextFormat> fmt;
     if (FAILED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
@@ -835,6 +848,12 @@ void OcrOverlayLayer::layoutBar(const D2D1_RECT_F& targetRect, float dpi) {
                                               11.5f * dpi, L"zh-CN", &fmt))) {
         return;
     }
+    barCacheTarget_ = targetRect;
+    barCacheDpi_ = dpi;
+    barCacheTransMode_ = isTranslateMode_;
+    barCacheShowTrans_ = showTranslation_;
+    barCacheBlurFill_ = blurFill_;
+    barCacheValid_ = true;
 
     const float padX = 6.0f * dpi;
     const float btnH = 22.0f * dpi;
@@ -1025,23 +1044,25 @@ void OcrOverlayLayer::render(ID2D1RenderTarget* rt, const D2D1_RECT_F& targetRec
         rt->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &txtBr);
         rt->CreateSolidColorBrush(D2D1::ColorF(0xFCA5A5, 1.0f), &closeBr);
 
-        rt->FillRoundedRectangle(D2D1::RoundedRect(barRect_, 7.0f * dpi, 7.0f * dpi), barBg.Get());
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(barRect_, 7.0f * dpi, 7.0f * dpi), barBd.Get(), 1.0f * dpi);
+        if (barBg && barBd && btnBg && btnHov && txtBr && closeBr) {
+            rt->FillRoundedRectangle(D2D1::RoundedRect(barRect_, 7.0f * dpi, 7.0f * dpi), barBg.Get());
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(barRect_, 7.0f * dpi, 7.0f * dpi), barBd.Get(), 1.0f * dpi);
 
-        ComPtr<IDWriteTextFormat> fmt;
-        if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                     11.5f * dpi, L"zh-CN", &fmt))) {
-            fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            for (size_t i = 0; i < barBtns_.size(); ++i) {
-                const auto& b = barBtns_[i];
-                bool hov = (hoverBarBtn_ == static_cast<int>(i));
-                rt->FillRoundedRectangle(D2D1::RoundedRect(b.rc, 4.0f * dpi, 4.0f * dpi),
-                                         hov ? btnHov.Get() : btnBg.Get());
-                rt->DrawTextW(b.label.c_str(), static_cast<UINT32>(b.label.size()), fmt.Get(),
-                              b.rc, (b.id == BarBtnId::Close && !hov) ? closeBr.Get() : txtBr.Get());
+            ComPtr<IDWriteTextFormat> fmt;
+            if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                                         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                         11.5f * dpi, L"zh-CN", &fmt))) {
+                fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                for (size_t i = 0; i < barBtns_.size(); ++i) {
+                    const auto& b = barBtns_[i];
+                    bool hov = (hoverBarBtn_ == static_cast<int>(i));
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(b.rc, 4.0f * dpi, 4.0f * dpi),
+                                             hov ? btnHov.Get() : btnBg.Get());
+                    rt->DrawTextW(b.label.c_str(), static_cast<UINT32>(b.label.size()), fmt.Get(),
+                                  b.rc, (b.id == BarBtnId::Close && !hov) ? closeBr.Get() : txtBr.Get());
+                }
             }
         }
     }

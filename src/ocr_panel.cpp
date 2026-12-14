@@ -105,6 +105,7 @@ void applyTableTabStops(PanelState* st) {
     int ncol = 0;
 
     HDC dc = GetDC(st->edit);
+    if (!dc) return;
     HGDIOBJ old = SelectObject(dc, st->font);
     TEXTMETRICW tm{};
     SIZE letters{};
@@ -412,8 +413,11 @@ LRESULT CALLBACK panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
 
     case WM_PAINT:
-        if (st) paintPanel(st, hwnd);
-        return 0;
+        if (st) {
+            paintPanel(st, hwnd);
+            return 0;
+        }
+        break;
 
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC:

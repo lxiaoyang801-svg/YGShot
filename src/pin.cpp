@@ -114,7 +114,7 @@ bool uploadImageTiles(ID2D1RenderTarget* rt, const ImageBuffer& img, std::vector
     }
     const ImageBuffer& srcImg = *srcPtr;
     UINT32 gpuMax = rt->GetMaximumBitmapSize();
-    int tileMax = static_cast<int>(std::clamp<UINT32>(gpuMax, 1024u, 4096u));
+    int tileMax = static_cast<int>(std::max<UINT32>(64u, std::min<UINT32>(gpuMax, 4096u)));
     D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
                           useAlpha ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
@@ -308,6 +308,12 @@ private:
         rt_->CreateSolidColorBrush(D2D1::ColorF(0xCBD5E1, 1.0f), &txtBr);
         rt_->CreateSolidColorBrush(closeHover_ ? D2D1::ColorF(0xEF4444, 0.9f) : D2D1::ColorF(0x1E293B, 1.0f), &clsBgBr);
         rt_->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &clsFgBr);
+        if (!bdBr || !txtBr || !clsBgBr || !clsFgBr) {
+            rt_->EndDraw();
+            rt_.Reset();
+            tiles_.clear();
+            return;
+        }
 
         ComPtr<IDWriteTextFormat> fmt;
         if (SUCCEEDED(gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -561,15 +567,19 @@ public:
         LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
         if (enable) {
             ex |= WS_EX_TRANSPARENT;
+            alphaBeforeClickThrough_ = alpha_;
             if (alpha_ > 170) {
                 alpha_ = 165;
             }
             if (onNotify_) onNotify_(kAppName, tr(StrId::PinClickThroughHint));
         } else {
             ex &= ~WS_EX_TRANSPARENT;
-            if (alpha_ < 220) {
+            if (alphaBeforeClickThrough_ > 0 && alpha_ == 165) {
+                alpha_ = alphaBeforeClickThrough_;
+            } else if (alpha_ < 220 && alphaBeforeClickThrough_ == 0) {
                 alpha_ = 255;
             }
+            alphaBeforeClickThrough_ = 0;
         }
         SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
         applyWindowAlpha();
@@ -965,6 +975,7 @@ private:
         HRESULT endHr = activeRt->EndDraw();
         if (endHr == D2DERR_RECREATE_TARGET) {
             discardRenderTarget();
+            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
             return;
         }
         if (layeredPerPixel_) {
@@ -1870,6 +1881,7 @@ private:
     float panStartViewY_ = 0.0f;
 
     BYTE alpha_ = 255;
+    BYTE alphaBeforeClickThrough_ = 0;
     bool thumbnail_ = false;
     bool clickThrough_ = false;
     bool focused_ = false;
@@ -1901,7 +1913,12 @@ bool PinManager::createPin(HINSTANCE hInst, const ImageBuffer& img, POINT screen
     if (img.empty()) return false;
     auto pin = std::make_unique<PinWindow>(this, hInst, img, std::move(onNotify));
     if (!pin->create(screenPos)) return false;
-    hidden_ = false;
+    if (hidden_) {
+        hidden_ = false;
+        for (auto& p : pins_) {
+            p->setVisible(true);
+        }
+    }
     pins_.push_back(std::move(pin));
     return true;
 }

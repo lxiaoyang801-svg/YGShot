@@ -120,6 +120,12 @@ private:
     std::vector<BarBtn> barBtns_;
     int hoverBarBtn_ = -1;
     int downBarBtn_ = -1;
+    bool barCacheValid_ = false;
+    D2D1_RECT_F barCacheTarget_{};
+    float barCacheDpi_ = 0.0f;
+    bool barCacheTransMode_ = false;
+    bool barCacheShowTrans_ = false;
+    bool barCacheBlurFill_ = false;
 };
 
 } // namespace yg

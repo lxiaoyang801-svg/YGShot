@@ -139,6 +139,8 @@ std::wstring extractArgValue(const std::wstring& cmd, const wchar_t* prefix) {
     return (end == std::wstring::npos) ? cmd.substr(pos) : cmd.substr(pos, end - pos);
 }
 
+constexpr uint64_t kMaxOcrPixels = 40000000ull; // OCR 管线单次识别上限（4000 万像素，客户端与服务端共用）
+
 bool loadImageFileToBuffer(const std::wstring& path, ImageBuffer& out) {
     if (!gfx().init()) return false;
     ComPtr<IWICBitmapDecoder> dec;
@@ -220,7 +222,7 @@ int runOcrWorkerMain(const std::wstring& cmdLine) {
                 int32_t w = 0, h = 0;
                 float dpi = 1.0f;
                 if (readExact(hPipe, &w, 4, ev) && readExact(hPipe, &h, 4, ev) && readExact(hPipe, &dpi, 4, ev) &&
-                    w > 0 && h > 0 && static_cast<uint64_t>(w) * h <= 40000000ull) {
+                    w > 0 && h > 0 && static_cast<uint64_t>(w) * h <= kMaxOcrPixels) {
                     const size_t nbytes = static_cast<size_t>(w) * h * 4;
                     std::vector<uint8_t> pixels(nbytes);
                     if (readExact(hPipe, pixels.data(), nbytes, ev)) {
@@ -365,6 +367,10 @@ OcrResult OcrClient::recognize(const ImageBuffer& img, float dpiScale) {
         res.error = L"待识别图像为空";
         return res;
     }
+    if (static_cast<uint64_t>(img.width) * static_cast<uint64_t>(img.height) > kMaxOcrPixels) {
+        res.error = L"图像像素超过 OCR 上限（4000 万像素），请缩小选区后重试";
+        return res;
+    }
 
     std::wstring err;
     if (!ensureWorkerRunning(err)) {
@@ -385,12 +391,6 @@ OcrResult OcrClient::recognize(const ImageBuffer& img, float dpiScale) {
     }
     if (hPipe == INVALID_HANDLE_VALUE) {
         res.error = L"连接 OCR 后台进程失败";
-        return res;
-    }
-
-    if (static_cast<uint64_t>(img.width) * static_cast<uint64_t>(img.height) > 40000000ull) {
-        CloseHandle(hPipe);
-        res.error = L"图像像素超过 OCR 上限（4000 万像素），请缩小选区后重试";
         return res;
     }
 
