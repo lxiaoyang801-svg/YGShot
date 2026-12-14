@@ -167,6 +167,7 @@ private:
     bool ensureSurface();
     bool initGpuSurface();
     void releaseSurface();
+    void discardUiRt();
     ID2D1RenderTarget* activeCanvasRt() const;
     void setCanvasHiddenForCapture(bool hidden);
     void applyClickThroughStyle();

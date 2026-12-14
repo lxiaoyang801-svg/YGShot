@@ -3907,8 +3907,8 @@ void OverlayWindow::handleButtonClick(ActionId id) {
         activeTool_ = ToolType::None;
         break;
     }
-    case ActionId::Undo:            doc_.undo(); selectedItem_ = -1; break;
-    case ActionId::Redo:            doc_.redo(); selectedItem_ = -1; break;
+    case ActionId::Undo:            doc_.undo(); selectedItem_ = -1; wheelUndoItem_ = -2; break;
+    case ActionId::Redo:            doc_.redo(); selectedItem_ = -1; wheelUndoItem_ = -2; break;
     case ActionId::Ocr:             triggerOcr(); return;
     case ActionId::Translate:       triggerTranslate(); return;
     case ActionId::QrScan:          triggerQrScan(); return;
@@ -6524,7 +6524,9 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
     case WM_CAPTURECHANGED:
         if (reinterpret_cast<HWND>(lp) != hwnd_) {
-            if (dragMode_ != DragMode::None || hasDraft_ || origPreviewDragging_ || ocrOverlayDragging_) {
+            if (dragMode_ != DragMode::None || hasDraft_ || origPreviewDragging_ || ocrOverlayDragging_ ||
+                draggingSlider_ != ActiveSlider::None || textSelecting_ || textMovingBox_ || textResizingBox_ ||
+                movingAllRegions_ || lineAnchorIdx_ >= 0 || lineSegIdx_ >= 0 || pendingSelectIdx_ >= 0) {
                 dragMode_ = DragMode::None;
                 hasDraft_ = false;
                 shiftLineActive_ = false;
@@ -6533,9 +6535,20 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 angleDragHandle_ = -1;
                 distDragHandle_ = -1;
                 cornerDragIdx_ = -1;
+                cornerDragShift_ = false;
                 triAnchorIdx_ = -1;
                 triSegIdx_ = -1;
                 triSegPendingAdd_ = false;
+                lineAnchorIdx_ = -1;
+                lineSegIdx_ = -1;
+                lineSegPendingAdd_ = false;
+                pendingSelectIdx_ = -1;
+                movingAllRegions_ = false;
+                draggingSlider_ = ActiveSlider::None;
+                sliderUndoPushed_ = false;
+                textSelecting_ = false;
+                textMovingBox_ = false;
+                textResizingBox_ = false;
                 origPreviewDragging_ = false;
                 ocrOverlayDragging_ = false;
                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -6808,7 +6821,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         if (hasSelection_ && !addingRegion_) {
             if (wp == VK_RETURN) { finishCopyAndClose(); return 0; }
-            if (ctrl && wp == 'Z') { doc_.undo(); selectedItem_ = -1; InvalidateRect(hwnd_, nullptr, FALSE); return 0; }
+            if (ctrl && wp == 'Z') { doc_.undo(); selectedItem_ = -1; wheelUndoItem_ = -2; InvalidateRect(hwnd_, nullptr, FALSE); return 0; }
             if (wp == VK_DELETE || wp == VK_BACK) {
                 if (selectedItem_ >= 0) {
                     doc_.removeAt(selectedItem_);

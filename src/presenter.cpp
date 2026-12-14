@@ -972,6 +972,12 @@ ComPtr<IDWriteTextFormat> PresenterSession::textFormatFor(const wchar_t* family,
     return fmt;
 }
 
+void PresenterSession::discardUiRt() {
+    uiRt_.Reset();
+    barBrushCache_.clear();
+    barBrushOwner_ = nullptr;
+}
+
 void PresenterSession::releaseSurface() {
     // 严格先释放依赖 RenderTarget 的画刷和位图，再释放 RenderTarget 与 GPU 设备
     desktopSnapBrush_.Reset();
@@ -1950,6 +1956,7 @@ void PresenterSession::beginTextEdit(POINT localPt, int editIdx) {
     textDraggingBox_ = false;
     textResizingBox_ = false;
     textBlinkBase_ = GetTickCount64();
+    lastBlinkPhase_ = 0;
 
     if (editIdx >= 0 && editIdx < static_cast<int>(items_.size()) && items_[editIdx].tool == Tool::Text) {
         const auto& it = items_[editIdx];
@@ -2055,6 +2062,7 @@ void PresenterSession::beginDistEdit(int itemIdx, bool inBar) {
     distEditCaret_ = distEditBuf_.size();
     distEditSelecting_ = false;
     distBlinkBase_ = GetTickCount64();
+    lastDistBlinkPhase_ = 0;
     registerPassHotkey(false);
     layoutSubBar();
     if (canvasHwnd_) {
@@ -2370,6 +2378,7 @@ void PresenterSession::beginWmTextEdit() {
     wmEditAnchor_ = 0;
     wmEditCaret_ = wmEditBuf_.size();
     wmBlinkBase_ = GetTickCount64();
+    lastWmBlinkPhase_ = 0;
     registerPassHotkey(false);
     if (canvasHwnd_) {
         SetForegroundWindow(canvasHwnd_);
@@ -3904,7 +3913,11 @@ void PresenterSession::renderCanvas() {
                     if (outlineBarHwnd_) SetWindowLongPtrW(outlineBarHwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(canvasHwnd_));
                     ensureSurface();
                     if (!desktopSnap_.empty()) ensureDesktopSnap();
-                    dirty_ = true;
+                    renderCanvas(); // 立即用软件管线画出首帧，跳过末尾 dirty_ = false
+                    return;
+                } else {
+                    stop();
+                    return;
                 }
             }
         }
@@ -4099,7 +4112,7 @@ void PresenterSession::drawBar(HDC dc) {
                     1.6f * dpi_, 1.6f * dpi_), on ? dotActBr.Get() : dotBr.Get());
             }
         }
-        if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { uiRt_.Reset(); }
+        if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { discardUiRt(); }
     }
 
     BitBlt(dc, 0, 0, barW_, barH_, mem, 0, 0, SRCCOPY);
@@ -4409,7 +4422,7 @@ void PresenterSession::drawSubBar(HDC dc) {
                 uiRt_->DrawTextW(vbuf, static_cast<UINT32>(wcslen(vbuf)), lblFmt.Get(), vr, dotBr.Get());
             }
         }
-        if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { uiRt_.Reset(); }
+        if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { discardUiRt(); }
     }
 
     BitBlt(dc, 0, 0, subBarW_, subBarH_, mem, 0, 0, SRCCOPY);
@@ -4566,7 +4579,7 @@ void PresenterSession::drawOutlineBar(HDC dc) {
                     }
                 }
             }
-            if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { uiRt_.Reset(); }
+            if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { discardUiRt(); }
             BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
             return;
         }
@@ -4631,7 +4644,7 @@ void PresenterSession::drawOutlineBar(HDC dc) {
                     }
                 }
             }
-            if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { uiRt_.Reset(); }
+            if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { discardUiRt(); }
             BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
             return;
         }
@@ -4699,7 +4712,7 @@ void PresenterSession::drawOutlineBar(HDC dc) {
                     uiRt_->DrawTextW(cl, static_cast<UINT32>(wcslen(cl)), clrFmt.Get(), br, clrFg.Get());
                 }
             }
-            if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { uiRt_.Reset(); }
+            if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { discardUiRt(); }
             BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
             return;
         }
@@ -4785,7 +4798,7 @@ void PresenterSession::drawOutlineBar(HDC dc) {
                 uiRt_->DrawTextW(vbuf, static_cast<UINT32>(wcslen(vbuf)), lblFmt.Get(), vr, dotBr.Get());
             }
         }
-        if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { uiRt_.Reset(); }
+        if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { discardUiRt(); }
     }
 
     BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
@@ -4929,6 +4942,7 @@ void PresenterSession::onMainButtonClick(int idx) {
             redoStack_.push_back(items_);
             items_ = std::move(undoStack_.back());
             undoStack_.pop_back();
+            wheelUndoItem_ = -2;
             layoutSubBar();
             dirty_ = true;
         }
@@ -4938,6 +4952,7 @@ void PresenterSession::onMainButtonClick(int idx) {
             undoStack_.push_back(items_);
             items_ = std::move(redoStack_.back());
             redoStack_.pop_back();
+            wheelUndoItem_ = -2;
             layoutSubBar();
             dirty_ = true;
         }
@@ -6798,7 +6813,6 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             pendingSelectIdx_ = -1;
             movingItem_ = drawing_ = shiftLineActive_ = itemDragUndoPushed_ = false;
             dirty_ = true;
-            renderCanvas();
         }
         return 0;
 
@@ -7448,15 +7462,24 @@ LRESULT PresenterSession::handleBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         return 0;
     }
 
+    case WM_CAPTURECHANGED:
+        if (reinterpret_cast<HWND>(lp) != hwnd) {
+            draggingBar_ = false;
+            barDragCandidate_ = false;
+            downMain_ = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+
     case WM_LBUTTONUP: {
-        if (GetCapture() == hwnd) ReleaseCapture();
         const bool wasDragging = draggingBar_;
+        const int was = downMain_;
         draggingBar_ = false;
         barDragCandidate_ = false;
+        downMain_ = -1;
+        if (GetCapture() == hwnd) ReleaseCapture();
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int hit = hitMainButton(pt);
-        int was = downMain_;
-        downMain_ = -1;
         InvalidateRect(hwnd, nullptr, FALSE);
         if (!wasDragging && hit >= 0 && hit == was) onMainButtonClick(hit);
         return 0;
@@ -7550,11 +7573,16 @@ LRESULT PresenterSession::handleSubBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         return 0;
 
     case WM_LBUTTONUP: {
+        const bool wasDragging = draggingSlider_;
+        const bool wasUndoPushed = sliderUndoPushed_;
+        const int was = downSub_;
+        draggingSlider_ = false;
+        sliderUndoPushed_ = false;
+        downSub_ = -1;
         if (GetCapture() == hwnd) ReleaseCapture();
-        if (draggingSlider_) {
-            draggingSlider_ = false;
+        if (wasDragging) {
             // 若拖动调节了已选中马赛克/模糊/智能橡皮擦块的强度/笔刷大小，松手时立即重新渲染
-            if (sliderUndoPushed_ && !textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size())) {
+            if (wasUndoPushed && !textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size())) {
                 auto& it = items_[selectedItem_];
                 if (it.tool == Tool::Mosaic || it.tool == Tool::Blur || it.tool == Tool::SmartErase) {
                     buildMaskPatch(it);
@@ -7562,14 +7590,11 @@ LRESULT PresenterSession::handleSubBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     renderCanvas();
                 }
             }
-            sliderUndoPushed_ = false;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int hit = hitSubButton(pt);
-        int was = downSub_;
-        downSub_ = -1;
         InvalidateRect(hwnd, nullptr, FALSE);
         if (hit >= 0 && hit == was && hit < static_cast<int>(subBtns_.size())) {
             onSubButtonClick(subBtns_[hit].id);
@@ -7684,20 +7709,32 @@ LRESULT PresenterSession::handleOutlineBarMsg(HWND hwnd, UINT msg, WPARAM wp, LP
         return 0;
     }
 
-    case WM_LBUTTONUP: {
-        if (GetCapture() == hwnd) ReleaseCapture();
-        if (draggingOutlineSlider_ || draggingWmAngle_ || draggingWmOpacity_) {
+    case WM_CAPTURECHANGED:
+        if (reinterpret_cast<HWND>(lp) != hwnd) {
             draggingOutlineSlider_ = false;
             draggingWmAngle_ = false;
             draggingWmOpacity_ = false;
             sliderUndoPushed_ = false;
+            downOutline_ = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+
+    case WM_LBUTTONUP: {
+        const bool wasDragging = (draggingOutlineSlider_ || draggingWmAngle_ || draggingWmOpacity_);
+        const int was = downOutline_;
+        draggingOutlineSlider_ = false;
+        draggingWmAngle_ = false;
+        draggingWmOpacity_ = false;
+        sliderUndoPushed_ = false;
+        downOutline_ = -1;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (wasDragging) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int hit = hitOutlineButton(pt);
-        int was = downOutline_;
-        downOutline_ = -1;
         InvalidateRect(hwnd, nullptr, FALSE);
         if (hit >= 0 && hit == was && hit < static_cast<int>(outlineBtns_.size())) {
             onSubButtonClick(outlineBtns_[hit].id);
