@@ -1566,8 +1566,32 @@ int64_t ScreenRecorder::elapsed100ns() const {
     return (ticks / f) * 10000000LL + ((ticks % f) * 10000000LL) / f;
 }
 
+void ScreenRecorder::resetStartCancel() {
+    startCancelled_.store(false);
+}
+
+void ScreenRecorder::cancelStart() {
+    startCancelled_.store(true);
+    stopRequested_.store(true);
+    captureStop_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(startMu_);
+    }
+    startCv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(capReadyMu_);
+    }
+    capReadyCv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(capMu_);
+    }
+    capCv_.notify_all();
+}
+
 bool ScreenRecorder::start(const RecordConfig& cfg) {
+    if (startCancelled_.load()) return false;
     abort();
+    if (startCancelled_.load()) return false;
 
     int rw = rectW(cfg.captureRect);
     int rh = rectH(cfg.captureRect);
@@ -1648,19 +1672,23 @@ bool ScreenRecorder::start(const RecordConfig& cfg) {
     micAudioThread_ = std::thread(&ScreenRecorder::audioCaptureLoop, this, false, cfg_.micDeviceId);
     videoThread_ = std::thread(&ScreenRecorder::recordThreadMain, this);
 
-    // 等待握手：现在等的是「编码器 + 采集器 + 全部缓冲」完整就绪，比原来只等编码器更久，
-    // 所以超时放宽到 9 秒（纯兜底）。这一步跑在后台线程，UI 侧完全不被阻塞。
+    // 等待握手：等「编码器 + 采集器 + 全部缓冲」完整就绪；超时 7 秒（严格大于内部采集 5 秒超时），
+    // 且支持 cancelStart() 随时即时唤醒中断，绝不无谓死等。
     int st = 0;
     {
         std::unique_lock<std::mutex> lk(startMu_);
-        startCv_.wait_for(lk, std::chrono::milliseconds(9000), [&]() { return startState_ != 0; });
+        startCv_.wait_for(lk, std::chrono::milliseconds(7000), [&]() {
+            return startState_ != 0 || startCancelled_.load() || stopRequested_.load();
+        });
         st = startState_;
     }
-    if (st != 1) {
+    if (st != 1 || startCancelled_.load()) {
         std::wstring err;
         {
             std::lock_guard<std::mutex> lk(errMu_);
-            if (lastError_.empty()) lastError_ = L"编码器初始化超时或失败";
+            if (lastError_.empty()) {
+                lastError_ = startCancelled_.load() ? L"" : L"编码器初始化超时或失败";
+            }
             err = lastError_;
         }
         abort();
@@ -1703,7 +1731,20 @@ RecordedSessionResult ScreenRecorder::stop() {
     }
     finalDurationMs_.store(elapsedMs());
     stopRequested_.store(true);
+    captureStop_.store(true);
     recording_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(startMu_);
+    }
+    startCv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(capReadyMu_);
+    }
+    capReadyCv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(capMu_);
+    }
+    capCv_.notify_all();
 
     detachInputHooks();
     if (gActiveRecorder == this) gActiveRecorder = nullptr;
@@ -2653,9 +2694,11 @@ void ScreenRecorder::recordThreadMain() {
     captureThread_ = std::thread(&ScreenRecorder::captureThreadMain, this);
     {
         std::unique_lock<std::mutex> lk(capReadyMu_);
-        // 采集线程可能在就绪前就退出（内存不足 / DXGI 初始化异常）。绝不允许无限等待：
-        // 否则用户只看到「录制中」却永远没有画面，还得手动点停止才知道失败。
-        if (!capReadyCv_.wait_for(lk, std::chrono::seconds(10), [this] { return capReady_ || capFailed_; }) || !capReady_) {
+        // 采集线程可能在就绪前就退出或被用户取消：超时 5 秒（严格小于 start() 的 7 秒总超时），
+        // 且响应 stopRequested_ / startCancelled_ 即时唤醒。
+        if (!capReadyCv_.wait_for(lk, std::chrono::seconds(5), [this] {
+                return capReady_ || capFailed_ || stopRequested_.load() || startCancelled_.load();
+            }) || !capReady_ || stopRequested_.load() || startCancelled_.load()) {
             {
                 std::lock_guard<std::mutex> elk(errMu_);
                 if (lastError_.empty()) lastError_ = L"capture did not start";

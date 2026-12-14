@@ -168,6 +168,9 @@ public:
     ScreenRecorder& operator=(const ScreenRecorder&) = delete;
 
     bool start(const RecordConfig& cfg);
+    void resetStartCancel();
+    void cancelStart();
+    bool isStartCancelled() const { return startCancelled_.load(); }
     void setPaused(bool paused);
     bool isPaused() const { return paused_.load(); }
     bool isRecording() const { return recording_.load(); }
@@ -323,6 +326,7 @@ private:
     std::condition_variable capReadyCv_;
     bool capReady_ = false;
     bool capFailed_ = false;
+    std::atomic<bool> startCancelled_{ false };
 };
 
 } // namespace yg

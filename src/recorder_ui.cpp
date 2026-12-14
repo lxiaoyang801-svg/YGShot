@@ -819,7 +819,11 @@ bool RecorderSession::open(HINSTANCE hInst, HWND ownerMsgHwnd, const AppSettings
 
 void RecorderSession::toggleStartStop() {
     if (!open_) return;
-    if (starting_.load()) return; // 后台启动中：忽略重复触发
+    if (starting_.load()) {
+        // 启动中再次点击/按热键：立刻取消正在进行的启动（由 onStartFinished 收口清 starting_）
+        recorder_.cancelStart();
+        return;
+    }
     if (selectHwnd_) { close(); return; }
     if (recorder_.isRecording()) stopRecordingAndFinish();
     else startRecording();
@@ -834,6 +838,7 @@ void RecorderSession::close(bool preserveIfRecording) {
     // 安全前提：两个窗口只是 HWND，启动线程只拿它的拷贝做 PostMessage（窗已销毁时投递无效返回）；
     // this 与 recorder_ 都还活着，线程不会踩到失效对象。
     if (startThread_.joinable() && starting_.load()) {
+        recorder_.cancelStart(); // 立即唤醒后台启动与采集等待，避免 join() 长时间阻塞 UI 线程
         removePreRecEscHook();
         tooltip_.destroy();
         toast_.close();
@@ -1516,6 +1521,7 @@ void RecorderSession::startRecording() {
     // 工具条立即切到「正在启动…」并保持 100% 顺滑响应（还能点 ✕ 放弃）。
     starting_.store(true);
     startResult_.store(0);
+    recorder_.resetStartCancel();
     recClickTick_ = GetTickCount64(); // 计时锚点＝点击瞬间：启动期间秒表照样在走
     lastBarSec_ = -1;
     lastBlinkPhase_ = -1;
@@ -1533,7 +1539,7 @@ void RecorderSession::startRecording() {
 }
 
 void RecorderSession::onStartFinished(bool ok) {
-    starting_.store(false);
+    if (!starting_.exchange(false)) return; // 原子防重入：WM_REC_START_DONE 与定时器兜底严格只执行一次
     if (!open_ || !barHwnd_) return;
     if (ok) {
         lastBarSec_ = -1;
@@ -1548,8 +1554,10 @@ void RecorderSession::onStartFinished(bool ok) {
         recorder_.detachInputHooks();
         cameraWin_.setExcludeFromCapture(false);
         if (barHwnd_) SetWindowDisplayAffinity(barHwnd_, 0x00000000u); // 没录起来：恢复可截屏
-        std::wstring err = recorder_.lastError();
-        showBarToast(err.empty() ? tr(StrId::RecStartFail) : err);
+        if (!recorder_.isStartCancelled()) {
+            std::wstring err = recorder_.lastError();
+            showBarToast(err.empty() ? tr(StrId::RecStartFail) : err);
+        }
     }
     InvalidateRect(barHwnd_, nullptr, FALSE);
 }
@@ -2077,6 +2085,12 @@ LRESULT RecorderSession::handleBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             if (needPaint) InvalidateRect(hwnd, nullptr, FALSE);
         } else if (wp == kTimerRecUi && starting_.load()) {
+            // 防丢消息兜底：若后台启动线程已完成但 WM_REC_START_DONE 延迟/丢失，定时器自动收口
+            const int sr = startResult_.load();
+            if (sr != 0) {
+                onStartFinished(sr == 1);
+                return 0;
+            }
             // 启动中：红点 0.5 秒呼吸 + 秒表照走（计时锚点是点击那一刻），
             // 工具条照常响应，绝不阻塞、绝不假死。
             const int64_t phase = static_cast<int64_t>(GetTickCount64() / 500);
@@ -2155,8 +2169,8 @@ LRESULT RecorderSession::handleBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         int hit = hitBarButton(pt);
         int was = downBtn_;
         downBtn_ = -1;
-        // 后台启动编码中：除拖拽/关闭外一律忽略点击，避免重复触发与状态打架（✕ 仍可放弃启动）
-        if (starting_.load() && hit >= 0 && hit != TbDrag && hit != TbClose) return 0;
+        // 后台启动编码中：允许拖拽、关闭与再次点录制按钮取消启动，其余按钮忽略
+        if (starting_.load() && hit >= 0 && hit != TbDrag && hit != TbClose && hit != TbRecStop) return 0;
         if (hit >= 0 && hit == was) {
             if (hit == TbRecStop) {
                 toggleStartStop();
