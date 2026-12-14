@@ -4944,7 +4944,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return 0;
     }
 
-    case WM_MOUSEWHEEL:
+    case WM_MOUSEWHEEL: {
         if (!hasSelection_ && dragMode_ == DragMode::None && hoverChain_.size() > 1) {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
             if (delta != 0) {
@@ -4959,9 +4959,18 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
+        auto pushWheelUndoOnce = [&](int itemIdx) {
+            const ULONGLONG nowMs = GetTickCount64();
+            if (itemIdx != wheelUndoItem_ || nowMs - wheelUndoAtMs_ > 400) {
+                doc_.pushUndoSnapshot();
+            }
+            wheelUndoItem_ = itemIdx;
+            wheelUndoAtMs_ = nowMs;
+        };
         if (hasSelection_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(doc_.items().size()) &&
             doc_.items()[selectedItem_].type == ToolType::Text) {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            pushWheelUndoOnce(selectedItem_);
             auto& a = doc_.itemsMut()[selectedItem_];
             a.fontSize = wheelScaleStep(a.fontSize, delta, 2.0f, 12.0f, 120.0f);
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -4972,7 +4981,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             // 水印工具：滚轮调字号（与二级栏字号滑块同一份默认值；选中其它图元时不抢滚轮）
             if (activeTool_ == ToolType::Watermark && selectedItem_ < 0) {
                 activeWmFontSize_ = wheelScaleStep(activeWmFontSize_, delta, 2.0f, kMinFontSize, kMaxFontSize);
-                doc_.pushUndoSnapshot();
+                pushWheelUndoOnce(-100);
                 if (ensureWatermarkItem(false) >= 0) syncWatermarkToDoc();
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
@@ -4983,6 +4992,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 // 遮挡强度与大小已拆成两个字段：马赛克/模糊只改强度（块/半径），笔刷直径与几何不动；
                 // 智能橡皮擦没有强度参数，滚轮不反应；其余工具仍改 strokeWidth（线宽/画笔粗细）
                 if (a.type == ToolType::Mosaic || a.type == ToolType::Blur) {
+                    pushWheelUndoOnce(selectedItem_);
                     a.maskStrength = wheelScaleStep(a.maskStrength, delta, 1.0f, kMinStrokeW, kMaxMaskStrength);
                     InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
@@ -4993,12 +5003,14 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     a.type == ToolType::Highlighter || a.type == ToolType::Angle ||
                     a.type == ToolType::Distance || a.type == ToolType::Triangle ||
                     a.type == ToolType::Rect || a.type == ToolType::Ellipse) {
+                    pushWheelUndoOnce(selectedItem_);
                     a.strokeWidth = wheelScaleStep(a.strokeWidth, delta, 1.0f, kMinStrokeW, kMaxStrokeW);
                     InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
                 }
                 if (a.type == ToolType::Magnifier) {
                     // 3.C：放大镜滚轮维持只改内部放大倍率，尺寸交给右下角圆点
+                    pushWheelUndoOnce(selectedItem_);
                     const float z = std::clamp(
                         std::round((a.zoom + (delta > 0 ? 0.2f : -0.2f)) * 10.0f) * 0.1f,
                         kMinZoom, kMaxZoom);
@@ -5031,6 +5043,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
         }
         break;
+    }
 
     case WM_IME_STARTCOMPOSITION:
         if (wmEditing_) {
@@ -6508,6 +6521,27 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         return 0;
     }
+
+    case WM_CAPTURECHANGED:
+        if (reinterpret_cast<HWND>(lp) != hwnd_) {
+            if (dragMode_ != DragMode::None || hasDraft_ || origPreviewDragging_ || ocrOverlayDragging_) {
+                dragMode_ = DragMode::None;
+                hasDraft_ = false;
+                shiftLineActive_ = false;
+                shiftAnchorIdx_ = 0;
+                resizeHandle_ = -1;
+                angleDragHandle_ = -1;
+                distDragHandle_ = -1;
+                cornerDragIdx_ = -1;
+                triAnchorIdx_ = -1;
+                triSegIdx_ = -1;
+                triSegPendingAdd_ = false;
+                origPreviewDragging_ = false;
+                ocrOverlayDragging_ = false;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        }
+        return 0;
 
     case WM_LBUTTONDBLCLK: {
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };

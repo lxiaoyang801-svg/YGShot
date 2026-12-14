@@ -1098,7 +1098,7 @@ void PresenterSession::setPassHotkeySuspended(bool suspend) {
 }
 
 void PresenterSession::pushUndo() {
-    if (undoStack_.size() >= 40) undoStack_.erase(undoStack_.begin());
+    if (undoStack_.size() >= 60) undoStack_.erase(undoStack_.begin());
     undoStack_.push_back(items_);
     redoStack_.clear();
 }
@@ -2919,8 +2919,15 @@ void PresenterSession::applySubSliderFromX(int x) {
             auto& it = items_[selectedItem_];
             if (it.tool == Tool::Mosaic || it.tool == Tool::Blur) {
                 it.maskStrength = sw;
-                ensureDesktopSnap();
-                buildMaskPatch(it);
+                const ULONGLONG nowMs = GetTickCount64();
+                if (nowMs - lastDragRenderMs_ >= 12) {
+                    lastDragRenderMs_ = nowMs;
+                    ensureDesktopSnap();
+                    buildMaskPatch(it);
+                } else {
+                    if (subBarHwnd_) InvalidateRect(subBarHwnd_, nullptr, FALSE);
+                    return;
+                }
             } else {
                 it.width = sw;
             }
@@ -3143,19 +3150,24 @@ void PresenterSession::renderCanvas() {
             return;
         }
 
-        float alpha = (it.tool == Tool::Highlighter) ? 0.36f : 0.96f;
-        ComPtr<ID2D1SolidColorBrush> br;
-        if (FAILED(rt->CreateSolidColorBrush(colorFromRGB(it.colorRgb, alpha), &br))) return;
+        const float alpha = (it.tool == Tool::Highlighter) ? 0.36f : 0.96f;
+        auto makeItemBrush = [&]() -> ComPtr<ID2D1SolidColorBrush> {
+            ComPtr<ID2D1SolidColorBrush> b;
+            rt->CreateSolidColorBrush(colorFromRGB(it.colorRgb, alpha), &b);
+            return b;
+        };
 
         if (it.tool == Tool::Rect) {
             ScopedRotation xf(rt, it.textAngle, rectCenterF(normR));
             AnnotationDocument::drawRoundedRectShape(rt, normR, it.cornerRadii, it.colorRgb, sw);
         } else if (it.tool == Tool::Ellipse) {
-            ScopedRotation xf(rt, it.textAngle, rectCenterF(normR));
-            D2D1_ELLIPSE el = D2D1::Ellipse(
-                D2D1::Point2F((normR.left + normR.right) * 0.5f, (normR.top + normR.bottom) * 0.5f),
-                (normR.right - normR.left) * 0.5f, (normR.bottom - normR.top) * 0.5f);
-            rt->DrawEllipse(el, br.Get(), sw);
+            if (auto br = makeItemBrush()) {
+                ScopedRotation xf(rt, it.textAngle, rectCenterF(normR));
+                D2D1_ELLIPSE el = D2D1::Ellipse(
+                    D2D1::Point2F((normR.left + normR.right) * 0.5f, (normR.top + normR.bottom) * 0.5f),
+                    (normR.right - normR.left) * 0.5f, (normR.bottom - normR.top) * 0.5f);
+                rt->DrawEllipse(el, br.Get(), sw);
+            }
         } else if (it.tool == Tool::Triangle) {
             AnnotationDocument::drawPolygonShape(rt, triangleVertices(it.start, it.end, it.pts),
                                                 it.colorRgb, sw);
@@ -3175,6 +3187,8 @@ void PresenterSession::renderCanvas() {
                                           it.width, dpi_, it.arrowKind, it.arrowTapered);
         } else if (it.tool == Tool::Pen || it.tool == Tool::Highlighter) {
             if (it.pts.size() < 2) return;
+            auto br = makeItemBrush();
+            if (!br) return;
             float bw = (it.tool == Tool::Highlighter) ? (sw * 3.0f) : sw;
             ComPtr<ID2D1PathGeometry> geo;
             ComPtr<ID2D1GeometrySink> sink;
@@ -3187,8 +3201,9 @@ void PresenterSession::renderCanvas() {
             }
         } else if (it.tool == Tool::Step) {
             float r = std::clamp((11.0f + it.width * 1.15f) * dpi_, 12.0f * dpi_, 57.0f * dpi_);
+            ComPtr<ID2D1SolidColorBrush> br = makeItemBrush();
             ComPtr<ID2D1SolidColorBrush> whiteBr;
-            if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr))) {
+            if (br && SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr))) {
                 rt->FillEllipse(D2D1::Ellipse(it.start, r, r), br.Get());
                 rt->DrawEllipse(D2D1::Ellipse(it.start, r, r), whiteBr.Get(), 2.0f * dpi_);
                 std::wstring num = std::to_wstring(it.stepNumber);
@@ -3388,10 +3403,11 @@ void PresenterSession::renderCanvas() {
                 // 右下角整体缩放圆点（序号/放大镜/遮挡/画笔）：与截图侧、文字同款白底蓝边
                 if (hasCornerResizeOrdinal(static_cast<int>(sel.tool))) {
                     ComPtr<ID2D1SolidColorBrush> whiteBr;
-                    rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr);
-                    D2D1_ELLIPSE hdl = D2D1::Ellipse(D2D1::Point2F(b.right, b.bottom), 5.0f * dpi_, 5.0f * dpi_);
-                    rt->FillEllipse(hdl, whiteBr.Get());
-                    rt->DrawEllipse(hdl, selBr.Get(), 1.8f * dpi_);
+                    if (SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBr)) && whiteBr) {
+                        D2D1_ELLIPSE hdl = D2D1::Ellipse(D2D1::Point2F(b.right, b.bottom), 5.0f * dpi_, 5.0f * dpi_);
+                        rt->FillEllipse(hdl, whiteBr.Get());
+                        rt->DrawEllipse(hdl, selBr.Get(), 1.8f * dpi_);
+                    }
                 }
             }
         }
@@ -3860,9 +3876,44 @@ void PresenterSession::renderCanvas() {
             }
             if (initGpuSurface()) {
                 if (!desktopSnap_.empty()) ensureDesktopSnap();
+                dirty_ = true;
+            } else {
+                // GPU 重建失败（TDR 重置中/驱动异常）：无缝回退到 WS_EX_LAYERED 软件画布，绝不永久冻结。
+                // 先临时解绑三条工具条的 owner 避免 DestroyWindow(canvasHwnd_) 连带销毁工具条。
+                useGpuCanvas_ = false;
+                gpuFallbackActive_ = true;
+                releaseSurface();
+                if (barHwnd_) SetWindowLongPtrW(barHwnd_, GWLP_HWNDPARENT, 0);
+                if (subBarHwnd_) SetWindowLongPtrW(subBarHwnd_, GWLP_HWNDPARENT, 0);
+                if (outlineBarHwnd_) SetWindowLongPtrW(outlineBarHwnd_, GWLP_HWNDPARENT, 0);
+                if (canvasHwnd_) {
+                    DestroyWindow(canvasHwnd_);
+                    canvasHwnd_ = nullptr;
+                }
+                DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+                if (clickThrough_) exStyle |= WS_EX_TRANSPARENT;
+                canvasHwnd_ = CreateWindowExW(
+                    exStyle, kPresCanvasClass, L"YGShot Canvas", WS_POPUP,
+                    virtualBounds_.left, virtualBounds_.top,
+                    rectW(virtualBounds_), rectH(virtualBounds_),
+                    nullptr, nullptr, hInst_, this);
+                if (canvasHwnd_) {
+                    ShowWindow(canvasHwnd_, SW_SHOWNOACTIVATE);
+                    if (barHwnd_) SetWindowLongPtrW(barHwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(canvasHwnd_));
+                    if (subBarHwnd_) SetWindowLongPtrW(subBarHwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(canvasHwnd_));
+                    if (outlineBarHwnd_) SetWindowLongPtrW(outlineBarHwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(canvasHwnd_));
+                    ensureSurface();
+                    if (!desktopSnap_.empty()) ensureDesktopSnap();
+                    dirty_ = true;
+                }
             }
         }
     } else {
+        if (hrEnd == D2DERR_RECREATE_TARGET) {
+            releaseSurface();
+            dirty_ = true;
+            return;
+        }
         POINT ptDst{ virtualBounds_.left, virtualBounds_.top };
         SIZE szWnd{ W, H };
         POINT ptSrc{ 0, 0 };
@@ -4048,7 +4099,7 @@ void PresenterSession::drawBar(HDC dc) {
                     1.6f * dpi_, 1.6f * dpi_), on ? dotActBr.Get() : dotBr.Get());
             }
         }
-        uiRt_->EndDraw();
+        if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { uiRt_.Reset(); }
     }
 
     BitBlt(dc, 0, 0, barW_, barH_, mem, 0, 0, SRCCOPY);
@@ -4358,7 +4409,7 @@ void PresenterSession::drawSubBar(HDC dc) {
                 uiRt_->DrawTextW(vbuf, static_cast<UINT32>(wcslen(vbuf)), lblFmt.Get(), vr, dotBr.Get());
             }
         }
-        uiRt_->EndDraw();
+        if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { uiRt_.Reset(); }
     }
 
     BitBlt(dc, 0, 0, subBarW_, subBarH_, mem, 0, 0, SRCCOPY);
@@ -4515,7 +4566,7 @@ void PresenterSession::drawOutlineBar(HDC dc) {
                     }
                 }
             }
-            uiRt_->EndDraw();
+            if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { uiRt_.Reset(); }
             BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
             return;
         }
@@ -4580,7 +4631,7 @@ void PresenterSession::drawOutlineBar(HDC dc) {
                     }
                 }
             }
-            uiRt_->EndDraw();
+            if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { uiRt_.Reset(); }
             BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
             return;
         }
@@ -4648,7 +4699,7 @@ void PresenterSession::drawOutlineBar(HDC dc) {
                     uiRt_->DrawTextW(cl, static_cast<UINT32>(wcslen(cl)), clrFmt.Get(), br, clrFg.Get());
                 }
             }
-            uiRt_->EndDraw();
+            if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { uiRt_.Reset(); }
             BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
             return;
         }
@@ -4734,7 +4785,7 @@ void PresenterSession::drawOutlineBar(HDC dc) {
                 uiRt_->DrawTextW(vbuf, static_cast<UINT32>(wcslen(vbuf)), lblFmt.Get(), vr, dotBr.Get());
             }
         }
-        uiRt_->EndDraw();
+        if (uiRt_->EndDraw() == D2DERR_RECREATE_TARGET) { uiRt_.Reset(); }
     }
 
     BitBlt(dc, 0, 0, outlineBarW_, outlineBarH_, mem, 0, 0, SRCCOPY);
@@ -5354,18 +5405,16 @@ void PresenterSession::onAnimTick() {
         }
     }
     if (textEditing_) {
-        static ULONGLONG sLastBlinkPhase = 0;
         ULONGLONG phase = (now - textBlinkBase_) / 530;
-        if (phase != sLastBlinkPhase) {
-            sLastBlinkPhase = phase;
+        if (phase != lastBlinkPhase_) {
+            lastBlinkPhase_ = phase;
             hadAnim = true;
         }
     }
     if (distEditing_) {
-        static ULONGLONG sLastDistBlinkPhase = 0;
         ULONGLONG phase = (now - distBlinkBase_) / 530;
-        if (phase != sLastDistBlinkPhase) {
-            sLastDistBlinkPhase = phase;
+        if (phase != lastDistBlinkPhase_) {
+            lastDistBlinkPhase_ = phase;
             if (distEditInBar_) {
                 if (outlineBarHwnd_ && IsWindowVisible(outlineBarHwnd_)) {
                     InvalidateRect(outlineBarHwnd_, nullptr, FALSE);
@@ -5376,10 +5425,9 @@ void PresenterSession::onAnimTick() {
         }
     }
     if (wmEditing_) {
-        static ULONGLONG sLastWmBlinkPhase = 0;
         ULONGLONG phase = (now - wmBlinkBase_) / 530;
-        if (phase != sLastWmBlinkPhase) {
-            sLastWmBlinkPhase = phase;
+        if (phase != lastWmBlinkPhase_) {
+            lastWmBlinkPhase_ = phase;
             if (subBarHwnd_ && IsWindowVisible(subBarHwnd_)) {
                 InvalidateRect(subBarHwnd_, nullptr, FALSE);
             }
@@ -6735,6 +6783,25 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        if (reinterpret_cast<HWND>(lp) != hwnd) {
+            distEditSelecting_ = false;
+            textSelecting_ = textDraggingBox_ = textResizingBox_ = false;
+            angleDragHandle_ = distDragHandle_ = cornerDragIdx_ = -1;
+            triAnchorIdx_ = triSegIdx_ = -1;
+            triSegPendingAdd_ = false;
+            dragArrowHandle_ = -1;
+            lineAnchorIdx_ = lineSegIdx_ = -1;
+            lineSegPendingAdd_ = false;
+            rotatingTextItem_ = resizingTextItem_ = resizingItem_ = false;
+            pendingSelect_ = false;
+            pendingSelectIdx_ = -1;
+            movingItem_ = drawing_ = shiftLineActive_ = itemDragUndoPushed_ = false;
+            dirty_ = true;
+            renderCanvas();
+        }
+        return 0;
+
     case WM_LBUTTONUP:
         if (distEditSelecting_) {
             distEditSelecting_ = false;
@@ -6915,6 +6982,14 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (subBarHwnd_) InvalidateRect(subBarHwnd_, nullptr, FALSE);
             return 0;
         }
+        auto pushWheelUndoOnce = [&](int itemIdx) {
+            const ULONGLONG nowMs = GetTickCount64();
+            if (itemIdx != wheelUndoItem_ || nowMs - wheelUndoAtMs_ > 400) {
+                pushUndo();
+            }
+            wheelUndoItem_ = itemIdx;
+            wheelUndoAtMs_ = nowMs;
+        };
         const bool selIsMag = (!textEditing_ && selectedItem_ >= 0 && selectedItem_ < static_cast<int>(items_.size()) &&
                                items_[selectedItem_].tool == Tool::Magnifier);
         if (tool_ == Tool::Magnifier || selIsMag) {
@@ -6922,7 +6997,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             float nextZ = std::clamp(std::round((curZ + (delta > 0 ? 0.2f : -0.2f)) * 10.0f) * 0.1f, kMinZoom, kMaxZoom);
             if (!selIsMag) activeZoom_ = nextZ;
             if (selIsMag) {
-                pushUndo();
+                pushWheelUndoOnce(selectedItem_);
                 items_[selectedItem_].zoom = nextZ;
             }
             dirty_ = true;
@@ -6937,7 +7012,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             float nextFs = wheelScaleStep(curFs, delta, 2.0f, kMinFontSize, kMaxFontSize);
             if (!selIsText) activeFontSize_ = nextFs;
             if (selIsText) {
-                pushUndo();
+                pushWheelUndoOnce(selectedItem_);
                 items_[selectedItem_].fontSize = nextFs;
             }
             if (textEditing_) updateImePos();
@@ -6962,7 +7037,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         if (hasSelItem && selTool == Tool::SmartErase) return 0;
         if (hasSelItem && (selTool == Tool::Mosaic || selTool == Tool::Blur)) {
             const float nextS = wheelScaleStep(items_[selectedItem_].maskStrength, delta, 1.0f, 1.0f, kMaxMaskStrength);
-            pushUndo();
+            pushWheelUndoOnce(selectedItem_);
             items_[selectedItem_].maskStrength = nextS;
             ensureDesktopSnap();
             buildMaskPatch(items_[selectedItem_]);
@@ -6979,7 +7054,7 @@ LRESULT PresenterSession::handleCanvasMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                                               maskTool ? kMaxMaskStrength : 40.0f);
             if (!selIsStroke) strokeWFor(tool_) = nextW;
             if (selIsStroke) {
-                pushUndo();
+                pushWheelUndoOnce(selectedItem_);
                 items_[selectedItem_].width = nextW;
             }
             dirty_ = true;
@@ -7464,6 +7539,15 @@ LRESULT PresenterSession::handleSubBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+
+    case WM_CAPTURECHANGED:
+        if (reinterpret_cast<HWND>(lp) != hwnd) {
+            draggingSlider_ = false;
+            sliderUndoPushed_ = false;
+            downSub_ = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
 
     case WM_LBUTTONUP: {
         if (GetCapture() == hwnd) ReleaseCapture();

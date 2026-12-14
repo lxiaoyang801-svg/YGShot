@@ -491,6 +491,11 @@ private:
 
     std::wstring keyOsdText_;
     ULONGLONG keyOsdUntil_ = 0;
+    ULONGLONG lastBlinkPhase_ = 0;
+    ULONGLONG lastDistBlinkPhase_ = 0;
+    ULONGLONG lastWmBlinkPhase_ = 0;
+    ULONGLONG wheelUndoAtMs_ = 0;
+    int wheelUndoItem_ = -2;
     bool dirty_ = true;
 };
 

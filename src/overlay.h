@@ -418,6 +418,8 @@ private:
     D2D1_RECT_F origPreviewImgRect_{};
     D2D1_RECT_F origPreviewCloseRect_{};
     bool origPreviewCloseHover_ = false;
+    ULONGLONG wheelUndoAtMs_ = 0;
+    int wheelUndoItem_ = -2;
 };
 
 } // namespace yg
