@@ -144,17 +144,23 @@ public:
 
     void enqueue(std::function<void()> task) {
         if (!task) return;
-        std::lock_guard<std::mutex> lock(mtx_);
-        if (stopping_) {
-            // 若已在退出清理阶段，同步兜底执行以免丢失用户刚点的保存
+        bool runSync = false;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (stopping_) {
+                runSync = true;
+            } else {
+                if (!worker_.joinable()) {
+                    worker_ = std::thread([this]() { runLoop(); });
+                }
+                tasks_.push_back(std::move(task));
+                cv_.notify_one();
+            }
+        }
+        if (runSync) {
+            // 若已在退出清理阶段，在锁外同步兜底执行以免丢失用户刚点的保存或自死锁
             task();
-            return;
         }
-        if (!worker_.joinable()) {
-            worker_ = std::thread([this]() { runLoop(); });
-        }
-        tasks_.push_back(std::move(task));
-        cv_.notify_one();
     }
 
     void flushAndShutdown() {

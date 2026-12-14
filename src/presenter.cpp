@@ -5036,6 +5036,7 @@ void PresenterSession::onMainButtonClick(int idx) {
         break;
     case MbRedo:
         if (!redoStack_.empty()) {
+            if (undoStack_.size() >= 60) undoStack_.erase(undoStack_.begin());
             undoStack_.push_back(items_);
             items_ = std::move(redoStack_.back());
             redoStack_.pop_back();

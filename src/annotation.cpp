@@ -502,6 +502,9 @@ bool AnnotationDocument::undo() {
 
 bool AnnotationDocument::redo() {
     if (redoStack_.empty()) return false;
+    if (undoStack_.size() >= 60) {
+        undoStack_.erase(undoStack_.begin());
+    }
     undoStack_.push_back(items_);
     items_ = std::move(redoStack_.back());
     redoStack_.pop_back();
