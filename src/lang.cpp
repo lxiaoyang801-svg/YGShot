@@ -828,6 +828,12 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     { L"MP4 硬编收尾超时，导出已停止。请在录制设置中改用软件编码器后重试。", L"MP4 硬編收尾逾時，匯出已停止。請在錄製設定中改用軟體編碼器後重試。", L"Hardware encoder finalize timed out; export stopped. Switch to the software encoder in Settings and retry.", L"ハードウェアエンコーダの終了処理がタイムアウトしたため、書き出しを停止しました。設定でソフトウェアエンコーダに切り替えて再試行してください。", L"하드웨어 인코더 마무리 시간이 초과되어 내보내기를 중단했습니다. 설정에서 소프트웨어 인코더로 변경 후 다시 시도하세요.", L"Finalisation de l'encodeur matériel expirée ; export arrêté. Passez à l'encodeur logiciel dans les paramètres puis réessayez.", L"Finalisierung des Hardware-Encoders hat das Zeitlimit überschritten; Export gestoppt. Wechseln Sie in den Einstellungen zum Software-Encoder und versuchen Sie es erneut.", L"El finalizado del codificador de hardware agotó el tiempo; exportación detenida. Cambie al codificador de software en Ajustes y reintente." },
     // EditorProjectOpenFail
     { L"无法打开该导出项目：文件损坏、源视频已丢失，或当前已有未导出的剪辑窗口。", L"無法開啟該匯出專案：檔案損毀、來源影片已遺失，或目前已有未匯出的剪輯視窗。", L"Cannot open this export project: the file is damaged, its source video is missing, or an unexported editor window is already open.", L"この書き出しプロジェクトを開けません。ファイルの破損、元動画の消失、または未書き出しの編集ウィンドウが開いている可能性があります。", L"내보내기 프로젝트를 열 수 없습니다. 파일 손상, 원본 영상 유실, 또는 내보내지 않은 편집 창이 열려 있습니다.", L"Impossible d'ouvrir ce projet d'export : fichier endommagé, vidéo source absente ou fenêtre d'édition non exportée déjà ouverte.", L"Exportprojekt kann nicht geöffnet werden: Datei beschädigt, Quellvideo fehlt oder ein nicht exportiertes Editorfenster ist bereits geöffnet.", L"No se puede abrir este proyecto de exportación: archivo dañado, vídeo de origen ausente o ya hay una ventana de edición sin exportar." },
+    // EditorTimelineResetFmt
+    { L"%.1f× · 重置", L"%.1f× · 重設", L"%.1f× · Reset", L"%.1f× · リセット", L"%.1f× · 초기화", L"%.1f× · Réinit.", L"%.1f× · Zurück", L"%.1f× · Rest." },
+    // EditorTimelineResetIntFmt
+    { L"%.0f× · 重置", L"%.0f× · 重設", L"%.0f× · Reset", L"%.0f× · リセット", L"%.0f× · 초기화", L"%.0f× · Réinit.", L"%.0f× · Zurück", L"%.0f× · Rest." },
+    // EditorTimelineZoomHint
+    { L"滚轮缩放 · 右键拖动", L"滾輪縮放 · 右鍵拖曳", L"Wheel: Zoom · Right-Drag: Pan", L"ホイールで拡大縮小・右ドラッグで移動", L"휠 확대/축소 · 우클릭 드래그 이동", L"Molette : zoom · Clic droit : déplacer", L"Mausrad: Zoom · Rechtsklick: Verschieben", L"Rueda: zoom · Clic der.: desplazar" },
 };
 
 static_assert(std::size(kStrings) == static_cast<size_t>(StrId::Count), "kStrings must match StrId::Count");

@@ -457,6 +457,11 @@ enum class StrId : int {
     // 双击 .ygproj 打开失败 / 已有未导出剪辑器时拒绝替换
     EditorProjectOpenFail,
 
+    // 剪辑器时间轴缩放重置按钮与操作提示
+    EditorTimelineResetFmt,
+    EditorTimelineResetIntFmt,
+    EditorTimelineZoomHint,
+
     Count
 };
 

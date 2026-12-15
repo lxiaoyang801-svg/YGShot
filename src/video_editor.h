@@ -71,6 +71,8 @@ private:
         DragFollowSmoothSlider,
         DragMotionBlurSlider,
         DragCamSizeSlider,
+        DragTimelineScroll,
+        DragTimelinePan,
     };
 
     struct EditSnapshot {
@@ -137,6 +139,15 @@ private:
 
     int64_t xToSourceMs(float x) const;
     float sourceMsToX(int64_t ms) const;
+    double maxTimelineZoom() const;
+    double visibleTimelineDurationMs() const;
+    void clampTimelineView();
+    void zoomTimelineAt(float clientX, double factor);
+    void panTimelineByMs(double deltaMs);
+    void resetTimelineView();
+    void ensurePlayheadVisible();
+    void finishActiveDrag(bool releaseCapture);
+    D2D1_RECT_F currentTimelineScrollThumbRect() const;
     D2D1_RECT_F currentVideoFitRect() const;
     bool isZoomBoxEditVisible() const;
     D2D1_RECT_F currentZoomBoxScreenRect(const D2D1_RECT_F& fit) const;
@@ -178,6 +189,11 @@ private:
     int hoverBtn_ = -1;
     int hoverZoomCtrl_ = -1; // 0=Follow, 1=Gear
     int hoverCurveBtn_ = -1; // 0=Cubic, 1=Quintic, 2=Spring
+    double timelineZoom_ = 1.0;        // 时间轴缩放倍率 [1.0, maxTimelineZoom()]
+    double timelineViewStartMs_ = 0.0; // 当前视口左边界源时间（毫秒）
+    double dragOrigViewStartMs_ = 0.0;
+    bool hoverTimelineReset_ = false;
+    bool hoverTimelineScroll_ = false;
     ModernTooltip tooltip_;
 
     // 撤销/重做栈（上限 50 步，支持 Ctrl+Z / Ctrl+Y）
@@ -237,6 +253,9 @@ private:
     D2D1_RECT_F rcThumbLane_{};
     D2D1_RECT_F rcZoomLane_{};
     D2D1_RECT_F rcSpeedLane_{};
+    D2D1_RECT_F rcTimelineNav_{};
+    D2D1_RECT_F rcTimelineScrollTrack_{};
+    D2D1_RECT_F rcTimelineResetBtn_{};
     D2D1_RECT_F rcBottomBar_{};
 
     // 嵌入底栏中段的运镜控制胶囊 & 变速控制胶囊（单选对应块时同位展示）

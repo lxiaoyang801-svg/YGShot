@@ -692,6 +692,11 @@ bool VideoEditorWindow::open(HINSTANCE hInst, HWND ownerMsgHwnd, RecordedSession
     hoverBtn_ = -1;
     hoverZoomCtrl_ = -1;
     hoverCurveBtn_ = -1;
+    timelineZoom_ = 1.0;
+    timelineViewStartMs_ = 0.0;
+    dragOrigViewStartMs_ = 0.0;
+    hoverTimelineReset_ = false;
+    hoverTimelineScroll_ = false;
     playing_ = false;
     playSrcMs_ = 0;
     lastDecodedReqSrcMs_ = 0;
@@ -1098,6 +1103,7 @@ void VideoEditorWindow::rebuildTimeline() {
 
 void VideoEditorWindow::seekSourceMs(int64_t srcMs) {
     playSrcMs_ = std::clamp<int64_t>(srcMs, 0, proj_.sourceDurationMs);
+    ensurePlayheadVisible();
     audioSyncSrcMs_.store(playSrcMs_);
     audioSeekDirty_.store(true);
     requestDecodeAsync(playSrcMs_);
@@ -1335,6 +1341,7 @@ void VideoEditorWindow::stepPlayback() {
     }
 
     audioPlaySpeed_.store(activeSpd);
+    ensurePlayheadVisible();
     if (jumped) {
         audioSyncSrcMs_.store(playSrcMs_);
         audioSeekDirty_.store(true);
@@ -2762,8 +2769,9 @@ void VideoEditorWindow::computeLayout() {
     const float thumbH = 44.0f * d;
     const float laneH = 30.0f * d;
     const float laneGap = 6.0f * d;
-    // 3 轨总高：缩略图 44 + 运镜 30 + 变速 30 + 间距 12 + 上下内边距 16 = 132dp
-    const float totalTimelineH = thumbH + laneGap + laneH * 2.0f + laneGap + 16.0f * d;
+    const float navH = 20.0f * d;
+    // 3 轨 + 底部视口导航行总高：缩略图 44 + 运镜 30 + 变速 30 + 间距 18 + 导航行 20 + 上下内边距 14 = 156dp
+    const float totalTimelineH = thumbH + laneGap + laneH * 2.0f + laneGap * 2.0f + navH + 14.0f * d;
 
     rcBottomBar_   = D2D1::RectF(0.0f, H - botH, W, H);
     rcTrackArea_   = D2D1::RectF(pad, H - botH - totalTimelineH, W - pad, H - botH - 4.0f * d);
@@ -2775,6 +2783,16 @@ void VideoEditorWindow::computeLayout() {
     rcZoomLane_  = D2D1::RectF(rcTrackArea_.left, ty, rcTrackArea_.right, ty + laneH);
     ty = rcZoomLane_.bottom + laneGap;
     rcSpeedLane_ = D2D1::RectF(rcTrackArea_.left, ty, rcTrackArea_.right, ty + laneH);
+    ty = rcSpeedLane_.bottom + laneGap;
+    rcTimelineNav_ = D2D1::RectF(rcTrackArea_.left, ty, rcTrackArea_.right, ty + navH);
+    const float resetBtnW = 108.0f * d;
+    rcTimelineResetBtn_ = D2D1::RectF(rcTimelineNav_.right - resetBtnW, rcTimelineNav_.top,
+                                      rcTimelineNav_.right, rcTimelineNav_.bottom);
+    const float scrollH = 7.0f * d;
+    const float scrollCy = (rcTimelineNav_.top + rcTimelineNav_.bottom) * 0.5f;
+    rcTimelineScrollTrack_ = D2D1::RectF(rcTimelineNav_.left, scrollCy - scrollH * 0.5f,
+                                         std::max(rcTimelineNav_.left + 40.0f * d, rcTimelineResetBtn_.left - 10.0f * d),
+                                         scrollCy + scrollH * 0.5f);
 
     // 底栏按钮整齐排布（移除「音频」按钮，保留 1 播放 + 5 功能键 + 4 导出图标）
     const float by0 = rcBottomBar_.top + 10.0f * d;
@@ -2915,15 +2933,134 @@ D2D1_RECT_F VideoEditorWindow::currentZoomBoxScreenRect(const D2D1_RECT_F& fit) 
     );
 }
 
+double VideoEditorWindow::maxTimelineZoom() const {
+    const double dur = static_cast<double>(std::max<int64_t>(1, proj_.sourceDurationMs));
+    return std::clamp(dur / 3000.0, 4.0, 2000.0);
+}
+
+double VideoEditorWindow::visibleTimelineDurationMs() const {
+    const double dur = static_cast<double>(std::max<int64_t>(1, proj_.sourceDurationMs));
+    const double z = std::clamp(timelineZoom_, 1.0, maxTimelineZoom());
+    return dur / z;
+}
+
+void VideoEditorWindow::clampTimelineView() {
+    const double maxZ = maxTimelineZoom();
+    timelineZoom_ = std::clamp(timelineZoom_, 1.0, maxZ);
+    if (timelineZoom_ <= 1.001) {
+        timelineZoom_ = 1.0;
+        timelineViewStartMs_ = 0.0;
+        return;
+    }
+    const double dur = static_cast<double>(std::max<int64_t>(1, proj_.sourceDurationMs));
+    const double vis = visibleTimelineDurationMs();
+    timelineViewStartMs_ = std::clamp(timelineViewStartMs_, 0.0, std::max(0.0, dur - vis));
+}
+
+void VideoEditorWindow::zoomTimelineAt(float clientX, double factor) {
+    if (proj_.sourceDurationMs <= 0) return;
+    const double laneW = std::max(1.0, static_cast<double>(rcThumbLane_.right - rcThumbLane_.left));
+    const double frac = std::clamp((static_cast<double>(clientX) - rcThumbLane_.left) / laneW, 0.0, 1.0);
+    const double oldVis = visibleTimelineDurationMs();
+    const double anchorMs = timelineViewStartMs_ + frac * oldVis;
+
+    const double prevZoom = timelineZoom_;
+    const double prevStart = timelineViewStartMs_;
+    timelineZoom_ = std::clamp(timelineZoom_ * factor, 1.0, maxTimelineZoom());
+    if (timelineZoom_ <= 1.001) {
+        timelineZoom_ = 1.0;
+        timelineViewStartMs_ = 0.0;
+        hoverTimelineReset_ = false;
+        hoverTimelineScroll_ = false;
+    } else {
+        const double newVis = visibleTimelineDurationMs();
+        timelineViewStartMs_ = anchorMs - frac * newVis;
+        clampTimelineView();
+    }
+    if (std::fabs(timelineZoom_ - prevZoom) > 1e-6 || std::fabs(timelineViewStartMs_ - prevStart) > 0.1) {
+        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void VideoEditorWindow::panTimelineByMs(double deltaMs) {
+    if (timelineZoom_ <= 1.001 || proj_.sourceDurationMs <= 0) return;
+    const double prev = timelineViewStartMs_;
+    timelineViewStartMs_ += deltaMs;
+    clampTimelineView();
+    if (std::fabs(timelineViewStartMs_ - prev) > 0.1 && hwnd_) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void VideoEditorWindow::resetTimelineView() {
+    const bool hadHover = hoverTimelineReset_ || hoverTimelineScroll_;
+    hoverTimelineReset_ = false;
+    hoverTimelineScroll_ = false;
+    if (timelineZoom_ <= 1.001 && timelineViewStartMs_ <= 0.1) {
+        if (hadHover && hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    timelineZoom_ = 1.0;
+    timelineViewStartMs_ = 0.0;
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void VideoEditorWindow::finishActiveDrag(bool releaseCapture) {
+    if (dragOp_ == DragNone) return;
+    if (dragOp_ == DragFollowSmoothSlider || dragOp_ == DragMotionBlurSlider) {
+        persistZoomPrefs();
+    } else if (dragOp_ == DragCamSizeSlider) {
+        persistOverlayPrefs();
+    }
+    if (hasDragSnap_) {
+        auto after = captureSnapshot();
+        if (!snapshotsEqual(dragBeforeSnap_, after)) {
+            undoStack_.push_back(std::move(dragBeforeSnap_));
+            if (undoStack_.size() > 50) undoStack_.erase(undoStack_.begin());
+            redoStack_.clear();
+        }
+        hasDragSnap_ = false;
+    }
+    dragOp_ = DragNone;
+    if (releaseCapture) ReleaseCapture();
+}
+
+void VideoEditorWindow::ensurePlayheadVisible() {
+    if (timelineZoom_ <= 1.001 || proj_.sourceDurationMs <= 0) return;
+    const double vis = visibleTimelineDurationMs();
+    const double cur = static_cast<double>(playSrcMs_);
+    if (cur < timelineViewStartMs_ || cur > timelineViewStartMs_ + vis) {
+        timelineViewStartMs_ = cur - vis * 0.15;
+        clampTimelineView();
+    }
+}
+
+D2D1_RECT_F VideoEditorWindow::currentTimelineScrollThumbRect() const {
+    const float trackL = rcTimelineScrollTrack_.left;
+    const float trackR = rcTimelineScrollTrack_.right;
+    const float trackW = std::max(1.0f, trackR - trackL);
+    const double dur = static_cast<double>(std::max<int64_t>(1, proj_.sourceDurationMs));
+    const double vis = visibleTimelineDurationMs();
+    const float minThumbW = std::min(trackW, 28.0f * dpi_);
+    const float thumbW = std::clamp(static_cast<float>((vis / dur) * trackW), minThumbW, trackW);
+    const double maxStart = std::max(1.0, dur - vis);
+    const float posFrac = static_cast<float>(std::clamp(timelineViewStartMs_ / maxStart, 0.0, 1.0));
+    const float x0 = trackL + posFrac * (trackW - thumbW);
+    return D2D1::RectF(x0, rcTimelineScrollTrack_.top, x0 + thumbW, rcTimelineScrollTrack_.bottom);
+}
+
 int64_t VideoEditorWindow::xToSourceMs(float x) const {
-    float t = (x - rcThumbLane_.left) / std::max(1.0f, rcThumbLane_.right - rcThumbLane_.left);
-    return static_cast<int64_t>(std::llround(std::clamp(t, 0.0f, 1.0f) * static_cast<float>(proj_.sourceDurationMs)));
+    const double laneW = std::max(1.0, static_cast<double>(rcThumbLane_.right - rcThumbLane_.left));
+    const double t = std::clamp((static_cast<double>(x) - rcThumbLane_.left) / laneW, 0.0, 1.0);
+    const double ms = timelineViewStartMs_ + t * visibleTimelineDurationMs();
+    return std::clamp<int64_t>(static_cast<int64_t>(std::llround(ms)), 0, proj_.sourceDurationMs);
 }
 
 float VideoEditorWindow::sourceMsToX(int64_t ms) const {
     if (proj_.sourceDurationMs <= 0) return rcThumbLane_.left;
-    float t = std::clamp(static_cast<float>(ms) / static_cast<float>(proj_.sourceDurationMs), 0.0f, 1.0f);
-    return rcThumbLane_.left + t * (rcThumbLane_.right - rcThumbLane_.left);
+    const double vis = visibleTimelineDurationMs();
+    const double t = (static_cast<double>(ms) - timelineViewStartMs_) / std::max(1.0, vis);
+    return static_cast<float>(rcThumbLane_.left + t * (rcThumbLane_.right - rcThumbLane_.left));
 }
 
 int VideoEditorWindow::hitCropHandle(POINT pt, const D2D1_RECT_F& fit) const {
@@ -3013,43 +3150,65 @@ LPCWSTR VideoEditorWindow::resolveCursorAt(POINT pt) const {
     }
     // 仅视频预览轨允许点击/拖动移动时间轴播放头（空白区显示手型）
     if (ptInF(pt, rcThumbLane_)) {
+        const float laneL = rcThumbLane_.left, laneR = rcThumbLane_.right;
         for (int i = static_cast<int>(proj_.cutRanges.size()) - 1; i >= 0; --i) {
             float x0 = sourceMsToX(proj_.cutRanges[static_cast<size_t>(i)].startMs);
-            float x1 = sourceMsToX(proj_.cutRanges[static_cast<size_t>(i)].endMs);
-            if (pt.x >= x0 - edge && pt.x <= x1 + edge) {
-                if (std::fabs(pt.x - x0) <= edge || std::fabs(pt.x - x1) <= edge) return IDC_SIZEWE;
+            float x1 = std::max(x0 + 12.0f * dpi_, sourceMsToX(proj_.cutRanges[static_cast<size_t>(i)].endMs));
+            if (x1 < laneL || x0 > laneR) continue;
+            float hitL = std::max(laneL, x0 - edge);
+            float hitR = std::min(laneR, x1 + edge);
+            if (pt.x >= hitL && pt.x <= hitR) {
+                if ((x0 >= laneL - 1.0f && std::fabs(pt.x - x0) <= edge) ||
+                    (x1 <= laneR + 1.0f && std::fabs(pt.x - x1) <= edge)) return IDC_SIZEWE;
                 return IDC_SIZEALL;
             }
         }
         float lx = sourceMsToX(proj_.trimStartMs);
         float rx = sourceMsToX(proj_.trimEndMs);
-        if (std::fabs(pt.x - lx) <= 9.0f * dpi_ || std::fabs(pt.x - rx) <= 9.0f * dpi_) return IDC_SIZEWE;
+        if ((lx >= laneL - 9.0f * dpi_ && lx <= laneR + 9.0f * dpi_ && std::fabs(pt.x - lx) <= 9.0f * dpi_) ||
+            (rx >= laneL - 9.0f * dpi_ && rx <= laneR + 9.0f * dpi_ && std::fabs(pt.x - rx) <= 9.0f * dpi_)) return IDC_SIZEWE;
         return IDC_HAND;
     }
-    // 运镜轨 / 变速轨空白处保持普通箭头，仅在已有块上切换拖动/改时长光标
+    // 运镜轨 / 变速轨空白处保持普通箭头，仅在可视区内的已有块上切换拖动/改时长光标
     if (ptInF(pt, rcZoomLane_)) {
+        const float laneL = rcZoomLane_.left, laneR = rcZoomLane_.right;
         for (int i = static_cast<int>(proj_.zooms.size()) - 1; i >= 0; --i) {
             float x0 = sourceMsToX(proj_.zooms[static_cast<size_t>(i)].startMs);
             float x1 = std::max(x0 + 14.0f * dpi_, sourceMsToX(proj_.zooms[static_cast<size_t>(i)].endMs));
-            if (pt.x >= x0 - edge && pt.x <= x1 + edge) {
-                if ((x1 - x0) >= 48.0f * dpi_ && pt.x >= x1 - 22.0f * dpi_ && pt.x <= x1 - 4.0f * dpi_) return IDC_HAND;
-                if (std::fabs(pt.x - x0) <= edge || std::fabs(pt.x - x1) <= edge) return IDC_SIZEWE;
+            if (x1 < laneL || x0 > laneR) continue;
+            float hitL = std::max(laneL, x0 - edge);
+            float hitR = std::min(laneR, x1 + edge);
+            if (pt.x >= hitL && pt.x <= hitR) {
+                float visW = std::min(x1, laneR) - std::max(x0, laneL);
+                if (x1 <= laneR + 1.0f && visW >= 48.0f * dpi_ && pt.x >= x1 - 22.0f * dpi_ && pt.x <= x1 - 4.0f * dpi_) return IDC_HAND;
+                if ((x0 >= laneL - 1.0f && std::fabs(pt.x - x0) <= edge) ||
+                    (x1 <= laneR + 1.0f && std::fabs(pt.x - x1) <= edge)) return IDC_SIZEWE;
                 return IDC_SIZEALL;
             }
         }
         return IDC_ARROW;
     }
     if (ptInF(pt, rcSpeedLane_)) {
+        const float laneL = rcSpeedLane_.left, laneR = rcSpeedLane_.right;
         for (int i = static_cast<int>(proj_.speeds.size()) - 1; i >= 0; --i) {
             float x0 = sourceMsToX(proj_.speeds[static_cast<size_t>(i)].startMs);
             float x1 = std::max(x0 + 14.0f * dpi_, sourceMsToX(proj_.speeds[static_cast<size_t>(i)].endMs));
-            if (pt.x >= x0 - edge && pt.x <= x1 + edge) {
-                if ((x1 - x0) >= 48.0f * dpi_ && pt.x >= x1 - 22.0f * dpi_ && pt.x <= x1 - 4.0f * dpi_) return IDC_HAND;
-                if (std::fabs(pt.x - x0) <= edge || std::fabs(pt.x - x1) <= edge) return IDC_SIZEWE;
+            if (x1 < laneL || x0 > laneR) continue;
+            float hitL = std::max(laneL, x0 - edge);
+            float hitR = std::min(laneR, x1 + edge);
+            if (pt.x >= hitL && pt.x <= hitR) {
+                float visW = std::min(x1, laneR) - std::max(x0, laneL);
+                if (x1 <= laneR + 1.0f && visW >= 48.0f * dpi_ && pt.x >= x1 - 22.0f * dpi_ && pt.x <= x1 - 4.0f * dpi_) return IDC_HAND;
+                if ((x0 >= laneL - 1.0f && std::fabs(pt.x - x0) <= edge) ||
+                    (x1 <= laneR + 1.0f && std::fabs(pt.x - x1) <= edge)) return IDC_SIZEWE;
                 return IDC_SIZEALL;
             }
         }
         return IDC_ARROW;
+    }
+    if (timelineZoom_ > 1.001 && ptInF(pt, rcTimelineNav_)) {
+        if (ptInF(pt, rcTimelineResetBtn_)) return IDC_HAND;
+        if (pt.x >= rcTimelineScrollTrack_.left && pt.x <= rcTimelineScrollTrack_.right) return IDC_HAND;
     }
     return IDC_ARROW;
 }
@@ -3606,27 +3765,57 @@ void VideoEditorWindow::drawTimeline(ID2D1HwndRenderTarget* rt, ID2D1SolidColorB
         }
     }
 
-    // 1) 视频胶片缩略图轨 + 首尾修剪蓝柄 + 中间删减段
+    const float laneL = rcThumbLane_.left;
+    const float laneR = rcThumbLane_.right;
+
+    // 1) 视频胶片缩略图轨 + 首尾修剪蓝柄 + 中间删减段（严格裁剪在视口左右边界内，防止放大后溢出）
     br->SetColor(colorFromRGB(0x1E2028));
     rt->FillRoundedRectangle(D2D1::RoundedRect(rcThumbLane_, 6.0f * d, 6.0f * d), br);
-    if (!stripBmps_.empty()) {
-        float cellW = (rcThumbLane_.right - rcThumbLane_.left) / static_cast<float>(stripBmps_.size());
+
+    // 2) 运镜轨 / 变速轨底座（先画底座，再开 clip 绘制缩放后的内容，保证圆角边框干净）
+    auto drawLaneBg = [&](const D2D1_RECT_F& lr, const wchar_t* tag, bool emptyHint) {
+        br->SetColor(colorFromRGB(0x1B1D24));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(lr, 5.0f * d, 5.0f * d), br);
+        br->SetColor(colorFromRGB(0x2A2D38));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(lr, 5.0f * d, 5.0f * d), br, 1.0f * d);
+        if (emptyHint) {
+            fmtSmall_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            br->SetColor(colorFromRGB(0x64748B));
+            rt->DrawTextW(tag, static_cast<UINT32>(wcslen(tag)), fmtSmall_.Get(), lr, br);
+            fmtSmall_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+    };
+    drawLaneBg(rcZoomLane_, tr(StrId::EditorZoomHint), proj_.zooms.empty());
+    drawLaneBg(rcSpeedLane_, tr(StrId::EditorSpeed), proj_.speeds.empty());
+
+    rt->PushAxisAlignedClip(
+        D2D1::RectF(laneL, rcThumbLane_.top - 6.0f * d, laneR, rcSpeedLane_.bottom + 4.0f * d),
+        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    if (!stripBmps_.empty() && proj_.sourceDurationMs > 0) {
+        const double segDur = static_cast<double>(proj_.sourceDurationMs) / static_cast<double>(stripBmps_.size());
         for (size_t i = 0; i < stripBmps_.size(); ++i) {
-            D2D1_RECT_F trc = D2D1::RectF(rcThumbLane_.left + i * cellW, rcThumbLane_.top + 2.0f * d,
-                                          rcThumbLane_.left + (i + 1) * cellW, rcThumbLane_.bottom - 2.0f * d);
+            float sx0 = sourceMsToX(static_cast<int64_t>(std::llround(static_cast<double>(i) * segDur)));
+            float sx1 = sourceMsToX(static_cast<int64_t>(std::llround(static_cast<double>(i + 1) * segDur)));
+            if (sx1 < laneL || sx0 > laneR) continue;
+            D2D1_RECT_F trc = D2D1::RectF(sx0, rcThumbLane_.top + 2.0f * d,
+                                          sx1, rcThumbLane_.bottom - 2.0f * d);
             rt->DrawBitmap(stripBmps_[i].Get(), trc);
         }
     }
 
     float trimLx = sourceMsToX(proj_.trimStartMs);
     float trimRx = sourceMsToX(proj_.trimEndMs);
+    float visTrimL = std::clamp(trimLx, laneL, laneR);
+    float visTrimR = std::clamp(trimRx, laneL, laneR);
     br->SetColor(colorFromRGB(0x000000, 0.65f));
-    if (trimLx > rcThumbLane_.left) rt->FillRectangle(D2D1::RectF(rcThumbLane_.left, rcThumbLane_.top, trimLx, rcThumbLane_.bottom), br);
-    if (trimRx < rcThumbLane_.right) rt->FillRectangle(D2D1::RectF(trimRx, rcThumbLane_.top, rcThumbLane_.right, rcThumbLane_.bottom), br);
+    if (visTrimL > laneL) rt->FillRectangle(D2D1::RectF(laneL, rcThumbLane_.top, visTrimL, rcThumbLane_.bottom), br);
+    if (visTrimR < laneR) rt->FillRectangle(D2D1::RectF(visTrimR, rcThumbLane_.top, laneR, rcThumbLane_.bottom), br);
 
     for (int i = 0; i < static_cast<int>(proj_.cutRanges.size()); ++i) {
         float x0 = sourceMsToX(proj_.cutRanges[static_cast<size_t>(i)].startMs);
         float x1 = std::max(x0 + 12.0f * d, sourceMsToX(proj_.cutRanges[static_cast<size_t>(i)].endMs));
+        if (x1 < laneL - 6.0f * d || x0 > laneR + 6.0f * d) continue;
         bool sel = (selTrack_ == TrackCut && selIdx_ == i);
         D2D1_RECT_F cr = D2D1::RectF(x0, rcThumbLane_.top + 2.0f * d, x1, rcThumbLane_.bottom - 2.0f * d);
         br->SetColor(colorFromRGB(0xEF4444, sel ? 0.56f : 0.40f));
@@ -3643,39 +3832,33 @@ void VideoEditorWindow::drawTimeline(ID2D1HwndRenderTarget* rt, ID2D1SolidColorB
         rt->DrawLine(D2D1::Point2F(x1, cr.top + 9.0f * d), D2D1::Point2F(x1, cr.bottom - 9.0f * d), br, 1.3f * d);
     }
 
-    br->SetColor(colorFromRGB(0x3B82F6));
-    rt->DrawRectangle(D2D1::RectF(trimLx, rcThumbLane_.top, trimRx, rcThumbLane_.bottom), br, 2.0f * d);
-    D2D1_RECT_F hL = D2D1::RectF(trimLx - 5.0f * d, rcThumbLane_.top, trimLx + 5.0f * d, rcThumbLane_.bottom);
-    D2D1_RECT_F hR = D2D1::RectF(trimRx - 5.0f * d, rcThumbLane_.top, trimRx + 5.0f * d, rcThumbLane_.bottom);
-    rt->FillRoundedRectangle(D2D1::RoundedRect(hL, 4.0f * d, 4.0f * d), br);
-    rt->FillRoundedRectangle(D2D1::RoundedRect(hR, 4.0f * d, 4.0f * d), br);
-    br->SetColor(colorFromRGB(0xFFFFFF, 0.85f));
-    rt->DrawLine(D2D1::Point2F(trimLx, rcThumbLane_.top + 12.0f * d), D2D1::Point2F(trimLx, rcThumbLane_.bottom - 12.0f * d), br, 1.5f * d);
-    rt->DrawLine(D2D1::Point2F(trimRx, rcThumbLane_.top + 12.0f * d), D2D1::Point2F(trimRx, rcThumbLane_.bottom - 12.0f * d), br, 1.5f * d);
-
-    // 2) 运镜轨 / 变速轨底座（已彻底移除音频轨）
-    auto drawLaneBg = [&](const D2D1_RECT_F& lr, const wchar_t* tag, bool emptyHint) {
-        br->SetColor(colorFromRGB(0x1B1D24));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(lr, 5.0f * d, 5.0f * d), br);
-        br->SetColor(colorFromRGB(0x2A2D38));
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(lr, 5.0f * d, 5.0f * d), br, 1.0f * d);
-        if (emptyHint) {
-            fmtSmall_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            br->SetColor(colorFromRGB(0x64748B));
-            rt->DrawTextW(tag, static_cast<UINT32>(wcslen(tag)), fmtSmall_.Get(), lr, br);
-            fmtSmall_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        }
-    };
-    drawLaneBg(rcZoomLane_, tr(StrId::EditorZoomHint), proj_.zooms.empty());
-    drawLaneBg(rcSpeedLane_, tr(StrId::EditorSpeed), proj_.speeds.empty());
+    if (visTrimR > visTrimL) {
+        br->SetColor(colorFromRGB(0x3B82F6));
+        rt->DrawRectangle(D2D1::RectF(visTrimL, rcThumbLane_.top, visTrimR, rcThumbLane_.bottom), br, 2.0f * d);
+    }
+    if (trimLx >= laneL - 6.0f * d && trimLx <= laneR + 6.0f * d) {
+        br->SetColor(colorFromRGB(0x3B82F6));
+        D2D1_RECT_F hL = D2D1::RectF(trimLx - 5.0f * d, rcThumbLane_.top, trimLx + 5.0f * d, rcThumbLane_.bottom);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(hL, 4.0f * d, 4.0f * d), br);
+        br->SetColor(colorFromRGB(0xFFFFFF, 0.85f));
+        rt->DrawLine(D2D1::Point2F(trimLx, rcThumbLane_.top + 12.0f * d), D2D1::Point2F(trimLx, rcThumbLane_.bottom - 12.0f * d), br, 1.5f * d);
+    }
+    if (trimRx >= laneL - 6.0f * d && trimRx <= laneR + 6.0f * d) {
+        br->SetColor(colorFromRGB(0x3B82F6));
+        D2D1_RECT_F hR = D2D1::RectF(trimRx - 5.0f * d, rcThumbLane_.top, trimRx + 5.0f * d, rcThumbLane_.bottom);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(hR, 4.0f * d, 4.0f * d), br);
+        br->SetColor(colorFromRGB(0xFFFFFF, 0.85f));
+        rt->DrawLine(D2D1::Point2F(trimRx, rcThumbLane_.top + 12.0f * d), D2D1::Point2F(trimRx, rcThumbLane_.bottom - 12.0f * d), br, 1.5f * d);
+    }
 
     fmtSmall_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    // 运镜块（紫色圆角 + 倍率文字 + 右侧快捷 × 删除）
+    // 运镜块（紫色圆角 + 倍率文字 + 右侧快捷 × 删除；离屏剔除保 60fps）
     for (int i = 0; i < static_cast<int>(proj_.zooms.size()); ++i) {
         const auto& z = proj_.zooms[static_cast<size_t>(i)];
-        D2D1_RECT_F r = D2D1::RectF(sourceMsToX(z.startMs), rcZoomLane_.top + 2.0f * d,
-                                    sourceMsToX(z.endMs), rcZoomLane_.bottom - 2.0f * d);
-        if (r.right - r.left < 14.0f * d) r.right = r.left + 14.0f * d;
+        float x0 = sourceMsToX(z.startMs);
+        float x1 = std::max(x0 + 14.0f * d, sourceMsToX(z.endMs));
+        if (x1 < laneL || x0 > laneR) continue;
+        D2D1_RECT_F r = D2D1::RectF(x0, rcZoomLane_.top + 2.0f * d, x1, rcZoomLane_.bottom - 2.0f * d);
         bool sel = (selTrack_ == TrackZoom && selIdx_ == i);
         br->SetColor(colorFromRGB(z.isSuggestion ? 0x0EA5E9 : 0x7C6FF6, z.isSuggestion ? 0.65f : 0.92f));
         rt->FillRoundedRectangle(D2D1::RoundedRect(r, 5.0f * d, 5.0f * d), br);
@@ -3685,12 +3868,16 @@ void VideoEditorWindow::drawTimeline(ID2D1HwndRenderTarget* rt, ID2D1SolidColorB
         if (z.isSuggestion) swprintf_s(lbl, tr(StrId::EditorZoomAutoFmt), z.scale);
         else if (z.followCursor) swprintf_s(lbl, tr(StrId::EditorZoomFollowFmt), z.scale);
         else swprintf_s(lbl, L"%.1f×", z.scale);
-        D2D1_RECT_F trc = (r.right - r.left >= 52.0f * d)
-            ? D2D1::RectF(r.left + 6.0f * d, r.top, r.right - 20.0f * d, r.bottom)
-            : r;
+        float visL = std::max(x0, laneL);
+        float visR = std::min(x1, laneR);
+        float visW = visR - visL;
+        bool showCloseX = (x1 <= laneR + 1.0f && visW >= 48.0f * d);
+        D2D1_RECT_F trc = showCloseX
+            ? D2D1::RectF(visL + 6.0f * d, r.top, x1 - 20.0f * d, r.bottom)
+            : D2D1::RectF(visL, r.top, visR, r.bottom);
         br->SetColor(colorFromRGB(0xFFFFFF));
         rt->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)), fmtSmall_.Get(), trc, br);
-        if (r.right - r.left >= 48.0f * d) {
+        if (showCloseX) {
             float xx = r.right - 12.0f * d;
             float xy = (r.top + r.bottom) * 0.5f;
             float xr = 3.2f * d;
@@ -3700,12 +3887,13 @@ void VideoEditorWindow::drawTimeline(ID2D1HwndRenderTarget* rt, ID2D1SolidColorB
         }
     }
 
-    // 变速块（与运镜块视觉统一：右侧同样提供快捷 × 关闭删除按钮）
+    // 变速块（与运镜块视觉统一：右侧同样提供快捷 × 关闭删除按钮；离屏剔除）
     for (int i = 0; i < static_cast<int>(proj_.speeds.size()); ++i) {
         const auto& sp = proj_.speeds[static_cast<size_t>(i)];
-        D2D1_RECT_F r = D2D1::RectF(sourceMsToX(sp.startMs), rcSpeedLane_.top + 2.0f * d,
-                                    sourceMsToX(sp.endMs), rcSpeedLane_.bottom - 2.0f * d);
-        if (r.right - r.left < 14.0f * d) r.right = r.left + 14.0f * d;
+        float x0 = sourceMsToX(sp.startMs);
+        float x1 = std::max(x0 + 14.0f * d, sourceMsToX(sp.endMs));
+        if (x1 < laneL || x0 > laneR) continue;
+        D2D1_RECT_F r = D2D1::RectF(x0, rcSpeedLane_.top + 2.0f * d, x1, rcSpeedLane_.bottom - 2.0f * d);
         bool sel = (selTrack_ == TrackSpeed && selIdx_ == i);
         uint32_t c = (sp.speed >= 1.0f) ? 0xD97706 : 0x0891B2;
         br->SetColor(colorFromRGB(c, 0.88f));
@@ -3714,12 +3902,16 @@ void VideoEditorWindow::drawTimeline(ID2D1HwndRenderTarget* rt, ID2D1SolidColorB
         rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 5.0f * d, 5.0f * d), br, sel ? 1.8f * d : 1.0f * d);
         wchar_t lbl[48]{};
         swprintf_s(lbl, tr(StrId::EditorSpeedFmt), sp.speed);
-        D2D1_RECT_F trc = (r.right - r.left >= 52.0f * d)
-            ? D2D1::RectF(r.left + 6.0f * d, r.top, r.right - 20.0f * d, r.bottom)
-            : r;
+        float visL = std::max(x0, laneL);
+        float visR = std::min(x1, laneR);
+        float visW = visR - visL;
+        bool showCloseX = (x1 <= laneR + 1.0f && visW >= 48.0f * d);
+        D2D1_RECT_F trc = showCloseX
+            ? D2D1::RectF(visL + 6.0f * d, r.top, x1 - 20.0f * d, r.bottom)
+            : D2D1::RectF(visL, r.top, visR, r.bottom);
         br->SetColor(colorFromRGB(0xFFFFFF));
         rt->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)), fmtSmall_.Get(), trc, br);
-        if (r.right - r.left >= 48.0f * d) {
+        if (showCloseX) {
             float xx = r.right - 12.0f * d;
             float xy = (r.top + r.bottom) * 0.5f;
             float xr = 3.2f * d;
@@ -3730,12 +3922,50 @@ void VideoEditorWindow::drawTimeline(ID2D1HwndRenderTarget* rt, ID2D1SolidColorB
     }
     fmtSmall_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
 
-    // 贯穿 3 轨的白色播放头（直接按源时间 playSrcMs_ 定位，拖动可顺滑停在删减段内部查看画面）
+    // 贯穿 3 轨的白色播放头（直接按源时间 playSrcMs_ 定位，放大后仅在可视范围内绘制）
     float headX = sourceMsToX(playSrcMs_);
-    br->SetColor(colorFromRGB(0xFFFFFF));
-    rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(headX - 5.0f * d, rcThumbLane_.top - 4.0f * d,
-                                                           headX + 5.0f * d, rcThumbLane_.top + 3.0f * d), 2.5f * d, 2.5f * d), br);
-    rt->DrawLine(D2D1::Point2F(headX, rcThumbLane_.top), D2D1::Point2F(headX, rcSpeedLane_.bottom + 2.0f * d), br, 2.0f * d);
+    if (headX >= laneL - 6.0f * d && headX <= laneR + 6.0f * d) {
+        br->SetColor(colorFromRGB(0xFFFFFF));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(headX - 5.0f * d, rcThumbLane_.top - 4.0f * d,
+                                                               headX + 5.0f * d, rcThumbLane_.top + 3.0f * d), 2.5f * d, 2.5f * d), br);
+        rt->DrawLine(D2D1::Point2F(headX, rcThumbLane_.top), D2D1::Point2F(headX, rcSpeedLane_.bottom + 2.0f * d), br, 2.0f * d);
+    }
+
+    rt->PopAxisAlignedClip();
+
+    // 3) 底部时间轴视口导航行（未放大时显示淡灰提示；滚轮放大后亮起可拖滚动条 + 鲜明「XX× · 重置」胶囊按钮）
+    if (timelineZoom_ > 1.001) {
+        const float sr = (rcTimelineScrollTrack_.bottom - rcTimelineScrollTrack_.top) * 0.5f;
+        br->SetColor(colorFromRGB(0x1B1D24));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(rcTimelineScrollTrack_, sr, sr), br);
+        br->SetColor(colorFromRGB(0x2A2D38));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(rcTimelineScrollTrack_, sr, sr), br, 0.8f * d);
+
+        D2D1_RECT_F thumbRc = currentTimelineScrollThumbRect();
+        const bool scrollHot = (dragOp_ == DragTimelineScroll || hoverTimelineScroll_);
+        br->SetColor(colorFromRGB(scrollHot ? 0x38BDF8 : 0x475569));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(thumbRc, sr, sr), br);
+
+        // 鲜明青蓝胶囊按钮：点击一键重置 1.0× 全览
+        br->SetColor(colorFromRGB(hoverTimelineReset_ ? 0x0E4168 : 0x0C2D48));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(rcTimelineResetBtn_, 10.0f * d, 10.0f * d), br);
+        br->SetColor(colorFromRGB(hoverTimelineReset_ ? 0x7DD3FC : 0x38BDF8));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(rcTimelineResetBtn_, 10.0f * d, 10.0f * d), br, 1.2f * d);
+
+        wchar_t resetLbl[48]{};
+        if (timelineZoom_ >= 10.0) swprintf_s(resetLbl, tr(StrId::EditorTimelineResetIntFmt), timelineZoom_);
+        else swprintf_s(resetLbl, tr(StrId::EditorTimelineResetFmt), timelineZoom_);
+        fmtSmall_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        br->SetColor(colorFromRGB(0xE0F2FE));
+        rt->DrawTextW(resetLbl, static_cast<UINT32>(wcslen(resetLbl)), fmtSmall_.Get(), rcTimelineResetBtn_, br);
+        fmtSmall_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    } else {
+        const wchar_t* hint = tr(StrId::EditorTimelineZoomHint);
+        fmtSmall_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        br->SetColor(colorFromRGB(0x64748B, 0.78f));
+        rt->DrawTextW(hint, static_cast<UINT32>(wcslen(hint)), fmtSmall_.Get(), rcTimelineNav_, br);
+        fmtSmall_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
 }
 
 void VideoEditorWindow::drawBottomBar(ID2D1HwndRenderTarget* rt, ID2D1SolidColorBrush* br) {
@@ -4219,6 +4449,10 @@ LRESULT VideoEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                 redoEdit();
                 return 0;
             }
+            if (wp == '0' || wp == VK_NUMPAD0) {
+                resetTimelineView();
+                return 0;
+            }
         }
         if (wp == VK_SPACE) { togglePlay(); return 0; }
         if (wp == VK_DELETE || wp == VK_BACK) {
@@ -4248,6 +4482,7 @@ LRESULT VideoEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     }
     case WM_LBUTTONDOWN: {
         tooltip_.hide();
+        if (dragOp_ != DragNone) return 0;
         if (closePrompt_ != CpNone) {   // 卡片期间吞掉一切底层点击，只认按钮
             POINT ptC{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             const int n = (closePrompt_ == CpExporting) ? 2 : 3;
@@ -4509,15 +4744,19 @@ LRESULT VideoEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 
         // 4) 视频预览缩略图轨（唯一允许点击/拖动移动时间轴播放头的轨道，支持顺滑停在删减段内查看画面）
         if (ptInF(pt, rcThumbLane_)) {
+            const float laneL = rcThumbLane_.left, laneR = rcThumbLane_.right;
             for (int i = static_cast<int>(proj_.cutRanges.size()) - 1; i >= 0; --i) {
                 float cx0 = sourceMsToX(proj_.cutRanges[static_cast<size_t>(i)].startMs);
                 float cx1 = std::max(cx0 + 12.0f * dpi_, sourceMsToX(proj_.cutRanges[static_cast<size_t>(i)].endMs));
-                if (pt.x >= cx0 - edge && pt.x <= cx1 + edge) {
+                if (cx1 < laneL || cx0 > laneR) continue;
+                float hitL = std::max(laneL, cx0 - edge);
+                float hitR = std::min(laneR, cx1 + edge);
+                if (pt.x >= hitL && pt.x <= hitR) {
                     selTrack_ = TrackCut; selIdx_ = i; zoomPopoverOpen_ = false;
                     dragOrigStartMs_ = proj_.cutRanges[static_cast<size_t>(i)].startMs;
                     dragOrigEndMs_ = proj_.cutRanges[static_cast<size_t>(i)].endMs;
-                    if (std::fabs(pt.x - cx0) <= edge) dragOp_ = DragBlockLeft;
-                    else if (std::fabs(pt.x - cx1) <= edge) dragOp_ = DragBlockRight;
+                    if (cx0 >= laneL - 1.0f && std::fabs(pt.x - cx0) <= edge) dragOp_ = DragBlockLeft;
+                    else if (cx1 <= laneR + 1.0f && std::fabs(pt.x - cx1) <= edge) dragOp_ = DragBlockRight;
                     else dragOp_ = DragBlockMove;
                     hasDragSnap_ = true;
                     SetCapture(hwnd);
@@ -4527,8 +4766,8 @@ LRESULT VideoEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             }
             float lx = sourceMsToX(proj_.trimStartMs);
             float rx = sourceMsToX(proj_.trimEndMs);
-            if (std::fabs(pt.x - lx) <= 9.0f * dpi_) { dragOp_ = DragTrimLeft; hasDragSnap_ = true; SetCapture(hwnd); return 0; }
-            if (std::fabs(pt.x - rx) <= 9.0f * dpi_) { dragOp_ = DragTrimRight; hasDragSnap_ = true; SetCapture(hwnd); return 0; }
+            if (lx >= laneL - 9.0f * dpi_ && lx <= laneR + 9.0f * dpi_ && std::fabs(pt.x - lx) <= 9.0f * dpi_) { dragOp_ = DragTrimLeft; hasDragSnap_ = true; SetCapture(hwnd); return 0; }
+            if (rx >= laneL - 9.0f * dpi_ && rx <= laneR + 9.0f * dpi_ && std::fabs(pt.x - rx) <= 9.0f * dpi_) { dragOp_ = DragTrimRight; hasDragSnap_ = true; SetCapture(hwnd); return 0; }
             if (playing_) togglePlay();
             dragOp_ = DragPlayhead;
             SetCapture(hwnd);
@@ -4536,13 +4775,18 @@ LRESULT VideoEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             return 0;
         }
 
-        // 5) 运镜轨命中（仅操作已有块；空白处点击只取消选中，绝不移动时间轴播放头！）
+        // 5) 运镜轨命中（仅操作可视区内的已有块；空白处点击只取消选中，绝不移动时间轴播放头！）
         if (ptInF(pt, rcZoomLane_)) {
+            const float laneL = rcZoomLane_.left, laneR = rcZoomLane_.right;
             for (int i = static_cast<int>(proj_.zooms.size()) - 1; i >= 0; --i) {
                 float x0 = sourceMsToX(proj_.zooms[static_cast<size_t>(i)].startMs);
                 float x1 = std::max(x0 + 14.0f * dpi_, sourceMsToX(proj_.zooms[static_cast<size_t>(i)].endMs));
-                if (pt.x >= x0 - edge && pt.x <= x1 + edge) {
-                    if ((x1 - x0) >= 48.0f * dpi_ && pt.x >= x1 - 22.0f * dpi_ && pt.x <= x1 - 4.0f * dpi_) {
+                if (x1 < laneL || x0 > laneR) continue;
+                float hitL = std::max(laneL, x0 - edge);
+                float hitR = std::min(laneR, x1 + edge);
+                if (pt.x >= hitL && pt.x <= hitR) {
+                    float visW = std::min(x1, laneR) - std::max(x0, laneL);
+                    if (x1 <= laneR + 1.0f && visW >= 48.0f * dpi_ && pt.x >= x1 - 22.0f * dpi_ && pt.x <= x1 - 4.0f * dpi_) {
                         pushUndoSnapshot();
                         proj_.zooms.erase(proj_.zooms.begin() + i);
                         if (selTrack_ == TrackZoom) { selTrack_ = TrackNone; selIdx_ = -1; zoomPopoverOpen_ = false; }
@@ -4553,8 +4797,8 @@ LRESULT VideoEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                     proj_.zooms[static_cast<size_t>(i)].isSuggestion = false;
                     dragOrigStartMs_ = proj_.zooms[static_cast<size_t>(i)].startMs;
                     dragOrigEndMs_ = proj_.zooms[static_cast<size_t>(i)].endMs;
-                    if (std::fabs(pt.x - x0) <= edge) dragOp_ = DragBlockLeft;
-                    else if (std::fabs(pt.x - x1) <= edge) dragOp_ = DragBlockRight;
+                    if (x0 >= laneL - 1.0f && std::fabs(pt.x - x0) <= edge) dragOp_ = DragBlockLeft;
+                    else if (x1 <= laneR + 1.0f && std::fabs(pt.x - x1) <= edge) dragOp_ = DragBlockRight;
                     else dragOp_ = DragBlockMove;
                     hasDragSnap_ = true;
                     SetCapture(hwnd);
@@ -4574,11 +4818,16 @@ LRESULT VideoEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 
         // 6) 变速轨命中（支持点右侧 × 快速删除、左右边缘改时长、内部平移；空白处点击仅取消选中）
         if (ptInF(pt, rcSpeedLane_)) {
+            const float laneL = rcSpeedLane_.left, laneR = rcSpeedLane_.right;
             for (int i = static_cast<int>(proj_.speeds.size()) - 1; i >= 0; --i) {
                 float x0 = sourceMsToX(proj_.speeds[static_cast<size_t>(i)].startMs);
                 float x1 = std::max(x0 + 14.0f * dpi_, sourceMsToX(proj_.speeds[static_cast<size_t>(i)].endMs));
-                if (pt.x >= x0 - edge && pt.x <= x1 + edge) {
-                    if ((x1 - x0) >= 48.0f * dpi_ && pt.x >= x1 - 22.0f * dpi_ && pt.x <= x1 - 4.0f * dpi_) {
+                if (x1 < laneL || x0 > laneR) continue;
+                float hitL = std::max(laneL, x0 - edge);
+                float hitR = std::min(laneR, x1 + edge);
+                if (pt.x >= hitL && pt.x <= hitR) {
+                    float visW = std::min(x1, laneR) - std::max(x0, laneL);
+                    if (x1 <= laneR + 1.0f && visW >= 48.0f * dpi_ && pt.x >= x1 - 22.0f * dpi_ && pt.x <= x1 - 4.0f * dpi_) {
                         pushUndoSnapshot();
                         proj_.speeds.erase(proj_.speeds.begin() + i);
                         if (selTrack_ == TrackSpeed) { selTrack_ = TrackNone; selIdx_ = -1; }
@@ -4589,8 +4838,8 @@ LRESULT VideoEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                     selTrack_ = TrackSpeed; selIdx_ = i; zoomPopoverOpen_ = false;
                     dragOrigStartMs_ = proj_.speeds[static_cast<size_t>(i)].startMs;
                     dragOrigEndMs_ = proj_.speeds[static_cast<size_t>(i)].endMs;
-                    if (std::fabs(pt.x - x0) <= edge) dragOp_ = DragBlockLeft;
-                    else if (std::fabs(pt.x - x1) <= edge) dragOp_ = DragBlockRight;
+                    if (x0 >= laneL - 1.0f && std::fabs(pt.x - x0) <= edge) dragOp_ = DragBlockLeft;
+                    else if (x1 <= laneR + 1.0f && std::fabs(pt.x - x1) <= edge) dragOp_ = DragBlockRight;
                     else dragOp_ = DragBlockMove;
                     hasDragSnap_ = true;
                     SetCapture(hwnd);
@@ -4601,6 +4850,95 @@ LRESULT VideoEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             selTrack_ = TrackNone; selIdx_ = -1; zoomPopoverOpen_ = false;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        }
+
+        // 7) 底部时间轴视口导航行（放大态点击鲜明「重置」按钮一键回 1.0×，或拖动横向滚动条平移）
+        if (timelineZoom_ > 1.001 && ptInF(pt, rcTimelineNav_)) {
+            if (ptInF(pt, rcTimelineResetBtn_)) {
+                resetTimelineView();
+                return 0;
+            }
+            if (pt.x >= rcTimelineScrollTrack_.left && pt.x <= rcTimelineScrollTrack_.right) {
+                D2D1_RECT_F thumbRc = currentTimelineScrollThumbRect();
+                if (pt.x < thumbRc.left || pt.x > thumbRc.right) {
+                    // 点击空白槽直接将视口中心跳转到点击位置，并允许继续拖动
+                    const float trackW = std::max(1.0f, rcTimelineScrollTrack_.right - rcTimelineScrollTrack_.left);
+                    const float thumbW = thumbRc.right - thumbRc.left;
+                    const float travel = std::max(1.0f, trackW - thumbW);
+                    const float frac = std::clamp((static_cast<float>(pt.x) - rcTimelineScrollTrack_.left - thumbW * 0.5f) / travel, 0.0f, 1.0f);
+                    const double dur = static_cast<double>(std::max<int64_t>(1, proj_.sourceDurationMs));
+                    const double maxStart = std::max(0.0, dur - visibleTimelineDurationMs());
+                    timelineViewStartMs_ = static_cast<double>(frac) * maxStart;
+                    clampTimelineView();
+                }
+                dragOp_ = DragTimelineScroll;
+                dragStartPt_ = pt;
+                dragOrigViewStartMs_ = timelineViewStartMs_;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        if (closePrompt_ != CpNone || exporting_.load() || dragOp_ != DragNone) return 0;
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &pt);
+        // 弹层打开且指针在弹层内时屏蔽时间轴滚轮，防穿透
+        if (overlayPopoverOpen_ && ptInF(pt, rcOverlayPopover_)) return 0;
+        if (zoomPopoverOpen_ && ptInF(pt, rcZoomPopover_)) return 0;
+        if (!ptInF(pt, rcTrackArea_)) return 0;
+        const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+        if (delta == 0) return 0;
+        if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+            const double step = visibleTimelineDurationMs() * 0.15 * (-static_cast<double>(delta) / 120.0);
+            panTimelineByMs(step);
+        } else {
+            const double factor = std::pow(1.25, static_cast<double>(delta) / 120.0);
+            zoomTimelineAt(static_cast<float>(pt.x), factor);
+        }
+        return 0;
+    }
+    case WM_MOUSEHWHEEL: {
+        if (closePrompt_ != CpNone || exporting_.load() || dragOp_ != DragNone) return 0;
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &pt);
+        if (overlayPopoverOpen_ && ptInF(pt, rcOverlayPopover_)) return 0;
+        if (zoomPopoverOpen_ && ptInF(pt, rcZoomPopover_)) return 0;
+        if (!ptInF(pt, rcTrackArea_)) return 0;
+        const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+        if (delta != 0) {
+            const double step = visibleTimelineDurationMs() * 0.12 * (static_cast<double>(delta) / 120.0);
+            panTimelineByMs(step);
+        }
+        return 0;
+    }
+    case WM_RBUTTONDOWN: {
+        tooltip_.hide();
+        if (closePrompt_ != CpNone || exporting_.load() || dragOp_ != DragNone) return 0;
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (overlayPopoverOpen_ && ptInF(pt, rcOverlayPopover_)) return 0;
+        if (zoomPopoverOpen_ && ptInF(pt, rcZoomPopover_)) return 0;
+        if (timelineZoom_ > 1.001 && ptInF(pt, rcTrackArea_)) {
+            dragOp_ = DragTimelinePan;
+            dragStartPt_ = pt;
+            dragOrigViewStartMs_ = timelineViewStartMs_;
+            SetCapture(hwnd);
+            return 0;
+        }
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        if (dragOp_ == DragTimelinePan) {
+            finishActiveDrag(true);
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED: {
+        if (dragOp_ != DragNone) {
+            finishActiveDrag(false);
+            InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     }
@@ -4645,10 +4983,16 @@ LRESULT VideoEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                     for (int k = 0; k < 3; ++k) if (ptInF(pt, rcPopCurveBtns_[k])) { hc = k; break; }
                 }
             }
-            if (hb != hoverBtn_ || hz != hoverZoomCtrl_ || hc != hoverCurveBtn_) {
+            bool hReset = (timelineZoom_ > 1.001 && ptInF(pt, rcTimelineResetBtn_));
+            bool hScroll = (timelineZoom_ > 1.001 && ptInF(pt, rcTimelineNav_) &&
+                            pt.x >= rcTimelineScrollTrack_.left && pt.x <= rcTimelineScrollTrack_.right);
+            if (hb != hoverBtn_ || hz != hoverZoomCtrl_ || hc != hoverCurveBtn_ ||
+                hReset != hoverTimelineReset_ || hScroll != hoverTimelineScroll_) {
                 hoverBtn_ = hb;
                 hoverZoomCtrl_ = hz;
                 hoverCurveBtn_ = hc;
+                hoverTimelineReset_ = hReset;
+                hoverTimelineScroll_ = hScroll;
                 updateHoverTooltip(pt);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
@@ -4657,7 +5001,23 @@ LRESULT VideoEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             return 0;
         }
 
-        if (dragOp_ == DragPlayhead) {
+        if (dragOp_ == DragTimelineScroll) {
+            const float trackW = std::max(1.0f, rcTimelineScrollTrack_.right - rcTimelineScrollTrack_.left);
+            const D2D1_RECT_F thumbRc = currentTimelineScrollThumbRect();
+            const float travel = std::max(1.0f, trackW - (thumbRc.right - thumbRc.left));
+            const double dur = static_cast<double>(std::max<int64_t>(1, proj_.sourceDurationMs));
+            const double maxStart = std::max(0.0, dur - visibleTimelineDurationMs());
+            const double deltaMs = (static_cast<double>(pt.x - dragStartPt_.x) / static_cast<double>(travel)) * maxStart;
+            timelineViewStartMs_ = dragOrigViewStartMs_ + deltaMs;
+            clampTimelineView();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (dragOp_ == DragTimelinePan) {
+            const double trackW = std::max(1.0, static_cast<double>(rcThumbLane_.right - rcThumbLane_.left));
+            const double deltaMs = -(static_cast<double>(pt.x - dragStartPt_.x) / trackW) * visibleTimelineDurationMs();
+            timelineViewStartMs_ = dragOrigViewStartMs_ + deltaMs;
+            clampTimelineView();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (dragOp_ == DragPlayhead) {
             // 源时间直接追帧，顺滑停在删减段内查看画面
             seekSourceMs(xToSourceMs(static_cast<float>(pt.x)));
         } else if (dragOp_ == DragTrimLeft) {
@@ -4783,8 +5143,8 @@ LRESULT VideoEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             proj_.crop = c;
             InvalidateRect(hwnd, nullptr, FALSE);
         } else if (selIdx_ >= 0) {
-            float trackW = std::max(1.0f, rcThumbLane_.right - rcThumbLane_.left);
-            int64_t deltaSrc = static_cast<int64_t>(std::llround((static_cast<float>(pt.x - dragStartPt_.x) / trackW) * static_cast<float>(proj_.sourceDurationMs)));
+            double trackW = std::max(1.0, static_cast<double>(rcThumbLane_.right - rcThumbLane_.left));
+            int64_t deltaSrc = static_cast<int64_t>(std::llround((static_cast<double>(pt.x - dragStartPt_.x) / trackW) * visibleTimelineDurationMs()));
 
             auto applySpanNonOverlapping = [&](int64_t& s, int64_t& e, int64_t lb, int64_t rb, int64_t minDur) {
                 int64_t dur = dragOrigEndMs_ - dragOrigStartMs_;
@@ -4834,27 +5194,14 @@ LRESULT VideoEditorWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         hoverZoomCtrl_ = -1;
         hoverCurveBtn_ = -1;
         hoverCloseBtn_ = -1;
+        hoverTimelineReset_ = false;
+        hoverTimelineScroll_ = false;
         tooltip_.hide();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONUP:
-        if (dragOp_ != DragNone) {
-            if (dragOp_ == DragFollowSmoothSlider || dragOp_ == DragMotionBlurSlider) {
-                persistZoomPrefs();
-            } else if (dragOp_ == DragCamSizeSlider) {
-                persistOverlayPrefs();
-            }
-            if (hasDragSnap_) {
-                auto after = captureSnapshot();
-                if (!snapshotsEqual(dragBeforeSnap_, after)) {
-                    undoStack_.push_back(std::move(dragBeforeSnap_));
-                    if (undoStack_.size() > 50) undoStack_.erase(undoStack_.begin());
-                    redoStack_.clear();
-                }
-                hasDragSnap_ = false;
-            }
-            dragOp_ = DragNone;
-            ReleaseCapture();
+        if (dragOp_ != DragNone && dragOp_ != DragTimelinePan) {
+            finishActiveDrag(true);
         }
         return 0;
     case WM_CLOSE: {
