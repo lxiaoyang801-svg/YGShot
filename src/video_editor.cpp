@@ -1803,8 +1803,10 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
         // gpuComp 声明在 reader / camReader 之前，确保析构时先释放共享 IMFDXGIDeviceManager 的解码器再释放 D3D 设备
         GpuFrameCompositor gpuComp;
         bool useGpuComp = false;
+        bool gpuCompInitTried = false;
         bool useGpuVideoPipe = false;
         if (!asGif && !nv12Candidate) {
+            gpuCompInitTried = true;
             useGpuComp = gpuComp.init(outW, outH);
         }
 
@@ -1899,7 +1901,8 @@ void VideoEditorWindow::exportWorker(VideoEditProject snap, AppSettings settings
             };
 
             // 导出管线：D3D11 + Direct2D GPU 离屏合成（支持源纹理帧 ID 去重，无可用硬件设备自动透明回退 CPU 渲染）
-            if (!useGpuComp && !canAlwaysBypass) {
+            if (!useGpuComp && !gpuCompInitTried && !canAlwaysBypass) {
+                gpuCompInitTried = true;
                 useGpuComp = gpuComp.init(outW, outH);
             }
 

@@ -476,8 +476,34 @@ bool GpuFrameCompositor::init(int outW, int outH) {
     outH_ = outH;
     ready_ = true;
 
+    // 色彩往返自检 A（D2D 离屏 BGRA 读回）：
+    // 用已知蓝青色 (R=40, G=140, B=220) 检测虚拟机/异常驱动是否把 BGRA/RGBA 通道反置或渲染损坏；
+    // 若失败立即释放并退回纯 CPU 渲染路径，避免导出偏色发红。
+    constexpr int kTestR = 40;
+    constexpr int kTestG = 140;
+    constexpr int kTestB = 220;
+    auto checkBgraReadback = [&](int tol) -> bool {
+        D3D11_BOX box{ 0, 0, 0, 16, 16, 1 };
+        d3dCtx_->CopySubresourceRegion(stagingTex_.Get(), 0, 0, 0, 0, rtTex_.Get(), 0, &box);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(d3dCtx_->Map(stagingTex_.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+            return false;
+        }
+        const uint8_t* px = static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(8) * mapped.RowPitch + 8 * 4;
+        const int b = px[0], g = px[1], r = px[2];
+        d3dCtx_->Unmap(stagingTex_.Get(), 0);
+        return std::abs(b - kTestB) <= tol && std::abs(g - kTestG) <= tol && std::abs(r - kTestR) <= tol;
+    };
+
+    dc_->BeginDraw();
+    dc_->Clear(D2D1::ColorF(kTestR / 255.0f, kTestG / 255.0f, kTestB / 255.0f, 1.0f));
+    if (FAILED(dc_->EndDraw()) || !checkBgraReadback(8)) {
+        release();
+        return false;
+    }
+
     // 尝试初始化全 GPU 视频闭环（IMFDXGIDeviceManager + ID3D11VideoProcessor + NV12 环形池）。
-    // 任意一步在老旧显卡/虚拟机上失败均静默降级（gpuVideoPipeReady_ = false），不影响原有 D2D 合成路径。
+    // 任意一步在老旧显卡/虚拟机上失败（含色彩往返自检异常）均静默降级（gpuVideoPipeReady_ = false），不影响原有 D2D 合成路径。
     if (hasVideoSupport && (outW & 1) == 0 && (outH & 1) == 0) {
         UINT resetToken = 0;
         const bool mgrOk = SUCCEEDED(MFCreateDXGIDeviceManager(&resetToken, dxgiMgr_.ReleaseAndGetAddressOf())) &&
@@ -552,10 +578,74 @@ bool GpuFrameCompositor::init(int outW, int outH) {
                 yuvCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
                 vctx_->VideoProcessorSetStreamColorSpace(vpOut_.Get(), 0, &rgbCs);
                 vctx_->VideoProcessorSetOutputColorSpace(vpOut_.Get(), &yuvCs);
-                gpuVideoPipeReady_ = true;
+
+                // 色彩往返自检 B（ID3D11VideoProcessor 双向 NV12<->BGRA 闭环校验）：
+                // 虚拟机虚拟显卡（VMware/VirtualBox/Hyper-V 等）常在 VideoProcessorBlt 中返回 S_OK 但将 U/V 或 R/B 通道反置，
+                // 导致运镜段整体发红变色；此处用上面已画好纯蓝青色 (R=40,G=140,B=220) 的 rtTex_ 做一次真实像素验算，
+                // 正常物理显卡 BT.601 理论值 (Y=118,U=178,V=78) 误差 <= 8，通道互换误差高达 90+，容差 +-20 可稳定拦截通道反置/严重量程错乱且不误杀正常显卡。
+                RECT outRc{ 0, 0, outW, outH };
+                vctx_->VideoProcessorSetStreamSourceRect(vpOut_.Get(), 0, TRUE, &outRc);
+                vctx_->VideoProcessorSetStreamDestRect(vpOut_.Get(), 0, TRUE, &outRc);
+                vctx_->VideoProcessorSetOutputTargetRect(vpOut_.Get(), TRUE, &outRc);
+                D3D11_VIDEO_PROCESSOR_STREAM outSt{};
+                outSt.Enable = TRUE;
+                outSt.pInputSurface = ivRtBgra_.Get();
+                bool colorOk = SUCCEEDED(vctx_->VideoProcessorBlt(vpOut_.Get(), ovNv12Out_[0].Get(), 0, 1, &outSt));
+                if (colorOk) {
+                    d3dCtx_->CopyResource(nv12StagingTex_.Get(), nv12OutPool_[0].Get());
+                    D3D11_MAPPED_SUBRESOURCE mapped{};
+                    if (SUCCEEDED(d3dCtx_->Map(nv12StagingTex_.Get(), 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+                        const uint8_t* sp = static_cast<const uint8_t*>(mapped.pData);
+                        const int yVal = sp[static_cast<size_t>(8) * mapped.RowPitch + 8];
+                        const uint8_t* uvRow = sp + static_cast<size_t>(outH) * mapped.RowPitch + static_cast<size_t>(4) * mapped.RowPitch;
+                        const int uVal = uvRow[8];
+                        const int vVal = uvRow[9];
+                        d3dCtx_->Unmap(nv12StagingTex_.Get(), 0);
+                        colorOk = (std::abs(yVal - 118) <= 20 && std::abs(uVal - 178) <= 20 && std::abs(vVal - 78) <= 20);
+                    } else {
+                        colorOk = false;
+                    }
+                }
+                if (colorOk) {
+                    if (!ensureGpuInputPipe(srcGpuPipe_, outW, outH, outW, outH)) {
+                        colorOk = false;
+                    } else {
+                        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+                        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                        ivd.Texture2D.MipSlice = 0;
+                        ivd.Texture2D.ArraySlice = 0;
+                        ComPtr<ID3D11VideoProcessorInputView> iv;
+                        // 仅在驱动允许将 RENDER_TARGET NV12 纹理作为 InputView 时执行反向验色，避免因 BindFlags 差异误杀正常显卡
+                        if (SUCCEEDED(vdev_->CreateVideoProcessorInputView(nv12OutPool_[0].Get(), srcGpuPipe_.vpEnum.Get(), &ivd, iv.GetAddressOf())) && iv) {
+                            vctx_->VideoProcessorSetStreamSourceRect(srcGpuPipe_.vp.Get(), 0, TRUE, &outRc);
+                            vctx_->VideoProcessorSetStreamDestRect(srcGpuPipe_.vp.Get(), 0, TRUE, &outRc);
+                            vctx_->VideoProcessorSetOutputTargetRect(srcGpuPipe_.vp.Get(), TRUE, &outRc);
+                            D3D11_VIDEO_PROCESSOR_STREAM inSt{};
+                            inSt.Enable = TRUE;
+                            inSt.pInputSurface = iv.Get();
+                            if (FAILED(vctx_->VideoProcessorBlt(srcGpuPipe_.vp.Get(), srcGpuPipe_.ovBgra.Get(), 0, 1, &inSt))) {
+                                colorOk = false;
+                            } else {
+                                dc_->BeginDraw();
+                                dc_->Clear(colorFromRGB(0x000000));
+                                D2D1_RECT_F rcF = D2D1::RectF(0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH));
+                                dc_->DrawBitmap(srcGpuPipe_.d2dBmp.Get(), rcF, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &rcF);
+                                if (FAILED(dc_->EndDraw()) || !checkBgraReadback(20)) {
+                                    colorOk = false;
+                                }
+                            }
+                        }
+                        srcGpuPipe_.lastFrameId = 0;
+                    }
+                }
+                if (colorOk) {
+                    gpuVideoPipeReady_ = true;
+                }
             }
         }
         if (!gpuVideoPipeReady_) {
+            camGpuPipe_.reset();
+            srcGpuPipe_.reset();
             nv12StagingTex_.Reset();
             for (int i = 0; i < kNv12PoolSize; ++i) {
                 ovNv12Out_[i].Reset();
@@ -723,7 +813,7 @@ bool GpuFrameCompositor::composeFrame(const VideoEditProject& proj,
 }
 
 bool GpuFrameCompositor::ensureGpuInputPipe(GpuInputPipe& pipe, int texW, int texH, int visW, int visH) {
-    if (!gpuVideoPipeReady_ || !vdev_ || !vctx_ || !dc_ || texW <= 0 || texH <= 0 || visW <= 0 || visH <= 0) return false;
+    if (!vdev_ || !vctx_ || !dc_ || texW <= 0 || texH <= 0 || visW <= 0 || visH <= 0) return false;
     if (pipe.vp && pipe.bgraTex && pipe.ovBgra && pipe.d2dBmp &&
         pipe.texW == texW && pipe.texH == texH && pipe.visW == visW && pipe.visH == visH) {
         return true;
