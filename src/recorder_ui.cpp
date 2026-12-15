@@ -11,7 +11,8 @@ constexpr wchar_t kRecSelClass[]     = L"YGShot_RecSelectOverlay";
 constexpr wchar_t kRecFrameClass[]   = L"YGShot_RecFrameWindow";
 constexpr wchar_t kRecBarClass[]     = L"YGShot_RecBarWindow";
 constexpr wchar_t kRecSetClass[]     = L"YGShot_RecSettingsWindow";
-constexpr wchar_t kModernMenuClass[] = L"YGShot_ModernPopupMenu";
+constexpr wchar_t kModernMenuClass[]         = L"YGShot_ModernPopupMenu";
+constexpr wchar_t kModernMenuNoShadowClass[] = L"YGShot_ModernPopupMenuNoShadow";
 constexpr wchar_t kModernTipClass[]  = L"YGShot_ModernTooltip";
 constexpr wchar_t kFloatToastClass[] = L"YGShot_FloatingToast";
 
@@ -370,18 +371,22 @@ void drawBarVectorIcon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, ID2D1Str
 // ==================== 共享现代弹出菜单 / 悬浮 Tooltip / 界面内 Toast ====================
 
 int showModernPopupMenu(HWND owner, POINT screenPt, const std::vector<std::wstring>& items,
-                        int curIdx, float dpi, bool darkTheme, int minWidthPx, bool alignAbove) {
+                        int curIdx, float dpi, bool darkTheme, int minWidthPx, bool alignAbove,
+                        bool excludeFromCapture) {
     if (items.empty() || !gfx().init()) return -1;
     const float d = std::max(1.0f, dpi);
 
     HINSTANCE hInst = owner ? reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(owner, GWLP_HINSTANCE)) : GetModuleHandleW(nullptr);
+    // 防入镜模式下必须禁用 CS_DROPSHADOW：系统会为 CS_DROPSHADOW 另建独立的 SysShadow 窗口，
+    // 该窗口不会继承菜单的 WDA_EXCLUDEFROMCAPTURE，会导致录像里菜单消失但残留一块黑阴影。
+    const wchar_t* menuCls = excludeFromCapture ? kModernMenuNoShadowClass : kModernMenuClass;
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = modernMenuWndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.style = CS_DROPSHADOW;
-    wc.lpszClassName = kModernMenuClass;
+    wc.style = excludeFromCapture ? 0u : CS_DROPSHADOW;
+    wc.lpszClassName = menuCls;
     RegisterClassExW(&wc);
 
     ModernMenuState st;
@@ -438,17 +443,30 @@ int showModernPopupMenu(HWND owner, POINT screenPt, const std::vector<std::wstri
 
     st.hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-        kModernMenuClass, L"",
-        WS_POPUP | WS_VISIBLE,
+        menuCls, L"",
+        WS_POPUP,
         x, y, st.width, st.height,
         owner, nullptr, hInst, &st);
     if (!st.hwnd) return -1;
 
     int corner = 2;
     DwmSetWindowAttribute(st.hwnd, 33, &corner, sizeof(corner));
+    if (excludeFromCapture) {
+        SetWindowDisplayAffinity(st.hwnd, 0x00000011u);
+    }
+    ShowWindow(st.hwnd, SW_SHOW);
     SetForegroundWindow(st.hwnd);
     InvalidateRect(st.hwnd, nullptr, FALSE);
     UpdateWindow(st.hwnd);
+    if (excludeFromCapture) {
+        // 等待 DWM 完成首次合成后再补设并读回校验，与 ModernTooltip / scroll_capture 保持一致
+        DwmFlush();
+        SetWindowDisplayAffinity(st.hwnd, 0x00000011u);
+        DWORD curAff = 0;
+        if (!GetWindowDisplayAffinity(st.hwnd, &curAff) || curAff != 0x00000011u) {
+            SetWindowDisplayAffinity(st.hwnd, 0x00000011u);
+        }
+    }
 
     gModernMenuOpenCount.fetch_add(1);
     MSG msg{};
@@ -980,7 +998,7 @@ void RecorderSession::updateBarTooltip(int btnIdx) {
     POINT pt{ static_cast<LONG>((r.left + r.right) * 0.5f), static_cast<LONG>(r.top) };
     ClientToScreen(barHwnd_, &pt);
     // 录制中且工具条不入镜：提示同样排除出捕获（每次显示补设一次，见 ModernTooltip::show）
-    tooltip_.show(hInst_, pt, tip, dpi_, true, isRec && !settings_.recBarInCapture);
+    tooltip_.show(hInst_, pt, tip, dpi_, true, (isRec || starting_.load()) && !settings_.recBarInCapture);
 }
 
 // ==================== 阶段 0：复刻截图（不启用智能选区）稳重顶层窗口吸附 + 自由框选 ====================
@@ -1477,7 +1495,8 @@ void RecorderSession::startRecording() {
     closeSettingsDialog();
 
     // 采集线程一开跑就出帧，防入镜不能等启动回调（实测会在开头 0.1 秒被完整录进去）：
-    // 这里在启动线程之前就把工具条排除出捕获，失败时由 onStartFinished 恢复。
+    // 这里在启动线程之前就把红/黄选区框（始终）与工具条（按开关）排除出捕获，失败时由 onStartFinished 恢复。
+    if (frameHwnd_) SetWindowDisplayAffinity(frameHwnd_, 0x00000011u);
     if (!settings_.recBarInCapture && barHwnd_) SetWindowDisplayAffinity(barHwnd_, 0x00000011u);
 
     // 若已开窗口跟随但在点击录制前窗口已失效，先明确提示并自动回退区域录制
@@ -1522,6 +1541,7 @@ void RecorderSession::startRecording() {
     starting_.store(true);
     startResult_.store(0);
     recorder_.resetStartCancel();
+    if (frameHwnd_) drawFrameD2D(); // 启动瞬间同步把选区框外扩到 recRc_ 外部，兜底不支持 WDA 的首帧采集
     recClickTick_ = GetTickCount64(); // 计时锚点＝点击瞬间：启动期间秒表照样在走
     lastBarSec_ = -1;
     lastBlinkPhase_ = -1;
@@ -1553,6 +1573,10 @@ void RecorderSession::onStartFinished(bool ok) {
     } else {
         recorder_.detachInputHooks();
         cameraWin_.setExcludeFromCapture(false);
+        if (frameHwnd_) {
+            SetWindowDisplayAffinity(frameHwnd_, 0x00000000u); // 没录起来：恢复可截屏
+            drawFrameD2D();
+        }
         if (barHwnd_) SetWindowDisplayAffinity(barHwnd_, 0x00000000u); // 没录起来：恢复可截屏
         if (!recorder_.isStartCancelled()) {
             std::wstring err = recorder_.lastError();
@@ -1703,12 +1727,18 @@ void RecorderSession::drawFrameD2D() {
                 frameDcRt_->DrawRectangle(D2D1::RectF(x0, y0, x1, y1), frameBrush_.Get(), 10.0f * d);
             }
 
-            // 选区外框柔和外轮廓 + 抗锯齿主框线
+            // 选区外框柔和外轮廓 + 抗锯齿主框线：
+            // 录制态与启动态整体外扩到 recRc_ 外部至少 +1px，确保即便在不支持 WDA_EXCLUDEFROMCAPTURE 的 GDI/虚拟机环境下，
+            // 物理像素也绝不侵入录屏画面四边（仍稳稳落在 framePad_=8dp 窗口安全余量内）。
+            const bool excludeBorder = isRec || starting_.load();
             const float strokeW = isRec ? std::max(2.0f, 2.0f * d) : std::max(2.0f, 2.2f * d);
+            const float outerW = strokeW + 1.4f * d;
+            const float outset = excludeBorder ? (outerW * 0.5f + 1.0f) : 0.5f;
+            const D2D1_RECT_F borderRc = D2D1::RectF(x0 - outset, y0 - outset, x1 + outset, y1 + outset);
             frameBrush_->SetColor(colorFromRGB(0x000000, 0.35f));
-            frameDcRt_->DrawRectangle(D2D1::RectF(x0 - 0.5f, y0 - 0.5f, x1 + 0.5f, y1 + 0.5f), frameBrush_.Get(), strokeW + 1.4f * d);
+            frameDcRt_->DrawRectangle(borderRc, frameBrush_.Get(), outerW);
             frameBrush_->SetColor(colorFromRGB(lineRgb, 1.0f));
-            frameDcRt_->DrawRectangle(D2D1::RectF(x0 - 0.5f, y0 - 0.5f, x1 + 0.5f, y1 + 0.5f), frameBrush_.Get(), strokeW);
+            frameDcRt_->DrawRectangle(borderRc, frameBrush_.Get(), strokeW);
 
             // 录前 8 个 Direct2D 抗锯齿圆点手柄（外阴影 + 青蓝实心圆 + 白色平滑描边）
             if (!isRec) {
@@ -2183,7 +2213,8 @@ LRESULT RecorderSession::handleBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 POINT sp{ static_cast<LONG>(fr.left), static_cast<LONG>(fr.bottom + 4.0f * dpi_) };
                 ClientToScreen(hwnd, &sp);
                 int minW = static_cast<int>(std::lround(std::max(fr.right - fr.left, 96.0f * dpi_)));
-                int sel = showModernPopupMenu(hwnd, sp, { L"MP4", L"GIF" }, settings_.recFormat, dpi_, true, minW, false);
+                const bool excludePopup = (recorder_.isRecording() || starting_.load()) && !settings_.recBarInCapture;
+                int sel = showModernPopupMenu(hwnd, sp, { L"MP4", L"GIF" }, settings_.recFormat, dpi_, true, minW, false, excludePopup);
                 if (sel >= 0 && sel != settings_.recFormat) {
                     settings_.recFormat = sel;
                     persistSettings();
@@ -2294,17 +2325,18 @@ void RecorderSession::openSettingsDialog() {
     int sx = mon.left + (rectW(mon) - sw) / 2;
     int sy = std::max<int>(mon.top + 8, mon.top + (rectH(mon) - sh) / 2);
 
+    const bool excludeSet = (recorder_.isRecording() || starting_.load()) && !settings_.recBarInCapture;
     setHwnd_ = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kRecSetClass, tr(StrId::RecSettingsTitle),
-        WS_POPUP | WS_VISIBLE,
+        WS_POPUP,
         sx, sy, sw, sh,
         barHwnd_, nullptr, hInst_, this);
     if (!setHwnd_) return;
     int corner = 2;
     DwmSetWindowAttribute(setHwnd_, 33, &corner, sizeof(corner));
-    // 录制中打开设置：跟随工具条开关，默认不进入录像
-    if (recorder_.isRecording() && !settings_.recBarInCapture) SetWindowDisplayAffinity(setHwnd_, 0x00000011u);
+    // 录制中打开设置：跟随工具条开关，默认不进入录像（显示前先设，防首帧闪入镜）
+    if (excludeSet) SetWindowDisplayAffinity(setHwnd_, 0x00000011u);
 
     gfx().dwrite->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 17.0f * dpi_, L"zh-CN", fmtTitle_.ReleaseAndGetAddressOf());
@@ -2321,7 +2353,17 @@ void RecorderSession::openSettingsDialog() {
         gfx().d2d->CreateStrokeStyle(sp, nullptr, 0, roundStroke_.ReleaseAndGetAddressOf());
     }
 
+    ShowWindow(setHwnd_, SW_SHOW);
     InvalidateRect(setHwnd_, nullptr, FALSE);
+    UpdateWindow(setHwnd_);
+    if (excludeSet) {
+        DwmFlush();
+        SetWindowDisplayAffinity(setHwnd_, 0x00000011u);
+        DWORD curAff = 0;
+        if (!GetWindowDisplayAffinity(setHwnd_, &curAff) || curAff != 0x00000011u) {
+            SetWindowDisplayAffinity(setHwnd_, 0x00000011u);
+        }
+    }
 }
 
 void RecorderSession::closeSettingsDialog() {
@@ -2698,7 +2740,8 @@ LRESULT RecorderSession::handleSettingsMsg(HWND hwnd, UINT msg, WPARAM wp, LPARA
             POINT sp{ static_cast<LONG>(r.left), static_cast<LONG>(r.bottom + 4.0f * dpi_) };
             ClientToScreen(hwnd, &sp);
             int wPx = static_cast<int>(std::lround(r.right - r.left));
-            return showModernPopupMenu(hwnd, sp, opts, cur, dpi_, true, wPx, false);
+            const bool excludePopup = (recorder_.isRecording() || starting_.load()) && !settings_.recBarInCapture;
+            return showModernPopupMenu(hwnd, sp, opts, cur, dpi_, true, wPx, false, excludePopup);
         };
         if (ptInF(pt, rcSetRes_)) {
             int sel = popupFor(rcSetRes_, { tr(StrId::RecOrigSize), L"1080p", L"720p" }, settings_.recResolution);

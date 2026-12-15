@@ -11,7 +11,8 @@ namespace yg {
 // 现代 Direct2D 抗锯齿圆角自绘弹出菜单（浅色/深色主题匹配，彻底替代系统复古直角 TrackPopupMenu）
 // screenPt 为屏幕坐标锚点；alignAbove=true 时在锚点上方弹出（如底栏按钮），否则在下方弹出
 int showModernPopupMenu(HWND owner, POINT screenPt, const std::vector<std::wstring>& items,
-                        int curIdx, float dpi, bool darkTheme, int minWidthPx = 0, bool alignAbove = false);
+                        int curIdx, float dpi, bool darkTheme, int minWidthPx = 0, bool alignAbove = false,
+                        bool excludeFromCapture = false);
 
 // 共享 Direct2D 深色圆角悬浮提示气泡（供录屏工具条、剪辑窗口复用，零重复造轮子）
 class ModernTooltip {
