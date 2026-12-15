@@ -1716,13 +1716,14 @@ void RecorderSession::drawFrameD2D() {
             const float x1 = static_cast<float>(fw - framePad_);
             const float y1 = static_cast<float>(fh - framePad_);
             const bool isRec = recorder_.isRecording();
+            const bool excludeBorder = isRec || starting_.load();
             const uint32_t lineRgb = isRec ? (recorder_.isPaused() ? 0xF59E0Bu : 0xEF4444u) : 0x38BDF8u;
 
             frameDcRt_->BeginDraw();
             frameDcRt_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
             // 录前微调态：在边框周围绘制极淡肉眼不可见的 10dp 宽命中带（alpha = 0.012），保证鼠标容易抓住四边，中间完全穿透
-            if (!isRec) {
+            if (!excludeBorder) {
                 frameBrush_->SetColor(colorFromRGB(0x38BDF8, 0.012f));
                 frameDcRt_->DrawRectangle(D2D1::RectF(x0, y0, x1, y1), frameBrush_.Get(), 10.0f * d);
             }
@@ -1730,7 +1731,6 @@ void RecorderSession::drawFrameD2D() {
             // 选区外框柔和外轮廓 + 抗锯齿主框线：
             // 录制态与启动态整体外扩到 recRc_ 外部至少 +1px，确保即便在不支持 WDA_EXCLUDEFROMCAPTURE 的 GDI/虚拟机环境下，
             // 物理像素也绝不侵入录屏画面四边（仍稳稳落在 framePad_=8dp 窗口安全余量内）。
-            const bool excludeBorder = isRec || starting_.load();
             const float strokeW = isRec ? std::max(2.0f, 2.0f * d) : std::max(2.0f, 2.2f * d);
             const float outerW = strokeW + 1.4f * d;
             const float outset = excludeBorder ? (outerW * 0.5f + 1.0f) : 0.5f;
@@ -1740,8 +1740,8 @@ void RecorderSession::drawFrameD2D() {
             frameBrush_->SetColor(colorFromRGB(lineRgb, 1.0f));
             frameDcRt_->DrawRectangle(borderRc, frameBrush_.Get(), strokeW);
 
-            // 录前 8 个 Direct2D 抗锯齿圆点手柄（外阴影 + 青蓝实心圆 + 白色平滑描边）
-            if (!isRec) {
+            // 录前 8 个 Direct2D 抗锯齿圆点手柄（外阴影 + 青蓝实心圆 + 白色平滑描边；启动/录制瞬间即隐藏，防侵入选区或错位）
+            if (!excludeBorder) {
                 const float xm = (x0 + x1) * 0.5f;
                 const float ym = (y0 + y1) * 0.5f;
                 const D2D1_POINT_2F pts[8] = {
