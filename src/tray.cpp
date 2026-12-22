@@ -166,7 +166,8 @@ void TrayManager::showBalloon(const wchar_t* title, const wchar_t* body) {
 }
 
 void TrayManager::showContextMenu(HWND msgHwnd, bool hasPins, bool pinsHidden, bool hasClickThrough,
-                                  const std::wstring& capHk, const std::wstring& canHk, const std::wstring& recHk) {
+                                  const std::wstring& capHk, const std::wstring& canHk, const std::wstring& recHk,
+                                  const std::wstring& pinClipHk, const std::wstring& colHk) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
@@ -176,12 +177,16 @@ void TrayManager::showContextMenu(HWND msgHwnd, bool hasPins, bool pinsHidden, b
     if (!canHk.empty()) canLbl += L"\t" + canHk;
     std::wstring recLbl = tr(StrId::TrayRecord);
     if (!recHk.empty()) recLbl += L"\t" + recHk;
+    std::wstring pinClipLbl = tr(StrId::TrayPinClipboard);
+    if (!pinClipHk.empty()) pinClipLbl += L"\t" + pinClipHk;
+    std::wstring colLbl = tr(StrId::TrayCollection);
+    if (!colHk.empty()) colLbl += L"\t" + colHk;
 
     AppendMenuW(menu, MF_STRING, IDM_TRAY_CAPTURE, capLbl.c_str());
     AppendMenuW(menu, MF_STRING, IDM_TRAY_PRESENTER, canLbl.c_str());
     AppendMenuW(menu, MF_STRING, IDM_TRAY_RECORD, recLbl.c_str());
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_PIN_CLIPBOARD, tr(StrId::TrayPinClipboard));
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_HISTORY, tr(StrId::TrayCollection));
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_PIN_CLIPBOARD, pinClipLbl.c_str());
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_HISTORY, colLbl.c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     UINT toggleFlags = MF_STRING | (hasPins ? 0 : MF_GRAYED);

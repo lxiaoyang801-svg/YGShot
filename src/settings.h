@@ -49,6 +49,8 @@ struct AppSettings {
     HotkeySpec hkCanvasPass{ 0, VK_TAB, 0, 0 }; // 演示画布开启时的鼠标穿透快捷键（默认 Tab）
     HotkeySpec hkRecord{ MOD_CONTROL, '3', 0, 0 }; // 屏幕录制快捷键（默认 Ctrl+3）
     HotkeySpec hkZoomMark{ MOD_ALT, 'Z', 0, 0 }; // 录制中快捷打点运镜快捷键（默认 Alt+Z）
+    HotkeySpec hkPinClipboard{};                 // 贴图剪贴板全局快捷键（默认未设置）
+    HotkeySpec hkCollection{};                   // 截图收藏夹全局快捷键（默认未设置）
 
     // 屏幕录制偏好（严格对齐录制设置面板）
     int recResolution = 0;   // 0=原始尺寸, 1=1080p, 2=720p

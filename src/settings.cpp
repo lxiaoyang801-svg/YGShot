@@ -409,6 +409,12 @@ AppSettings loadAppSettings() {
         } else if (_wcsicmp(k.c_str(), L"hk_zoom_mark") == 0) {
             HotkeySpec hk{};
             if (parseHotkey(v, hk)) s.hkZoomMark = hk;
+        } else if (_wcsicmp(k.c_str(), L"hk_pin_clipboard") == 0) {
+            HotkeySpec hk{};
+            if (parseHotkey(v, hk)) s.hkPinClipboard = hk;
+        } else if (_wcsicmp(k.c_str(), L"hk_collection") == 0) {
+            HotkeySpec hk{};
+            if (parseHotkey(v, hk)) s.hkCollection = hk;
         } else if (_wcsicmp(k.c_str(), L"rec_resolution") == 0) {
             s.recResolution = std::clamp(_wtoi(v.c_str()), 0, 2);
         } else if (_wcsicmp(k.c_str(), L"rec_fps") == 0) {
@@ -529,6 +535,8 @@ bool saveAppSettings(const AppSettings& s) {
         L"hk_canvas_pass=" + formatHotkeyIni(s.hkCanvasPass) + L"\r\n"
         L"hk_record=" + formatHotkeyIni(s.hkRecord) + L"\r\n"
         L"hk_zoom_mark=" + formatHotkeyIni(s.hkZoomMark) + L"\r\n"
+        L"hk_pin_clipboard=" + formatHotkeyIni(s.hkPinClipboard) + L"\r\n"
+        L"hk_collection=" + formatHotkeyIni(s.hkCollection) + L"\r\n"
         L"rec_resolution=" + std::to_wstring(s.recResolution) + L"\r\n"
         L"rec_fps=" + std::to_wstring(s.recFps) + L"\r\n"
         L"rec_encoder=" + std::to_wstring(s.recEncoder) + L"\r\n"

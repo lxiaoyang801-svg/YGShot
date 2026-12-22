@@ -834,6 +834,14 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     { L"%.0f× · 重置", L"%.0f× · 重設", L"%.0f× · Reset", L"%.0f× · リセット", L"%.0f× · 초기화", L"%.0f× · Réinit.", L"%.0f× · Zurück", L"%.0f× · Rest." },
     // EditorTimelineZoomHint
     { L"滚轮缩放 · 右键拖动", L"滾輪縮放 · 右鍵拖曳", L"Wheel: Zoom · Right-Drag: Pan", L"ホイールで拡大縮小・右ドラッグで移動", L"휠 확대/축소 · 우클릭 드래그 이동", L"Molette : zoom · Clic droit : déplacer", L"Mausrad: Zoom · Rechtsklick: Verschieben", L"Rueda: zoom · Clic der.: desplazar" },
+    // OptHkPinClipboard
+    { L"贴图剪贴板", L"貼圖剪貼簿", L"Pin Clipboard", L"クリップボードをピン留め", L"클립보드 고정", L"Épingler le presse-papiers", L"Zwischenablage anheften", L"Fijar portapapeles" },
+    // OptHkPinClipboardDesc
+    { L"将当前剪贴板中的图片或文本直接置顶贴到桌面（默认未设置）", L"將目前剪貼簿中的圖片或文字直接置頂貼到桌面（預設未設定）", L"Pin the image or text from clipboard directly on screen (unset by default)", L"クリップボードの画像やテキストを直接画面にピン留めします（既定：未設定）", L"클립보드의 이미지나 텍스트를 화면에 바로 고정합니다(기본: 미설정)", L"Épingler l'image ou le texte du presse-papiers à l'écran (non défini par défaut)", L"Bild oder Text aus der Zwischenablage direkt anheften (Standard: nicht festgelegt)", L"Fija la imagen o texto del portapapeles en pantalla (sin asignar por defecto)" },
+    // OptHkCollection
+    { L"截图收藏夹", L"截圖收藏夾", L"Screenshot Collection", L"スクリーンショット履歴", L"스크린샷 컬렉션", L"Collection de captures", L"Screenshot-Sammlung", L"Colección de capturas" },
+    // OptHkCollectionDesc
+    { L"快速打开截图收藏夹查看、搜索、复制或贴图历史记录（默认未设置）", L"快速開啟截圖收藏夾檢視、搜尋、複製或貼圖歷史記錄（預設未設定）", L"Quickly open Screenshot Collection to browse, search or pin history (unset by default)", L"スクリーンショット履歴を素早く開いて閲覧・検索・ピン留めします（既定：未設定）", L"스크린샷 컬렉션을 빠르게 열어 기록을 확인·검색·고정합니다(기본: 미설정)", L"Ouvrir rapidement la collection pour consulter, chercher ou épingler (non défini par défaut)", L"Screenshot-Sammlung schnell zum Durchsuchen oder Anheften öffnen (Standard: nicht festgelegt)", L"Abre rápidamente la colección para ver, buscar o fijar capturas (sin asignar por defecto)" },
 };
 
 static_assert(std::size(kStrings) == static_cast<size_t>(StrId::Count), "kStrings must match StrId::Count");

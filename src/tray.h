@@ -27,7 +27,8 @@ public:
     void updateTip(const std::wstring& capHk, const std::wstring& canHk, const std::wstring& recHk);
     void showBalloon(const wchar_t* title, const wchar_t* body);
     void showContextMenu(HWND msgHwnd, bool hasPins, bool pinsHidden, bool hasClickThrough,
-                         const std::wstring& capHk, const std::wstring& canHk, const std::wstring& recHk);
+                         const std::wstring& capHk, const std::wstring& canHk, const std::wstring& recHk,
+                         const std::wstring& pinClipHk = {}, const std::wstring& colHk = {});
     HICON icon() const { return icon_; }
 
 private:

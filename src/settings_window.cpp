@@ -438,8 +438,10 @@ struct SettingsWinState {
     bool capHkOk = true;
     bool canHkOk = true;
     bool recHkOk = true;
+    bool pinClipHkOk = true;
+    bool colHkOk = true;
 
-    int recordingSlot = -1; // -1=无, 0=截图, 1=画布, 2=画布穿透, 3=屏幕录制
+    int recordingSlot = -1; // -1=无, 0=截图, 1=画布, 2=画布穿透, 3=屏幕录制, 4=贴图剪贴板, 5=截图收藏夹
     int rejectedSlot = -1;  // 上次因「系统保留键」被拒绝录入的行，用于持续显示红字
     HotkeySpec recPeak{};
     bool recCommitPending = false;
@@ -542,7 +544,13 @@ struct SettingsWinState {
     D2D1_RECT_F rcHkPassReset{};
     D2D1_RECT_F rcHkRecBox{};
     D2D1_RECT_F rcHkRecReset{};
+    D2D1_RECT_F rcHkPinClipBox{};
+    D2D1_RECT_F rcHkPinClipReset{};
+    D2D1_RECT_F rcHkColBox{};
+    D2D1_RECT_F rcHkColReset{};
     D2D1_RECT_F rcHkResetAll{};
+    D2D1_RECT_F rcHkViewport{};
+    float hkCardRight = 0.0f;
     D2D1_RECT_F rcGroupBar{};
     std::vector<GroupPill> groupPills;
     std::vector<int> overflowGroupIdxs;
@@ -733,26 +741,15 @@ void commitRecording(SettingsWinState* st, const HotkeySpec& picked) {
         return;
     }
     st->rejectedSlot = -1;
-    if (st->recordingSlot == 0) {
-        if (st->settings.hkCanvas == hk) st->settings.hkCanvas = {};
-        if (st->settings.hkCanvasPass == hk) st->settings.hkCanvasPass = {};
-        if (st->settings.hkRecord == hk) st->settings.hkRecord = {};
-        st->settings.hkCapture = hk;
-    } else if (st->recordingSlot == 1) {
-        if (st->settings.hkCapture == hk) st->settings.hkCapture = {};
-        if (st->settings.hkCanvasPass == hk) st->settings.hkCanvasPass = {};
-        if (st->settings.hkRecord == hk) st->settings.hkRecord = {};
-        st->settings.hkCanvas = hk;
-    } else if (st->recordingSlot == 2) {
-        if (st->settings.hkCapture == hk) st->settings.hkCapture = {};
-        if (st->settings.hkCanvas == hk) st->settings.hkCanvas = {};
-        if (st->settings.hkRecord == hk) st->settings.hkRecord = {};
-        st->settings.hkCanvasPass = hk;
-    } else {
-        if (st->settings.hkCapture == hk) st->settings.hkCapture = {};
-        if (st->settings.hkCanvas == hk) st->settings.hkCanvas = {};
-        if (st->settings.hkCanvasPass == hk) st->settings.hkCanvasPass = {};
-        st->settings.hkRecord = hk;
+    HotkeySpec* slots[6] = {
+        &st->settings.hkCapture, &st->settings.hkCanvas, &st->settings.hkCanvasPass,
+        &st->settings.hkRecord, &st->settings.hkPinClipboard, &st->settings.hkCollection
+    };
+    if (st->recordingSlot >= 0 && st->recordingSlot < 6) {
+        for (int i = 0; i < 6; ++i) {
+            if (i != st->recordingSlot && *slots[i] == hk) *slots[i] = {};
+        }
+        *slots[st->recordingSlot] = hk;
     }
     cancelRecording(st);
     applyAndSaveSettings(st);
@@ -776,7 +773,8 @@ void applyAndSaveSettings(SettingsWinState* st) {
     st->rejectedSlot = -1; // 任何一次成功保存都清掉「系统保留键被拒」的红字
     saveAppSettings(st->settings);
     if (st->cb.onApplySettings) {
-        st->cb.onApplySettings(st->settings, st->capHkOk, st->canHkOk, st->recHkOk);
+        st->cb.onApplySettings(st->settings, st->capHkOk, st->canHkOk, st->recHkOk,
+                               st->pinClipHkOk, st->colHkOk);
     }
 }
 
@@ -1072,37 +1070,55 @@ void computeLayout(SettingsWinState* st) {
         }
     }
 
-    // Page 1: 快捷键
+    // Page 1: 快捷键（6 行热键 + 恢复默认，超出内容区自动启用右侧垂直滚动条）
     {
-        float y = innerT + 36.0f * d;
-        float rowH = 64.0f * d;
+        const float vpT = innerT + 34.0f * d;
+        const float vpB = innerB;
+        const float rowH = 64.0f * d;
+        const float rowGap = 10.0f * d;
+        const float resetAllH = 30.0f * d;
+        const float contentH = 2.0f * d + rowH * 6.0f + rowGap * 5.0f + 14.0f * d + resetAllH + 6.0f * d;
+        const float viewH = std::max(60.0f * d, vpB - vpT);
+        const float hkMaxScroll = std::max(0.0f, contentH - viewH);
+        const bool needScroll = (hkMaxScroll > 1.0f);
+        st->hkCardRight = needScroll ? (innerR - 12.0f * d) : innerR;
+        st->rcHkViewport = D2D1::RectF(innerL, vpT, st->hkCardRight, vpB);
+
+        float scrollOff = 0.0f;
+        if (st->page == SettingsPage::Hotkeys) {
+            st->maxScrollY = hkMaxScroll;
+            st->scrollY = std::clamp(st->scrollY, 0.0f, st->maxScrollY);
+            scrollOff = st->scrollY;
+            st->rcScrollTrack = D2D1::RectF(innerR - 5.0f * d, vpT, innerR, vpB);
+            if (needScroll && contentH > 1.0f) {
+                float thumbLen = std::max(26.0f * d, viewH * (viewH / contentH));
+                float ratio = st->scrollY / st->maxScrollY;
+                float ty = vpT + (viewH - thumbLen) * ratio;
+                st->rcScrollThumb = D2D1::RectF(st->rcScrollTrack.left, ty, st->rcScrollTrack.right, ty + thumbLen);
+            } else {
+                st->rcScrollThumb = {};
+            }
+        }
+
+        float y = vpT + 2.0f * d - scrollOff;
         float rstW = 54.0f * d, boxW = 168.0f * d, ctlH = 30.0f * d;
+        auto layoutHkRow = [&](D2D1_RECT_F& rcBox, D2D1_RECT_F& rcRst) {
+            rcRst = D2D1::RectF(st->hkCardRight - 14.0f * d - rstW, y + (rowH - ctlH) * 0.5f,
+                                st->hkCardRight - 14.0f * d, y + (rowH + ctlH) * 0.5f);
+            rcBox = D2D1::RectF(rcRst.left - 8.0f * d - boxW, y + (rowH - ctlH) * 0.5f,
+                                rcRst.left - 8.0f * d, y + (rowH + ctlH) * 0.5f);
+            y += rowH + rowGap;
+        };
 
-        st->rcHkCapReset = D2D1::RectF(innerR - 14.0f * d - rstW, y + (rowH - ctlH) * 0.5f,
-                                       innerR - 14.0f * d, y + (rowH + ctlH) * 0.5f);
-        st->rcHkCapBox = D2D1::RectF(st->rcHkCapReset.left - 8.0f * d - boxW, y + (rowH - ctlH) * 0.5f,
-                                     st->rcHkCapReset.left - 8.0f * d, y + (rowH + ctlH) * 0.5f);
+        layoutHkRow(st->rcHkCapBox, st->rcHkCapReset);
+        layoutHkRow(st->rcHkCanBox, st->rcHkCanReset);
+        layoutHkRow(st->rcHkRecBox, st->rcHkRecReset);
+        layoutHkRow(st->rcHkPassBox, st->rcHkPassReset);
+        layoutHkRow(st->rcHkPinClipBox, st->rcHkPinClipReset);
+        layoutHkRow(st->rcHkColBox, st->rcHkColReset);
 
-        y += rowH + 10.0f * d;
-        st->rcHkCanReset = D2D1::RectF(innerR - 14.0f * d - rstW, y + (rowH - ctlH) * 0.5f,
-                                       innerR - 14.0f * d, y + (rowH + ctlH) * 0.5f);
-        st->rcHkCanBox = D2D1::RectF(st->rcHkCanReset.left - 8.0f * d - boxW, y + (rowH - ctlH) * 0.5f,
-                                     st->rcHkCanReset.left - 8.0f * d, y + (rowH + ctlH) * 0.5f);
-
-        y += rowH + 10.0f * d;
-        st->rcHkRecReset = D2D1::RectF(innerR - 14.0f * d - rstW, y + (rowH - ctlH) * 0.5f,
-                                       innerR - 14.0f * d, y + (rowH + ctlH) * 0.5f);
-        st->rcHkRecBox = D2D1::RectF(st->rcHkRecReset.left - 8.0f * d - boxW, y + (rowH - ctlH) * 0.5f,
-                                     st->rcHkRecReset.left - 8.0f * d, y + (rowH + ctlH) * 0.5f);
-
-        y += rowH + 10.0f * d;
-        st->rcHkPassReset = D2D1::RectF(innerR - 14.0f * d - rstW, y + (rowH - ctlH) * 0.5f,
-                                        innerR - 14.0f * d, y + (rowH + ctlH) * 0.5f);
-        st->rcHkPassBox = D2D1::RectF(st->rcHkPassReset.left - 8.0f * d - boxW, y + (rowH - ctlH) * 0.5f,
-                                      st->rcHkPassReset.left - 8.0f * d, y + (rowH + ctlH) * 0.5f);
-
-        y += rowH + 14.0f * d;
-        st->rcHkResetAll = D2D1::RectF(innerL, y, innerL + 168.0f * d, y + 30.0f * d);
+        y += 4.0f * d;
+        st->rcHkResetAll = D2D1::RectF(innerL, y, innerL + 168.0f * d, y + resetAllH);
     }
 
     // Page 2: 截图收藏夹（方案 A：顶部固定单行 32px + 溢出收进 >> 下拉 + 达上限隐藏 +）
@@ -1249,16 +1265,18 @@ void computeLayout(SettingsWinState* st) {
         int rows = (static_cast<int>(st->entries.size()) + kCols - 1) / kCols;
         float contentH = rows > 0 ? (rows * cellH + (rows - 1) * gap) : 0.0f;
         float viewH = st->rcGridViewport.bottom - st->rcGridViewport.top;
-        st->maxScrollY = std::max(0.0f, contentH - viewH);
-        st->scrollY = std::clamp(st->scrollY, 0.0f, st->maxScrollY);
+        if (st->page == SettingsPage::Collection) {
+            st->maxScrollY = std::max(0.0f, contentH - viewH);
+            st->scrollY = std::clamp(st->scrollY, 0.0f, st->maxScrollY);
 
-        if (st->maxScrollY > 1.0f && contentH > 1.0f) {
-            float thumbLen = std::max(26.0f * d, viewH * (viewH / contentH));
-            float ratio = st->scrollY / st->maxScrollY;
-            float ty = gridT + (viewH - thumbLen) * ratio;
-            st->rcScrollThumb = D2D1::RectF(st->rcScrollTrack.left, ty, st->rcScrollTrack.right, ty + thumbLen);
-        } else {
-            st->rcScrollThumb = {};
+            if (st->maxScrollY > 1.0f && contentH > 1.0f) {
+                float thumbLen = std::max(26.0f * d, viewH * (viewH / contentH));
+                float ratio = st->scrollY / st->maxScrollY;
+                float ty = gridT + (viewH - thumbLen) * ratio;
+                st->rcScrollThumb = D2D1::RectF(st->rcScrollTrack.left, ty, st->rcScrollTrack.right, ty + thumbLen);
+            } else {
+                st->rcScrollThumb = {};
+            }
         }
 
         st->cardLayouts.clear();
@@ -1613,7 +1631,7 @@ void renderSettingsWindow(SettingsWinState* st) {
 
         auto drawHkRow = [&](int slot, float y, float h, const wchar_t* title, const wchar_t* desc,
                              const HotkeySpec& hk, bool ok, const D2D1_RECT_F& rcBox, const D2D1_RECT_F& rcRst) {
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(innerL, y, innerR, y + h), 9.0f * d, 9.0f * d),
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(innerL, y, st->hkCardRight, y + h), 9.0f * d, 9.0f * d),
                                      setBrush(st, kColBorder), 1.0f * d);
             drawTextFast(st, st->fmtHead.Get(), title,
                          D2D1::RectF(innerL + 14.0f * d, y + 10.0f * d, rcBox.left - 74.0f * d, y + 30.0f * d), kColTextPrimary);
@@ -1662,7 +1680,8 @@ void renderSettingsWindow(SettingsWinState* st) {
             drawTextFast(st, st->fmtSmall.Get(), tr(StrId::BtnReset), rcRst, kColTextSecond, DWRITE_TEXT_ALIGNMENT_CENTER);
         };
 
-        float y = innerT + 36.0f * d;
+        rt->PushAxisAlignedClip(st->rcHkViewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        float y = st->rcHkViewport.top + 2.0f * d - st->scrollY;
         float rowH = 64.0f * d;
         drawHkRow(0, y, rowH, tr(StrId::OptHkCapture), tr(StrId::OptHkCaptureDesc),
                   st->settings.hkCapture, st->capHkOk, st->rcHkCapBox, st->rcHkCapReset);
@@ -1675,12 +1694,25 @@ void renderSettingsWindow(SettingsWinState* st) {
         y += rowH + 10.0f * d;
         drawHkRow(2, y, rowH, tr(StrId::OptHkCanvasPass), tr(StrId::OptHkCanvasPassDesc),
                   st->settings.hkCanvasPass, true, st->rcHkPassBox, st->rcHkPassReset);
+        y += rowH + 10.0f * d;
+        drawHkRow(4, y, rowH, tr(StrId::OptHkPinClipboard), tr(StrId::OptHkPinClipboardDesc),
+                  st->settings.hkPinClipboard, st->pinClipHkOk, st->rcHkPinClipBox, st->rcHkPinClipReset);
+        y += rowH + 10.0f * d;
+        drawHkRow(5, y, rowH, tr(StrId::OptHkCollection), tr(StrId::OptHkCollectionDesc),
+                  st->settings.hkCollection, st->colHkOk, st->rcHkColBox, st->rcHkColReset);
 
-        bool hovAll = (st->hoverHotkey == 8);
+        bool hovAll = (st->hoverHotkey == 12);
         rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcHkResetAll, 6.0f * d, 6.0f * d),
                                  setBrush(st, hovAll ? 0xF1F5F9 : 0xFFFFFF));
         rt->DrawRoundedRectangle(D2D1::RoundedRect(st->rcHkResetAll, 6.0f * d, 6.0f * d), setBrush(st, 0xCBD5E1), 1.0f * d);
         drawTextFast(st, st->fmtBody.Get(), tr(StrId::BtnResetAll), st->rcHkResetAll, kColTextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        rt->PopAxisAlignedClip();
+
+        if (st->maxScrollY > 1.0f && st->rcScrollThumb.bottom > st->rcScrollThumb.top) {
+            rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcScrollTrack, 2.5f * d, 2.5f * d), setBrush(st, 0xF1F5F9));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcScrollThumb, 2.5f * d, 2.5f * d),
+                                     setBrush(st, st->draggingScroll ? 0x94A3B8 : 0xCBD5E1));
+        }
     }
 
     // ==================== Page 2: 截图收藏夹（SnowAir 风格 + 自定义分组） ====================
@@ -2668,9 +2700,10 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MOUSEWHEEL:
         if (st && st->tagModalOpen) return 0;
-        if (st && st->page == SettingsPage::Collection && st->maxScrollY > 0.0f) {
+        if (st && (st->page == SettingsPage::Collection || st->page == SettingsPage::Hotkeys) && st->maxScrollY > 0.0f) {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
             st->scrollY = std::clamp(st->scrollY - static_cast<float>(delta) * 0.65f * st->dpi, 0.0f, st->maxScrollY);
+            st->hoverHotkey = -1;
             st->hoverCardIdx = -1;
             st->hoverCardAct = -1;
             st->hoverCardTagIdx = -1;
@@ -2808,15 +2841,21 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (ptInF(pt, st->rcOcrModeOverlay)) st->hoverGeneral = 4;
                 else if (ptInF(pt, st->rcSmartSelSwitch)) st->hoverGeneral = 5;
             } else if (st->page == SettingsPage::Hotkeys) {
-                if (ptInF(pt, st->rcHkCapBox)) st->hoverHotkey = 0;
-                else if (ptInF(pt, st->rcHkCapReset)) st->hoverHotkey = 1;
-                else if (ptInF(pt, st->rcHkCanBox)) st->hoverHotkey = 2;
-                else if (ptInF(pt, st->rcHkCanReset)) st->hoverHotkey = 3;
-                else if (ptInF(pt, st->rcHkPassBox)) st->hoverHotkey = 4;
-                else if (ptInF(pt, st->rcHkPassReset)) st->hoverHotkey = 5;
-                else if (ptInF(pt, st->rcHkRecBox)) st->hoverHotkey = 6;
-                else if (ptInF(pt, st->rcHkRecReset)) st->hoverHotkey = 7;
-                else if (ptInF(pt, st->rcHkResetAll)) st->hoverHotkey = 8;
+                if (ptInF(pt, st->rcHkViewport)) {
+                    if (ptInF(pt, st->rcHkCapBox)) st->hoverHotkey = 0;
+                    else if (ptInF(pt, st->rcHkCapReset)) st->hoverHotkey = 1;
+                    else if (ptInF(pt, st->rcHkCanBox)) st->hoverHotkey = 2;
+                    else if (ptInF(pt, st->rcHkCanReset)) st->hoverHotkey = 3;
+                    else if (ptInF(pt, st->rcHkPassBox)) st->hoverHotkey = 4;
+                    else if (ptInF(pt, st->rcHkPassReset)) st->hoverHotkey = 5;
+                    else if (ptInF(pt, st->rcHkRecBox)) st->hoverHotkey = 6;
+                    else if (ptInF(pt, st->rcHkRecReset)) st->hoverHotkey = 7;
+                    else if (ptInF(pt, st->rcHkPinClipBox)) st->hoverHotkey = 8;
+                    else if (ptInF(pt, st->rcHkPinClipReset)) st->hoverHotkey = 9;
+                    else if (ptInF(pt, st->rcHkColBox)) st->hoverHotkey = 10;
+                    else if (ptInF(pt, st->rcHkColReset)) st->hoverHotkey = 11;
+                    else if (ptInF(pt, st->rcHkResetAll)) st->hoverHotkey = 12;
+                }
             } else if (st->page == SettingsPage::Collection) {
                 for (int i = 0; i < static_cast<int>(st->groupPills.size()); ++i) {
                     if (ptInF(pt, st->groupPills[i].rc)) { st->hoverGroupPill = i; break; }
@@ -2934,7 +2973,9 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (st->recordingSlot == 0) st->settings.hkCapture = {};
             else if (st->recordingSlot == 1) st->settings.hkCanvas = {};
             else if (st->recordingSlot == 2) st->settings.hkCanvasPass = {};
-            else st->settings.hkRecord = {};
+            else if (st->recordingSlot == 3) st->settings.hkRecord = {};
+            else if (st->recordingSlot == 4) st->settings.hkPinClipboard = {};
+            else if (st->recordingSlot == 5) st->settings.hkCollection = {};
             cancelRecording(st);
             applyAndSaveSettings(st);
             repaintNow(st);
@@ -3136,75 +3177,101 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
             } else if (st->page == SettingsPage::Hotkeys) {
-                if (ptInF(pt, st->rcHkCapBox)) {
-                    beginRecording(st, 0);
-                    repaintNow(st);
-                    return 0;
+                // 右侧滚动条点击 / 拖动
+                if (st->maxScrollY > 1.0f && st->rcScrollThumb.bottom > st->rcScrollThumb.top) {
+                    D2D1_RECT_F hitTrack = D2D1::RectF(st->rcScrollTrack.left - 4.0f * st->dpi, st->rcScrollTrack.top,
+                                                       st->rcScrollTrack.right + 4.0f * st->dpi, st->rcScrollTrack.bottom);
+                    if (ptInF(pt, hitTrack)) {
+                        if (pt.y < st->rcScrollThumb.top || pt.y > st->rcScrollThumb.bottom) {
+                            float thumbLen = st->rcScrollThumb.bottom - st->rcScrollThumb.top;
+                            float trackSpan = std::max(1.0f, (st->rcScrollTrack.bottom - st->rcScrollTrack.top) - thumbLen);
+                            float frac = std::clamp((static_cast<float>(pt.y) - st->rcScrollTrack.top - thumbLen * 0.5f) / trackSpan, 0.0f, 1.0f);
+                            st->scrollY = frac * st->maxScrollY;
+                            computeLayout(st);
+                        }
+                        st->draggingScroll = true;
+                        st->scrollDragStartY = static_cast<float>(pt.y);
+                        st->scrollDragStartVal = st->scrollY;
+                        SetCapture(hwnd);
+                        repaintNow(st);
+                        return 0;
+                    }
                 }
-                if (ptInF(pt, st->rcHkCanBox)) {
-                    beginRecording(st, 1);
-                    repaintNow(st);
-                    return 0;
-                }
-                if (ptInF(pt, st->rcHkPassBox)) {
-                    beginRecording(st, 2);
-                    repaintNow(st);
-                    return 0;
-                }
-                if (ptInF(pt, st->rcHkRecBox)) {
-                    beginRecording(st, 3);
-                    repaintNow(st);
-                    return 0;
-                }
-                if (ptInF(pt, st->rcHkCapReset)) {
-                    cancelRecording(st);
-                    st->settings.hkCapture = defaultCaptureHotkey();
-                    if (st->settings.hkCanvas == st->settings.hkCapture) st->settings.hkCanvas = {};
-                    if (st->settings.hkCanvasPass == st->settings.hkCapture) st->settings.hkCanvasPass = {};
-                    if (st->settings.hkRecord == st->settings.hkCapture) st->settings.hkRecord = {};
-                    applyAndSaveSettings(st);
-                    repaintNow(st);
-                    return 0;
-                }
-                if (ptInF(pt, st->rcHkCanReset)) {
-                    cancelRecording(st);
-                    st->settings.hkCanvas = defaultCanvasHotkey();
-                    if (st->settings.hkCapture == st->settings.hkCanvas) st->settings.hkCapture = {};
-                    if (st->settings.hkCanvasPass == st->settings.hkCanvas) st->settings.hkCanvasPass = {};
-                    if (st->settings.hkRecord == st->settings.hkCanvas) st->settings.hkRecord = {};
-                    applyAndSaveSettings(st);
-                    repaintNow(st);
-                    return 0;
-                }
-                if (ptInF(pt, st->rcHkPassReset)) {
-                    cancelRecording(st);
-                    st->settings.hkCanvasPass = defaultCanvasPassHotkey();
-                    if (st->settings.hkCapture == st->settings.hkCanvasPass) st->settings.hkCapture = {};
-                    if (st->settings.hkCanvas == st->settings.hkCanvasPass) st->settings.hkCanvas = {};
-                    if (st->settings.hkRecord == st->settings.hkCanvasPass) st->settings.hkRecord = {};
-                    applyAndSaveSettings(st);
-                    repaintNow(st);
-                    return 0;
-                }
-                if (ptInF(pt, st->rcHkRecReset)) {
-                    cancelRecording(st);
-                    st->settings.hkRecord = defaultRecordHotkey();
-                    if (st->settings.hkCapture == st->settings.hkRecord) st->settings.hkCapture = {};
-                    if (st->settings.hkCanvas == st->settings.hkRecord) st->settings.hkCanvas = {};
-                    if (st->settings.hkCanvasPass == st->settings.hkRecord) st->settings.hkCanvasPass = {};
-                    applyAndSaveSettings(st);
-                    repaintNow(st);
-                    return 0;
-                }
-                if (ptInF(pt, st->rcHkResetAll)) {
-                    cancelRecording(st);
-                    st->settings.hkCapture = defaultCaptureHotkey();
-                    st->settings.hkCanvas = defaultCanvasHotkey();
-                    st->settings.hkCanvasPass = defaultCanvasPassHotkey();
-                    st->settings.hkRecord = defaultRecordHotkey();
-                    applyAndSaveSettings(st);
-                    repaintNow(st);
-                    return 0;
+                if (ptInF(pt, st->rcHkViewport)) {
+                    auto clearDupExcept = [&](int keepIdx, const HotkeySpec& val) {
+                        if (val.empty()) return;
+                        HotkeySpec* slots[6] = {
+                            &st->settings.hkCapture, &st->settings.hkCanvas, &st->settings.hkCanvasPass,
+                            &st->settings.hkRecord, &st->settings.hkPinClipboard, &st->settings.hkCollection
+                        };
+                        for (int i = 0; i < 6; ++i) {
+                            if (i != keepIdx && *slots[i] == val) *slots[i] = {};
+                        }
+                    };
+                    if (ptInF(pt, st->rcHkCapBox)) { beginRecording(st, 0); repaintNow(st); return 0; }
+                    if (ptInF(pt, st->rcHkCanBox)) { beginRecording(st, 1); repaintNow(st); return 0; }
+                    if (ptInF(pt, st->rcHkPassBox)) { beginRecording(st, 2); repaintNow(st); return 0; }
+                    if (ptInF(pt, st->rcHkRecBox)) { beginRecording(st, 3); repaintNow(st); return 0; }
+                    if (ptInF(pt, st->rcHkPinClipBox)) { beginRecording(st, 4); repaintNow(st); return 0; }
+                    if (ptInF(pt, st->rcHkColBox)) { beginRecording(st, 5); repaintNow(st); return 0; }
+                    if (ptInF(pt, st->rcHkCapReset)) {
+                        cancelRecording(st);
+                        st->settings.hkCapture = defaultCaptureHotkey();
+                        clearDupExcept(0, st->settings.hkCapture);
+                        applyAndSaveSettings(st);
+                        repaintNow(st);
+                        return 0;
+                    }
+                    if (ptInF(pt, st->rcHkCanReset)) {
+                        cancelRecording(st);
+                        st->settings.hkCanvas = defaultCanvasHotkey();
+                        clearDupExcept(1, st->settings.hkCanvas);
+                        applyAndSaveSettings(st);
+                        repaintNow(st);
+                        return 0;
+                    }
+                    if (ptInF(pt, st->rcHkPassReset)) {
+                        cancelRecording(st);
+                        st->settings.hkCanvasPass = defaultCanvasPassHotkey();
+                        clearDupExcept(2, st->settings.hkCanvasPass);
+                        applyAndSaveSettings(st);
+                        repaintNow(st);
+                        return 0;
+                    }
+                    if (ptInF(pt, st->rcHkRecReset)) {
+                        cancelRecording(st);
+                        st->settings.hkRecord = defaultRecordHotkey();
+                        clearDupExcept(3, st->settings.hkRecord);
+                        applyAndSaveSettings(st);
+                        repaintNow(st);
+                        return 0;
+                    }
+                    if (ptInF(pt, st->rcHkPinClipReset)) {
+                        cancelRecording(st);
+                        st->settings.hkPinClipboard = {};
+                        applyAndSaveSettings(st);
+                        repaintNow(st);
+                        return 0;
+                    }
+                    if (ptInF(pt, st->rcHkColReset)) {
+                        cancelRecording(st);
+                        st->settings.hkCollection = {};
+                        applyAndSaveSettings(st);
+                        repaintNow(st);
+                        return 0;
+                    }
+                    if (ptInF(pt, st->rcHkResetAll)) {
+                        cancelRecording(st);
+                        st->settings.hkCapture = defaultCaptureHotkey();
+                        st->settings.hkCanvas = defaultCanvasHotkey();
+                        st->settings.hkCanvasPass = defaultCanvasPassHotkey();
+                        st->settings.hkRecord = defaultRecordHotkey();
+                        st->settings.hkPinClipboard = {};
+                        st->settings.hkCollection = {};
+                        applyAndSaveSettings(st);
+                        repaintNow(st);
+                        return 0;
+                    }
                 }
                 if (st->recordingSlot >= 0) {
                     cancelRecording(st);
@@ -3484,12 +3551,15 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 void showSettingsWindow(HINSTANCE hInst, HWND owner, SettingsPage initialPage,
                         const AppSettings& currentSettings, bool capHkOk, bool canHkOk, bool recHkOk,
+                        bool pinClipHkOk, bool colHkOk,
                         SettingsWindowCallbacks cb) {
     if (gSettingsWin && gSettingsWin->hwnd && IsWindow(gSettingsWin->hwnd)) {
         gSettingsWin->settings = currentSettings;
         gSettingsWin->capHkOk = capHkOk;
         gSettingsWin->canHkOk = canHkOk;
         gSettingsWin->recHkOk = recHkOk;
+        gSettingsWin->pinClipHkOk = pinClipHkOk;
+        gSettingsWin->colHkOk = colHkOk;
         gSettingsWin->cb = std::move(cb);
         switchPage(gSettingsWin, initialPage);
         ShowWindow(gSettingsWin->hwnd, IsIconic(gSettingsWin->hwnd) ? SW_RESTORE : SW_SHOW);
@@ -3528,6 +3598,8 @@ void showSettingsWindow(HINSTANCE hInst, HWND owner, SettingsPage initialPage,
     st->capHkOk = capHkOk;
     st->canHkOk = canHkOk;
     st->recHkOk = recHkOk;
+    st->pinClipHkOk = pinClipHkOk;
+    st->colHkOk = colHkOk;
     st->cb = std::move(cb);
     gSettingsWin = st;
 

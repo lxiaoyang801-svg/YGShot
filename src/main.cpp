@@ -141,6 +141,8 @@ struct AppState {
     bool capHkOk = true;
     bool canHkOk = true;
     bool recHkOk = true;
+    bool pinClipHkOk = true;
+    bool colHkOk = true;
     bool hotkeysSuspended = false;
     HHOOK hkKeyHook = nullptr;
     HHOOK hkMouseHook = nullptr;
@@ -161,15 +163,22 @@ AppState* gApp = nullptr;
 LRESULT CALLBACK globalHkKeyProc(int nCode, WPARAM wp, LPARAM lp) {
     if (nCode == HC_ACTION && gApp && !gApp->hotkeysSuspended && !gApp->autoQuit && gApp->hostHwnd) {
         const auto* ks = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
-        yg::HotkeySpec specs[3] = { gApp->settings.hkCapture, gApp->settings.hkCanvas, gApp->settings.hkRecord };
+        yg::HotkeySpec specs[5] = {
+            gApp->settings.hkCapture, gApp->settings.hkCanvas, gApp->settings.hkRecord,
+            gApp->settings.hkPinClipboard, gApp->settings.hkCollection
+        };
         bool block = false;
-        int hit = gApp->hkMatcher.onKeyEvent(wp, ks->vkCode, specs, 3, block);
+        int hit = gApp->hkMatcher.onKeyEvent(wp, ks->vkCode, specs, 5, block);
         if (hit == 0) {
             PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_CAPTURE, 0);
         } else if (hit == 1) {
             PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_PRESENTER, 0);
         } else if (hit == 2) {
             PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_RECORD, 0);
+        } else if (hit == 3) {
+            PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_PIN_CLIPBOARD, 0);
+        } else if (hit == 4) {
+            PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_HISTORY, 0);
         }
         if (block) return 1;
     }
@@ -178,15 +187,22 @@ LRESULT CALLBACK globalHkKeyProc(int nCode, WPARAM wp, LPARAM lp) {
 
 LRESULT CALLBACK globalHkMouseProc(int nCode, WPARAM wp, LPARAM lp) {
     if (nCode == HC_ACTION && gApp && !gApp->hotkeysSuspended && !gApp->autoQuit && gApp->hostHwnd) {
-        yg::HotkeySpec specs[3] = { gApp->settings.hkCapture, gApp->settings.hkCanvas, gApp->settings.hkRecord };
+        yg::HotkeySpec specs[5] = {
+            gApp->settings.hkCapture, gApp->settings.hkCanvas, gApp->settings.hkRecord,
+            gApp->settings.hkPinClipboard, gApp->settings.hkCollection
+        };
         bool block = false;
-        int hit = gApp->hkMatcher.onMouseEvent(wp, specs, 3, block);
+        int hit = gApp->hkMatcher.onMouseEvent(wp, specs, 5, block);
         if (hit == 0) {
             PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_CAPTURE, 0);
         } else if (hit == 1) {
             PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_PRESENTER, 0);
         } else if (hit == 2) {
             PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_RECORD, 0);
+        } else if (hit == 3) {
+            PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_PIN_CLIPBOARD, 0);
+        } else if (hit == 4) {
+            PostMessageW(gApp->hostHwnd, WM_HOTKEY, yg::HOTKEY_HISTORY, 0);
         }
         if (block) return 1;
     }
@@ -198,6 +214,8 @@ void unregisterGlobalHotkeys() {
     UnregisterHotKey(gApp->hostHwnd, yg::HOTKEY_CAPTURE);
     UnregisterHotKey(gApp->hostHwnd, yg::HOTKEY_PRESENTER);
     UnregisterHotKey(gApp->hostHwnd, yg::HOTKEY_RECORD);
+    UnregisterHotKey(gApp->hostHwnd, yg::HOTKEY_PIN_CLIPBOARD);
+    UnregisterHotKey(gApp->hostHwnd, yg::HOTKEY_HISTORY);
     if (gApp->hkKeyHook)   { UnhookWindowsHookEx(gApp->hkKeyHook);   gApp->hkKeyHook = nullptr; }
     if (gApp->hkMouseHook) { UnhookWindowsHookEx(gApp->hkMouseHook); gApp->hkMouseHook = nullptr; }
     gApp->hkMatcher.reset();
@@ -210,36 +228,30 @@ void registerGlobalHotkeys(bool notifyConflict) {
     gApp->capHkOk = true;
     gApp->canHkOk = true;
     gApp->recHkOk = true;
+    gApp->pinClipHkOk = true;
+    gApp->colHkOk = true;
     bool needKeyHook = false;
     bool needMouseHook = false;
     if (!gApp->hotkeysSuspended) {
+        auto regOne = [&](const yg::HotkeySpec& hk, int id, bool& okFlag) {
+            if (hk.empty()) return;
+            if (hk.canUseRegisterHotKey()) {
+                okFlag = RegisterHotKey(gApp->hostHwnd, id, hk.mods, hk.vk) != FALSE;
+            } else {
+                if (hk.hasMouse()) needMouseHook = true;
+                else               needKeyHook = true;
+            }
+        };
         const auto& cap = gApp->settings.hkCapture;
-        if (!cap.empty()) {
-            if (cap.canUseRegisterHotKey()) {
-                gApp->capHkOk = RegisterHotKey(gApp->hostHwnd, yg::HOTKEY_CAPTURE, cap.mods, cap.vk) != FALSE;
-            } else {
-                if (cap.hasMouse()) needMouseHook = true;
-                else                needKeyHook = true;
-            }
-        }
         const auto& can = gApp->settings.hkCanvas;
-        if (!can.empty()) {
-            if (can.canUseRegisterHotKey()) {
-                gApp->canHkOk = RegisterHotKey(gApp->hostHwnd, yg::HOTKEY_PRESENTER, can.mods, can.vk) != FALSE;
-            } else {
-                if (can.hasMouse()) needMouseHook = true;
-                else                needKeyHook = true;
-            }
-        }
         const auto& rec = gApp->settings.hkRecord;
-        if (!rec.empty()) {
-            if (rec.canUseRegisterHotKey()) {
-                gApp->recHkOk = RegisterHotKey(gApp->hostHwnd, yg::HOTKEY_RECORD, rec.mods, rec.vk) != FALSE;
-            } else {
-                if (rec.hasMouse()) needMouseHook = true;
-                else                needKeyHook = true;
-            }
-        }
+        const auto& pinClip = gApp->settings.hkPinClipboard;
+        const auto& col = gApp->settings.hkCollection;
+        regOne(cap, yg::HOTKEY_CAPTURE, gApp->capHkOk);
+        regOne(can, yg::HOTKEY_PRESENTER, gApp->canHkOk);
+        regOne(rec, yg::HOTKEY_RECORD, gApp->recHkOk);
+        regOne(pinClip, yg::HOTKEY_PIN_CLIPBOARD, gApp->pinClipHkOk);
+        regOne(col, yg::HOTKEY_HISTORY, gApp->colHkOk);
         if (needKeyHook) {
             gApp->hkKeyHook = SetWindowsHookExW(WH_KEYBOARD_LL, globalHkKeyProc, gApp->hInst, 0);
         }
@@ -250,11 +262,15 @@ void registerGlobalHotkeys(bool notifyConflict) {
             if (!cap.empty() && !cap.canUseRegisterHotKey() && !cap.hasMouse()) gApp->capHkOk = false;
             if (!can.empty() && !can.canUseRegisterHotKey() && !can.hasMouse()) gApp->canHkOk = false;
             if (!rec.empty() && !rec.canUseRegisterHotKey() && !rec.hasMouse()) gApp->recHkOk = false;
+            if (!pinClip.empty() && !pinClip.canUseRegisterHotKey() && !pinClip.hasMouse()) gApp->pinClipHkOk = false;
+            if (!col.empty() && !col.canUseRegisterHotKey() && !col.hasMouse()) gApp->colHkOk = false;
         }
         if (needMouseHook && !gApp->hkMouseHook) {
             if (!cap.empty() && cap.hasMouse()) gApp->capHkOk = false;
             if (!can.empty() && can.hasMouse()) gApp->canHkOk = false;
             if (!rec.empty() && rec.hasMouse()) gApp->recHkOk = false;
+            if (!pinClip.empty() && pinClip.hasMouse()) gApp->pinClipHkOk = false;
+            if (!col.empty() && col.hasMouse()) gApp->colHkOk = false;
         }
     }
 
@@ -322,7 +338,8 @@ void openSettingsCenter(yg::SettingsPage page) {
     if (!gApp) return;
     cancelIdleReclaim();
     yg::SettingsWindowCallbacks scb;
-    scb.onApplySettings = [](const yg::AppSettings& s, bool& outCapOk, bool& outCanOk, bool& outRecOk) {
+    scb.onApplySettings = [](const yg::AppSettings& s, bool& outCapOk, bool& outCanOk, bool& outRecOk,
+                             bool& outPinClipOk, bool& outColOk) {
         if (!gApp) return;
         gApp->settings = s;
         yg::setActiveAppSettings(s);
@@ -332,6 +349,8 @@ void openSettingsCenter(yg::SettingsPage page) {
         outCapOk = gApp->capHkOk;
         outCanOk = gApp->canHkOk;
         outRecOk = gApp->recHkOk;
+        outPinClipOk = gApp->pinClipHkOk;
+        outColOk = gApp->colHkOk;
     };
     scb.onSuspendHotkeys = [](bool suspend) {
         if (!gApp) return;
@@ -354,7 +373,8 @@ void openSettingsCenter(yg::SettingsPage page) {
         scheduleIdleReclaim();
     };
     yg::showSettingsWindow(gApp->hInst, gApp->hostHwnd, page,
-                           gApp->settings, gApp->capHkOk, gApp->canHkOk, gApp->recHkOk, std::move(scb));
+                           gApp->settings, gApp->capHkOk, gApp->canHkOk, gApp->recHkOk,
+                           gApp->pinClipHkOk, gApp->colHkOk, std::move(scb));
 }
 
 void startRecordSession(bool toggleIfOpen) {
@@ -649,7 +669,9 @@ LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                        gApp->pins.hasClickThrough(),
                                        yg::formatHotkey(gApp->settings.hkCapture),
                                        yg::formatHotkey(gApp->settings.hkCanvas),
-                                       yg::formatHotkey(gApp->settings.hkRecord));
+                                       yg::formatHotkey(gApp->settings.hkRecord),
+                                       yg::formatHotkey(gApp->settings.hkPinClipboard),
+                                       yg::formatHotkey(gApp->settings.hkCollection));
         }
         return 0;
 

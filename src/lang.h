@@ -462,6 +462,12 @@ enum class StrId : int {
     EditorTimelineResetIntFmt,
     EditorTimelineZoomHint,
 
+    // 全局快捷键：贴图剪贴板 / 截图收藏夹
+    OptHkPinClipboard,
+    OptHkPinClipboardDesc,
+    OptHkCollection,
+    OptHkCollectionDesc,
+
     Count
 };
 
