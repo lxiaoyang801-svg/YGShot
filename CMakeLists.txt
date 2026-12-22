@@ -64,7 +64,16 @@ add_executable(YGShot WIN32
     res/app.rc
 )
 
-target_include_directories(YGShot PRIVATE src)
+# 统一版本号唯一入口：只需修改上方 project(YGShot VERSION x.y.z)
+# 自动生成 app_version.h（供 C++ 与 app.rc 共用）和 app.manifest
+set(YGSHOT_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+configure_file(res/app_version.h.in "${YGSHOT_GEN_DIR}/app_version.h" @ONLY)
+configure_file(res/app.manifest.in "${YGSHOT_GEN_DIR}/app.manifest" @ONLY)
+set_source_files_properties(res/app.rc PROPERTIES
+    OBJECT_DEPENDS "${YGSHOT_GEN_DIR}/app_version.h;${YGSHOT_GEN_DIR}/app.manifest"
+)
+
+target_include_directories(YGShot PRIVATE src "${YGSHOT_GEN_DIR}")
 
 # 开发期性能探针开关（默认关闭，产品包不包含任何探针代码）：
 #   cmake -DYGSHOT_ENABLE_BENCH=ON  → 编译出 --rec-bench= 启动耗时基准
