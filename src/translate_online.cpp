@@ -279,11 +279,12 @@ bool validateTranslateReady(const AppSettings& settings, std::wstring& outErr) {
         }
         return true;
     }
-    std::wstring baseUrl = trimW(settings.translateBaseUrl);
+    const auto& prof = settings.onlineProfile(settings.translateProvider);
+    std::wstring baseUrl = trimW(prof.baseUrl);
     if (baseUrl.empty()) baseUrl = defaultTranslateBaseUrl(settings.translateProvider);
-    std::wstring model = trimW(settings.translateModel);
+    std::wstring model = trimW(prof.model);
     if (model.empty()) model = defaultTranslateModel(settings.translateProvider);
-    std::wstring apiKey = trimW(settings.translateApiKey);
+    std::wstring apiKey = trimW(prof.apiKey);
 
     if (buildChatCompletionsUrl(baseUrl).empty()) {
         outErr = L"请先在「设置 → 翻译」中填写接口地址（Base URL）";
@@ -310,11 +311,12 @@ TranslateBatchResult translateOnlineBatch(const AppSettings& settings,
         return res;
     }
 
-    std::wstring baseUrl = trimW(settings.translateBaseUrl);
+    const auto& prof = settings.onlineProfile(settings.translateProvider);
+    std::wstring baseUrl = trimW(prof.baseUrl);
     if (baseUrl.empty()) baseUrl = defaultTranslateBaseUrl(settings.translateProvider);
-    std::wstring model = trimW(settings.translateModel);
+    std::wstring model = trimW(prof.model);
     if (model.empty()) model = defaultTranslateModel(settings.translateProvider);
-    std::wstring apiKey = trimW(settings.translateApiKey);
+    std::wstring apiKey = trimW(prof.apiKey);
 
     std::wstring fullUrl = buildChatCompletionsUrl(baseUrl);
     if (fullUrl.empty()) {

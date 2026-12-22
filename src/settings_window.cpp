@@ -879,18 +879,19 @@ std::wstring crLfToLf(const std::wstring& s) {
 void syncTranslateEditTexts(SettingsWinState* st) {
     if (!st) return;
     st->transEditUpdating = true;
+    const auto& prof = st->settings.onlineProfile(st->settings.translateProvider);
     if (st->edtTransUrl) {
-        SetWindowTextW(st->edtTransUrl, st->settings.translateBaseUrl.c_str());
+        SetWindowTextW(st->edtTransUrl, prof.baseUrl.c_str());
         SendMessageW(st->edtTransUrl, 0x1501 /*EM_SETCUEBANNER*/, TRUE,
                      reinterpret_cast<LPARAM>(tr(StrId::TransUrlPlaceholder)));
     }
     if (st->edtTransModel) {
-        SetWindowTextW(st->edtTransModel, st->settings.translateModel.c_str());
+        SetWindowTextW(st->edtTransModel, prof.model.c_str());
         SendMessageW(st->edtTransModel, 0x1501 /*EM_SETCUEBANNER*/, TRUE,
                      reinterpret_cast<LPARAM>(tr(StrId::TransModelPlaceholder)));
     }
     if (st->edtTransKey) {
-        SetWindowTextW(st->edtTransKey, st->settings.translateApiKey.c_str());
+        SetWindowTextW(st->edtTransKey, prof.apiKey.c_str());
         const wchar_t* keyHint = (st->settings.translateProvider == TranslateBilibili)
             ? tr(StrId::TransKeyPlaceholderOpt) : tr(StrId::TransKeyPlaceholderReq);
         SendMessageW(st->edtTransKey, 0x1501 /*EM_SETCUEBANNER*/, TRUE,
@@ -2905,9 +2906,10 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 s.resize(static_cast<size_t>(std::max(0, len)));
                 return s;
             };
-            if (LOWORD(wp) == IDC_TRANS_URL_EDIT) st->settings.translateBaseUrl = readEdit(st->edtTransUrl);
-            else if (LOWORD(wp) == IDC_TRANS_MODEL_EDIT) st->settings.translateModel = readEdit(st->edtTransModel);
-            else if (LOWORD(wp) == IDC_TRANS_KEY_EDIT) st->settings.translateApiKey = readEdit(st->edtTransKey);
+            auto& prof = st->settings.onlineProfile(st->settings.translateProvider);
+            if (LOWORD(wp) == IDC_TRANS_URL_EDIT) prof.baseUrl = readEdit(st->edtTransUrl);
+            else if (LOWORD(wp) == IDC_TRANS_MODEL_EDIT) prof.model = readEdit(st->edtTransModel);
+            else if (LOWORD(wp) == IDC_TRANS_KEY_EDIT) prof.apiKey = readEdit(st->edtTransKey);
             else if (LOWORD(wp) == IDC_TRANS_PROMPT_EDIT) {
                 std::wstring txt = crLfToLf(readEdit(st->edtTransPrompt));
                 st->settings.translatePrompt = (txt == defaultTranslatePrompt()) ? std::wstring() : txt;
@@ -3578,22 +3580,6 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (ptInF(pt, st->rcTransProvBtns[i])) {
                         if (st->settings.translateProvider != i) {
                             st->settings.translateProvider = i;
-                            if (i == TranslateBilibili) {
-                                st->settings.translateBaseUrl = defaultTranslateBaseUrl(TranslateBilibili);
-                                st->settings.translateModel = defaultTranslateModel(TranslateBilibili);
-                            } else if (i == TranslateDoubao) {
-                                st->settings.translateBaseUrl = defaultTranslateBaseUrl(TranslateDoubao);
-                                if (st->settings.translateModel.empty() ||
-                                    st->settings.translateModel == defaultTranslateModel(TranslateBilibili)) {
-                                    st->settings.translateModel = defaultTranslateModel(TranslateDoubao);
-                                }
-                            } else if (i == TranslateCustom) {
-                                if (st->settings.translateBaseUrl == defaultTranslateBaseUrl(TranslateBilibili) ||
-                                    st->settings.translateBaseUrl == defaultTranslateBaseUrl(TranslateDoubao)) {
-                                    st->settings.translateBaseUrl.clear();
-                                    st->settings.translateModel.clear();
-                                }
-                            }
                             ++st->transTestSeq;
                             st->transTesting = false;
                             st->transTestMsg.clear();

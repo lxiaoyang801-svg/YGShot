@@ -83,11 +83,28 @@ struct AppSettings {
     std::vector<std::wstring> customGroups; // 收藏夹顶部自定义分组
 
     // 翻译引擎配置：0=离线翻译（默认）, 1=B站在线 (Index-Translate), 2=豆包在线 (火山方舟), 3=自定义 OpenAI 兼容
+    struct OnlineTranslateProfile {
+        std::wstring baseUrl;
+        std::wstring model;
+        std::wstring apiKey;
+    };
     int translateProvider = 0;
-    std::wstring translateBaseUrl;
-    std::wstring translateModel;
-    std::wstring translateApiKey;
-    std::wstring translatePrompt; // 空=使用内置默认专业翻译提示词（支持 {{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}}）
+    // 3 个在线引擎（[0]=B站, [1]=豆包, [2]=自定义）各自独立保存 URL / Model / API Key，切换互不覆盖
+    OnlineTranslateProfile translateProfiles[3] = {
+        { L"https://index-translate.bilibili.com/v1", L"Index-Translate-35B-A3B", L"" },
+        { L"https://ark.cn-beijing.volces.com/api/v3", L"doubao-seed-translation-250915", L"" },
+        { L"", L"", L"" },
+    };
+    std::wstring translatePrompt; // 在线引擎共用提示词；空=内置默认专业翻译提示词（支持 {{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}}）
+
+    OnlineTranslateProfile& onlineProfile(int provider) {
+        int idx = (provider >= 1 && provider <= 3) ? (provider - 1) : 0;
+        return translateProfiles[idx];
+    }
+    const OnlineTranslateProfile& onlineProfile(int provider) const {
+        int idx = (provider >= 1 && provider <= 3) ? (provider - 1) : 0;
+        return translateProfiles[idx];
+    }
 };
 
 // 获取同目录配置文件路径：<exeDir>\settings.ini

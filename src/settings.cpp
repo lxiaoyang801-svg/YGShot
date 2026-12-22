@@ -374,6 +374,8 @@ AppSettings loadAppSettings() {
         text = utf8ToWideLocal(raw.substr(off));
     }
 
+    std::wstring legacyTransUrl, legacyTransModel, legacyTransKey;
+    bool hasNewTransProfileKey = false;
     size_t pos = 0;
     while (pos < text.size()) {
         size_t nl = text.find(L'\n', pos);
@@ -476,12 +478,30 @@ AppSettings loadAppSettings() {
             s.editorKeyOsd = (_wcsicmp(v.c_str(), L"1") == 0 || _wcsicmp(v.c_str(), L"true") == 0);
         } else if (_wcsicmp(k.c_str(), L"translate_provider") == 0) {
             s.translateProvider = std::clamp(_wtoi(v.c_str()), 0, 3);
+        } else if (_wcsicmp(k.c_str(), L"translate_bili_url") == 0) {
+            s.translateProfiles[0].baseUrl = v; hasNewTransProfileKey = true;
+        } else if (_wcsicmp(k.c_str(), L"translate_bili_model") == 0) {
+            s.translateProfiles[0].model = v; hasNewTransProfileKey = true;
+        } else if (_wcsicmp(k.c_str(), L"translate_bili_key") == 0) {
+            s.translateProfiles[0].apiKey = v; hasNewTransProfileKey = true;
+        } else if (_wcsicmp(k.c_str(), L"translate_doubao_url") == 0) {
+            s.translateProfiles[1].baseUrl = v; hasNewTransProfileKey = true;
+        } else if (_wcsicmp(k.c_str(), L"translate_doubao_model") == 0) {
+            s.translateProfiles[1].model = v; hasNewTransProfileKey = true;
+        } else if (_wcsicmp(k.c_str(), L"translate_doubao_key") == 0) {
+            s.translateProfiles[1].apiKey = v; hasNewTransProfileKey = true;
+        } else if (_wcsicmp(k.c_str(), L"translate_custom_url") == 0) {
+            s.translateProfiles[2].baseUrl = v; hasNewTransProfileKey = true;
+        } else if (_wcsicmp(k.c_str(), L"translate_custom_model") == 0) {
+            s.translateProfiles[2].model = v; hasNewTransProfileKey = true;
+        } else if (_wcsicmp(k.c_str(), L"translate_custom_key") == 0) {
+            s.translateProfiles[2].apiKey = v; hasNewTransProfileKey = true;
         } else if (_wcsicmp(k.c_str(), L"translate_base_url") == 0) {
-            s.translateBaseUrl = v;
+            legacyTransUrl = v;
         } else if (_wcsicmp(k.c_str(), L"translate_model") == 0) {
-            s.translateModel = v;
+            legacyTransModel = v;
         } else if (_wcsicmp(k.c_str(), L"translate_api_key") == 0) {
-            s.translateApiKey = v;
+            legacyTransKey = v;
         } else if (_wcsicmp(k.c_str(), L"translate_prompt") == 0) {
             // 还原 INI 中转义的 \n 与 \\ 
             std::wstring decoded;
@@ -517,6 +537,13 @@ AppSettings loadAppSettings() {
             }
             pushGroup(cur);
         }
+    }
+    if (!hasNewTransProfileKey && s.translateProvider >= 1 && s.translateProvider <= 3 &&
+        (!legacyTransUrl.empty() || !legacyTransModel.empty() || !legacyTransKey.empty())) {
+        auto& prof = s.onlineProfile(s.translateProvider);
+        if (!legacyTransUrl.empty()) prof.baseUrl = legacyTransUrl;
+        if (!legacyTransModel.empty()) prof.model = legacyTransModel;
+        if (!legacyTransKey.empty()) prof.apiKey = legacyTransKey;
     }
     return s;
 }
@@ -593,9 +620,15 @@ bool saveAppSettings(const AppSettings& s) {
         L"editor_click_ripples=" + std::wstring(s.editorClickRipples ? L"1" : L"0") + L"\r\n"
         L"editor_key_osd=" + std::wstring(s.editorKeyOsd ? L"1" : L"0") + L"\r\n"
         L"translate_provider=" + std::to_wstring(std::clamp(s.translateProvider, 0, 3)) + L"\r\n"
-        L"translate_base_url=" + s.translateBaseUrl + L"\r\n"
-        L"translate_model=" + s.translateModel + L"\r\n"
-        L"translate_api_key=" + s.translateApiKey + L"\r\n"
+        L"translate_bili_url=" + s.translateProfiles[0].baseUrl + L"\r\n"
+        L"translate_bili_model=" + s.translateProfiles[0].model + L"\r\n"
+        L"translate_bili_key=" + s.translateProfiles[0].apiKey + L"\r\n"
+        L"translate_doubao_url=" + s.translateProfiles[1].baseUrl + L"\r\n"
+        L"translate_doubao_model=" + s.translateProfiles[1].model + L"\r\n"
+        L"translate_doubao_key=" + s.translateProfiles[1].apiKey + L"\r\n"
+        L"translate_custom_url=" + s.translateProfiles[2].baseUrl + L"\r\n"
+        L"translate_custom_model=" + s.translateProfiles[2].model + L"\r\n"
+        L"translate_custom_key=" + s.translateProfiles[2].apiKey + L"\r\n"
         L"translate_prompt=" + promptEsc + L"\r\n"
         L"groups=" + groupsJoined + L"\r\n";
 

@@ -244,9 +244,9 @@ int runTranslateTestCli(const std::wstring& cmdLine) {
         AppSettings onlineCfg = loadAppSettings();
         if (_wcsicmp(onlineMode.c_str(), L"bilibili") == 0) {
             onlineCfg.translateProvider = TranslateBilibili;
-            onlineCfg.translateBaseUrl = defaultTranslateBaseUrl(TranslateBilibili);
-            onlineCfg.translateModel = defaultTranslateModel(TranslateBilibili);
-            onlineCfg.translateApiKey.clear();
+            auto& p = onlineCfg.onlineProfile(TranslateBilibili);
+            if (p.baseUrl.empty()) p.baseUrl = defaultTranslateBaseUrl(TranslateBilibili);
+            if (p.model.empty()) p.model = defaultTranslateModel(TranslateBilibili);
         } else if (_wcsicmp(onlineMode.c_str(), L"doubao") == 0) {
             onlineCfg.translateProvider = TranslateDoubao;
         }
