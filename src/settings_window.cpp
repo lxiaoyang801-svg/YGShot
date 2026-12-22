@@ -1609,7 +1609,7 @@ void renderSettingsWindow(SettingsWinState* st) {
                      sel ? kColTextPrimary : kColTextSecond);
     }
 
-    drawTextFast(st, st->fmtSmall.Get(), L"v1.5",
+    drawTextFast(st, st->fmtSmall.Get(), L"v1.6",
                  D2D1::RectF(16.0f * d, st->winH - 28.0f * d, 150.0f * d, st->winH - 10.0f * d), kColTextMuted);
 
     // 3. 右侧白底卡片容器
