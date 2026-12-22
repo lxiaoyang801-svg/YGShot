@@ -43,7 +43,8 @@ public:
     ~FloatingToast() { close(); }
 
     void show(HINSTANCE hInst, POINT centerAnchorScreenPt, const std::wstring& text, float dpi,
-              UINT durationMs = 2200, const RECT* avoidRect = nullptr);
+              UINT durationMs = 2200, const RECT* avoidRect = nullptr, bool excludeFromCapture = false);
+    void hide();
     void close();
 
 private:

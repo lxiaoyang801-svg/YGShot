@@ -652,7 +652,7 @@ LRESULT CALLBACK FloatingToast::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             return 0;
         }
         if (msg == WM_TIMER && wp == kTimerToastEnd) {
-            self->close();
+            self->hide();
             return 0;
         }
     }
@@ -662,8 +662,8 @@ LRESULT CALLBACK FloatingToast::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 }
 
 void FloatingToast::show(HINSTANCE hInst, POINT centerAnchorScreenPt, const std::wstring& text, float dpi,
-                         UINT durationMs, const RECT* avoidRect) {
-    close();
+                         UINT durationMs, const RECT* avoidRect, bool excludeFromCapture) {
+    hide();
     if (text.empty() || !gfx().init()) return;
     dpi_ = std::max(1.0f, dpi);
     text_ = text;
@@ -685,51 +685,90 @@ void FloatingToast::show(HINSTANCE hInst, POINT centerAnchorScreenPt, const std:
             if (SUCCEEDED(layout->GetMetrics(&m))) tw = m.widthIncludingTrailingWhitespace;
         }
     }
-    width_ = std::clamp(static_cast<int>(std::lround(tw + 32.0f * dpi_)), static_cast<int>(std::lround(110.0f * dpi_)), static_cast<int>(std::lround(520.0f * dpi_)));
-    height_ = static_cast<int>(std::lround(36.0f * dpi_));
+    const int nw = std::clamp(static_cast<int>(std::lround(tw + 32.0f * dpi_)), static_cast<int>(std::lround(110.0f * dpi_)), static_cast<int>(std::lround(520.0f * dpi_)));
+    const int nh = static_cast<int>(std::lround(36.0f * dpi_));
 
     MONITORINFO mi{ sizeof(mi) };
     GetMonitorInfoW(MonitorFromPoint(centerAnchorScreenPt, MONITOR_DEFAULTTONEAREST), &mi);
     const RECT& mon = mi.rcWork;
-    int x = std::clamp<int>(centerAnchorScreenPt.x - width_ / 2, mon.left + 8, mon.right - 8 - width_);
-    int y = std::clamp<int>(centerAnchorScreenPt.y - height_ - static_cast<int>(std::lround(12.0f * dpi_)), mon.top + 8, mon.bottom - 8 - height_);
+    int x = std::clamp<int>(centerAnchorScreenPt.x - nw / 2, mon.left + 8, mon.right - 8 - nw);
+    int y = std::clamp<int>(centerAnchorScreenPt.y - nh - static_cast<int>(std::lround(12.0f * dpi_)), mon.top + 8, mon.bottom - 8 - nh);
 
-    // 需要避开某块矩形（录制区域）时：先整体挪到其下方，再试上方；都放不下就不弹。
-    // 临时浮层绝不能用 WDA 排除——DWM 不会补下层内容，录像里会留下纯黑方块。
+    // 需要避开录制区域时：优先整体挪到其下方或上方（区域录制时连 GDI/老系统也 0 入镜）；
+    // 若上下都放不下（如全屏录制），仅在 excludeFromCapture=true 且系统支持 WDA_EXCLUDEFROMCAPTURE 时才留在录区内以防入镜模式显示。
+    bool overlapsAvoid = false;
     if (avoidRect) {
-        RECT self{ x, y, x + width_, y + height_ };
+        RECT self{ x, y, x + nw, y + nh };
         RECT inter{};
         if (IntersectRect(&inter, &self, avoidRect)) {
             const int gap = static_cast<int>(std::lround(12.0f * dpi_));
             const int downY = avoidRect->bottom + gap;
-            const int upY = avoidRect->top - height_ - gap;
-            if (downY + height_ <= mon.bottom - 8) {
+            const int upY = avoidRect->top - nh - gap;
+            if (downY + nh <= mon.bottom - 8) {
                 y = downY;
             } else if (upY >= mon.top + 8) {
                 y = upY;
             } else {
-                close();
-                return;
+                overlapsAvoid = true;
+                if (!excludeFromCapture) return;
             }
         }
     }
 
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = wndProc;
-    wc.hInstance = hInst ? hInst : GetModuleHandleW(nullptr);
-    wc.lpszClassName = kFloatToastClass;
-    RegisterClassExW(&wc);
+    if (!hwnd_) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = wndProc;
+        wc.hInstance = hInst ? hInst : GetModuleHandleW(nullptr);
+        wc.lpszClassName = kFloatToastClass;
+        RegisterClassExW(&wc);
 
-    hwnd_ = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-        kFloatToastClass, L"", WS_POPUP | WS_VISIBLE,
-        x, y, width_, height_, nullptr, nullptr, wc.hInstance, this);
-    if (hwnd_) {
+        // 常驻复用的屏外预热窗口（同 ModernTooltip 已用 DXGI 探针实测验证的模式）：
+        // 先在屏外 (-32000, -32000) 显示并 DwmFlush 完成首次合成，再挂 WDA_EXCLUDEFROMCAPTURE，
+        // 彻底避免“新建瞬间闪入录像”或“SW_HIDE 后重显留纯黑方块”。
+        hwnd_ = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            kFloatToastClass, L"", WS_POPUP | WS_VISIBLE,
+            -32000, -32000, nw, nh, nullptr, nullptr, wc.hInstance, this);
+        if (!hwnd_) return;
         int corner = 2;
         DwmSetWindowAttribute(hwnd_, 33, &corner, sizeof(corner));
-        SetTimer(hwnd_, kTimerToastEnd, durationMs, nullptr);
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        DwmFlush();
+    }
+
+    const DWORD wantAff = excludeFromCapture ? 0x00000011u : 0x00000000u;
+    SetWindowDisplayAffinity(hwnd_, wantAff);
+    if (excludeFromCapture) {
+        DWORD curAff = 0;
+        if (!GetWindowDisplayAffinity(hwnd_, &curAff) || curAff != 0x00000011u) {
+            DwmFlush();
+            SetWindowDisplayAffinity(hwnd_, 0x00000011u);
+            curAff = 0;
+            GetWindowDisplayAffinity(hwnd_, &curAff);
+        }
+        // 极老 Win10 (<2004) 等不支持 0x11 的环境且与录制区重叠：保持在屏外不弹，绝不污染录像
+        if (overlapsAvoid && curAff != 0x00000011u) {
+            return;
+        }
+    }
+
+    if (width_ != nw || height_ != nh) {
+        width_ = nw;
+        height_ = nh;
+        rt_.Reset();
+    }
+    SetWindowPos(hwnd_, HWND_TOPMOST, x, y, width_, height_, SWP_NOACTIVATE);
+    SetTimer(hwnd_, kTimerToastEnd, durationMs, nullptr);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void FloatingToast::hide() {
+    // 不做 SW_HIDE / DestroyWindow，改移回屏外保持窗口可见，使 WDA_EXCLUDEFROMCAPTURE 标记永久保活
+    if (hwnd_) {
+        KillTimer(hwnd_, kTimerToastEnd);
+        if (IsWindowVisible(hwnd_)) {
+            SetWindowPos(hwnd_, HWND_TOPMOST, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
 }
 
@@ -965,10 +1004,10 @@ void RecorderSession::showBarToast(const std::wstring& msg) {
     } else {
         GetCursorPos(&anchor);
     }
-    // 录制中且用户未选择「显示工具条」：Toast 挪到录制区域之外（上下都放不下就不弹）。
-    // Toast 每次都是新建窗口，排除标记无法稳定保持，故走避让而不走 WDA
-    const bool avoidRec = recorder_.isRecording() && !settings_.recBarInCapture;
-    toast_.show(hInst_, anchor, msg, dpi_, 2200, avoidRec ? &recRc_ : nullptr);
+    // 录制中且用户未选择「显示工具条」：优先避让到录制区域外；
+    // 若全屏录制上下都放不下，则启用常驻屏外预热窗 + WDA_EXCLUDEFROMCAPTURE，屏幕可见且录像无痕。
+    const bool excludeToast = (recorder_.isRecording() || starting_.load()) && !settings_.recBarInCapture;
+    toast_.show(hInst_, anchor, msg, dpi_, 2200, excludeToast ? &recRc_ : nullptr, excludeToast);
 }
 
 void RecorderSession::updateBarTooltip(int btnIdx) {
@@ -2230,6 +2269,7 @@ LRESULT RecorderSession::handleBarMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (setHwnd_) SetWindowDisplayAffinity(setHwnd_, aff);
                 }
                 tooltip_.hide(); // 正在显示的提示还是旧开关状态，收起后下次悬停按新开关重设
+                toast_.hide();   // 同步收起旧开关态的 Toast，避免残留入镜/不入镜不一致
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (hit == TbWindowFollow && !recorder_.isRecording()) {
                 if (windowFollowOn_) {

@@ -4278,8 +4278,12 @@ void VideoEditorWindow::confirmCloseChoice(int btnIndex) {
     if (kind != CpUnsaved) return;
     if (btnIndex == 0) return;                 // 取消 → 留在编辑器
     if (btnIndex == 2) {                       // 保存并关闭（与原「是」完全一致）
-        // 只有「剪辑过 + 没导出过」才落项目与独立文件夹；不剪辑时恢复原片秒保存
-        const bool edited = !undoStack_.empty() || !redoStack_.empty();
+        // 只有「存在剪辑内容（含录屏时按快捷键打的运镜标记）且没导出过」才落项目与独立文件夹；
+        // 完全无剪辑时恢复原片秒保存，不产生多余工程目录。
+        const bool edited = !undoStack_.empty() || !redoStack_.empty() ||
+                            !proj_.zooms.empty() || !proj_.speeds.empty() || !proj_.cutRanges.empty() ||
+                            !proj_.crop.isFull() ||
+                            proj_.trimStartMs > 0 || (proj_.sourceDurationMs > 0 && proj_.trimEndMs < proj_.sourceDurationMs);
         std::wstring stem;
         std::wstring keepPath = buildDefaultExportPath(settings_.recSaveDir, false);
         if (edited) {
