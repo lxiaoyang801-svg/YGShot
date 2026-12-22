@@ -842,6 +842,48 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     { L"截图收藏夹", L"截圖收藏夾", L"Screenshot Collection", L"スクリーンショット履歴", L"스크린샷 컬렉션", L"Collection de captures", L"Screenshot-Sammlung", L"Colección de capturas" },
     // OptHkCollectionDesc
     { L"快速打开截图收藏夹查看、搜索、复制或贴图历史记录（默认未设置）", L"快速開啟截圖收藏夾檢視、搜尋、複製或貼圖歷史記錄（預設未設定）", L"Quickly open Screenshot Collection to browse, search or pin history (unset by default)", L"スクリーンショット履歴を素早く開いて閲覧・検索・ピン留めします（既定：未設定）", L"스크린샷 컬렉션을 빠르게 열어 기록을 확인·검색·고정합니다(기본: 미설정)", L"Ouvrir rapidement la collection pour consulter, chercher ou épingler (non défini par défaut)", L"Screenshot-Sammlung schnell zum Durchsuchen oder Anheften öffnen (Standard: nicht festgelegt)", L"Abre rápidamente la colección para ver, buscar o fijar capturas (sin asignar por defecto)" },
+    // NavTranslate
+    { L"翻译", L"翻譯", L"Translate", L"翻訳", L"번역", L"Traduction", L"Übersetzen", L"Traducir" },
+    // SecTranslate
+    { L"翻译", L"翻譯", L"Translation", L"翻訳設定", L"번역 설정", L"Traduction", L"Übersetzung", L"Traducción" },
+    // OptTransProvider
+    { L"翻译引擎", L"翻譯引擎", L"Translation Engine", L"翻訳エンジン", L"번역 엔진", L"Moteur de traduction", L"Übersetzungs-Engine", L"Motor de traducción" },
+    // OptTransProviderDesc
+    { L"默认使用本地离线翻译；可随时切换为 B站 / 豆包 或任意 OpenAI 兼容在线接口", L"預設使用本機離線翻譯；可隨時切換為 B站 / 豆包 或任意 OpenAI 相容線上介面", L"Uses offline translation by default; switch to Bilibili, Doubao, or any OpenAI-compatible API", L"既定はオフライン翻訳です。Bilibili・Doubao・任意の OpenAI 互換 API に切替可能", L"기본은 오프라인 번역이며 Bilibili / Doubao 또는 OpenAI 호환 API로 전환할 수 있습니다", L"Hors ligne par défaut ; basculez vers Bilibili, Doubao ou toute API compatible OpenAI", L"Standardmäßig offline; Wechsel zu Bilibili, Doubao oder OpenAI-kompatibler API möglich", L"Sin conexión por defecto; cambia a Bilibili, Doubao o cualquier API compatible con OpenAI" },
+    // TransProvOffline
+    { L"离线翻译", L"離線翻譯", L"Offline", L"オフライン", L"오프라인", L"Hors ligne", L"Offline", L"Sin conexión" },
+    // TransProvBilibili
+    { L"B站在线", L"B站線上", L"Bilibili", L"Bilibili", L"Bilibili", L"Bilibili", L"Bilibili", L"Bilibili" },
+    // TransProvDoubao
+    { L"豆包在线", L"豆包線上", L"Doubao", L"Doubao", L"Doubao", L"Doubao", L"Doubao", L"Doubao" },
+    // TransProvCustom
+    { L"自定义", L"自訂", L"Custom", L"カスタム", L"사용자 지정", L"Personnalisé", L"Benutzerdef.", L"Personalizado" },
+    // TransOfflineNote
+    { L"当前使用本地 Bergamot 离线翻译包（无需联网，默认支持中英互译）。\n如需更自然的译文或日/韩/法/德等多语种翻译，可在上方切换在线接口。", L"目前使用本機 Bergamot 離線翻譯包（無需連網，預設支援中英互譯）。\n如需更自然的譯文或日/韓/法/德等多語種翻譯，可在上方切換線上介面。", L"Using local Bergamot offline engine (no internet required, ZH↔EN).\nSwitch to an online API above for higher quality and more languages.", L"ローカルの Bergamot オフライン翻訳を使用中（通信不要・中英対応）。\nより高品質・多言語翻訳には上のオンライン API を選択してください。", L"로컬 Bergamot 오프라인 번역을 사용 중입니다(인터넷 불필요, 중↔영).\n더 높은 품질과 다국어 번역은 위 온라인 엔진을 선택하세요.", L"Utilise le moteur hors ligne local Bergamot (sans internet, ZH↔EN).\nChoisissez une API en ligne ci-dessus pour plus de langues et de qualité.", L"Lokale Bergamot-Offline-Engine aktiv (kein Internet nötig, ZH↔EN).\nFür höhere Qualität und mehr Sprachen oben eine Online-API wählen.", L"Usando el motor local Bergamot sin conexión (ZH↔EN).\nCambia arriba a una API en línea para mayor calidad y más idiomas." },
+    // OptTransUrl
+    { L"接口地址", L"介面位址", L"Base URL", L"ベース URL", L"API 주소", L"URL API", L"Basis-URL", L"URL base" },
+    // OptTransModel
+    { L"模型名称", L"模型名稱", L"Model", L"モデル名", L"모델 이름", L"Modèle", L"Modell", L"Modelo" },
+    // OptTransKey
+    { L"API Key", L"API Key", L"API Key", L"API キー", L"API 키", L"Clé API", L"API-Key", L"API Key" },
+    // TransUrlPlaceholder
+    { L"例如 https://api.openai.com/v1", L"例如 https://api.openai.com/v1", L"e.g. https://api.openai.com/v1", L"例：https://api.openai.com/v1", L"예: https://api.openai.com/v1", L"ex. https://api.openai.com/v1", L"z. B. https://api.openai.com/v1", L"ej. https://api.openai.com/v1" },
+    // TransModelPlaceholder
+    { L"填写模型名或推理接入点 ID", L"填寫模型名或推理接入點 ID", L"Model name or endpoint ID", L"モデル名またはエンドポイント ID", L"모델 이름 또는 엔드포인트 ID", L"Nom du modèle ou endpoint", L"Modellname oder Endpoint-ID", L"Nombre del modelo o endpoint" },
+    // TransKeyPlaceholderOpt
+    { L"可留空（免 Key 公开接口）", L"可留空（免 Key 公開介面）", L"Optional (no key required)", L"空欄可（キー不要）", L"비워 둘 수 있음(키 불필요)", L"Optionnel (sans clé)", L"Optional (kein Key nötig)", L"Opcional (sin clave)" },
+    // TransKeyPlaceholderReq
+    { L"输入您的 API Key（仅保存在本地）", L"輸入您的 API Key（僅儲存在本機）", L"Enter your API Key (stored locally only)", L"API キーを入力（ローカルのみ保存）", L"API 키 입력(로컬에만 저장)", L"Saisissez votre clé API (stockée localement)", L"API-Key eingeben (nur lokal gespeichert)", L"Introduce tu API Key (solo local)" },
+    // BtnTestConnect
+    { L"测试连接", L"測試連線", L"Test Connection", L"接続テスト", L"연결 테스트", L"Tester", L"Testen", L"Probar" },
+    // TransTesting
+    { L"正在测试连接…", L"正在測試連線…", L"Testing connection…", L"接続テスト中…", L"연결 테스트 중…", L"Test en cours…", L"Verbindung wird getestet…", L"Probando conexión…" },
+    // TransTestOkFmt
+    { L"连接成功 (%.0fms)：%s", L"連線成功 (%.0fms)：%s", L"Connected (%.0fms): %s", L"接続成功 (%.0fms)：%s", L"연결 성공 (%.0fms): %s", L"Connecté (%.0fms) : %s", L"Verbunden (%.0fms): %s", L"Conectado (%.0fms): %s" },
+    // OptTransPrompt
+    { L"翻译提示词（支持 {{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}}）", L"翻譯提示詞（支援 {{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}}）", L"System Prompt (supports {{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}})", L"プロンプト（{{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}} 対応）", L"프롬프트 ({{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}} 지원)", L"Prompt système ({{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}})", L"System-Prompt ({{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}})", L"Prompt del sistema ({{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}})" },
+    // BtnResetPrompt
+    { L"恢复默认提示词", L"恢復預設提示詞", L"Reset Prompt", L"既定に戻す", L"기본값 복원", L"Réinitialiser", L"Zurücksetzen", L"Restablecer" },
 };
 
 static_assert(std::size(kStrings) == static_cast<size_t>(StrId::Count), "kStrings must match StrId::Count");

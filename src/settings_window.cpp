@@ -2,10 +2,12 @@
 #include "lang.h"
 #include "history.h"
 #include "capture.h"
+#include "translate_online.h"
 #include <unordered_map>
 #include <ctime>
 #include <filesystem>
 #include <cwctype>
+#include <thread>
 
 namespace yg {
 
@@ -19,9 +21,14 @@ constexpr UINT_PTR kTimerCopyToast  = 2;
 constexpr UINT WM_APP_REC_COMMIT    = WM_APP + 31;
 constexpr UINT WM_APP_REC_CANCEL    = WM_APP + 32;
 constexpr UINT WM_APP_REC_CLEAR     = WM_APP + 33;
-constexpr UINT WM_APP_REC_REPAINT   = WM_APP + 34;
-constexpr int IDC_SEARCH_EDIT       = 6101;
-constexpr int IDC_TAG_MODAL_EDIT    = 6102;
+constexpr UINT WM_APP_REC_REPAINT     = WM_APP + 34;
+constexpr UINT WM_APP_TRANS_TEST_DONE = WM_APP + 35;
+constexpr int IDC_SEARCH_EDIT         = 6101;
+constexpr int IDC_TAG_MODAL_EDIT      = 6102;
+constexpr int IDC_TRANS_URL_EDIT      = 6103;
+constexpr int IDC_TRANS_MODEL_EDIT    = 6104;
+constexpr int IDC_TRANS_KEY_EDIT      = 6105;
+constexpr int IDC_TRANS_PROMPT_EDIT   = 6106;
 constexpr int IDC_PROMPT_EDIT       = 6201;
 constexpr int IDC_PROMPT_OK         = 6202;
 constexpr int IDC_PROMPT_CANCEL     = 6203;
@@ -459,6 +466,18 @@ struct SettingsWinState {
 
     HWND edtSearch = nullptr;
     HWND edtTagInput = nullptr;
+    HWND edtTransUrl = nullptr;
+    HWND edtTransModel = nullptr;
+    HWND edtTransKey = nullptr;
+    HWND edtTransPrompt = nullptr;
+    bool transEditUpdating = false;
+    int hoverTransProv = -1;
+    bool hoverTransTest = false;
+    bool hoverTransResetPrompt = false;
+    bool transTesting = false;
+    uint32_t transTestSeq = 0;
+    bool transTestOk = false;
+    std::wstring transTestMsg;
     WNDPROC origTagEditProc = nullptr;
     HFONT searchFont = nullptr;
     HBRUSH searchBgBrush = nullptr;
@@ -522,7 +541,7 @@ struct SettingsWinState {
     PreviewPopup preview;
 
     // 布局热点
-    D2D1_RECT_F navRects[4]{};
+    D2D1_RECT_F navRects[5]{};
     D2D1_RECT_F cardBox{};
     D2D1_RECT_F rcAboutGithub{};
     D2D1_RECT_F rcAutoSwitch{};
@@ -551,6 +570,14 @@ struct SettingsWinState {
     D2D1_RECT_F rcHkResetAll{};
     D2D1_RECT_F rcHkViewport{};
     float hkCardRight = 0.0f;
+    D2D1_RECT_F rcTransProvBtns[4]{};
+    D2D1_RECT_F rcTransUrlBox{};
+    D2D1_RECT_F rcTransModelBox{};
+    D2D1_RECT_F rcTransKeyBox{};
+    D2D1_RECT_F rcTransPromptBox{};
+    D2D1_RECT_F rcTransResetPrompt{};
+    D2D1_RECT_F rcTransTestBtn{};
+    D2D1_RECT_F rcTransTestMsg{};
     D2D1_RECT_F rcGroupBar{};
     std::vector<GroupPill> groupPills;
     std::vector<int> overflowGroupIdxs;
@@ -807,6 +834,74 @@ void updateSearchControlPlacement(SettingsWinState* st) {
             ShowWindow(st->edtTagInput, SW_SHOW);
         }
     }
+    const bool showTransEdits = (st->page == SettingsPage::Translate &&
+                                 st->settings.translateProvider != TranslateOffline);
+    auto placeTransEdit = [&](HWND hEdt, const D2D1_RECT_F& box, float padY) {
+        if (!hEdt) return;
+        if (!showTransEdits) {
+            if (GetFocus() == hEdt && st->hwnd) SetFocus(st->hwnd);
+            ShowWindow(hEdt, SW_HIDE);
+        } else {
+            int x = static_cast<int>(std::lround(box.left + 8.0f * d));
+            int y = static_cast<int>(std::lround(box.top + padY * d));
+            int w = std::max(60, static_cast<int>(std::lround((box.right - box.left) - 16.0f * d)));
+            int h = std::max(16, static_cast<int>(std::lround((box.bottom - box.top) - padY * 2.0f * d)));
+            MoveWindow(hEdt, x, y, w, h, TRUE);
+            ShowWindow(hEdt, SW_SHOW);
+        }
+    };
+    placeTransEdit(st->edtTransUrl, st->rcTransUrlBox, 5.0f);
+    placeTransEdit(st->edtTransModel, st->rcTransModelBox, 5.0f);
+    placeTransEdit(st->edtTransKey, st->rcTransKeyBox, 5.0f);
+    placeTransEdit(st->edtTransPrompt, st->rcTransPromptBox, 4.0f);
+}
+
+std::wstring lfToCrLf(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 32);
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'\r') continue;
+        if (s[i] == L'\n') out += L"\r\n";
+        else out.push_back(s[i]);
+    }
+    return out;
+}
+
+std::wstring crLfToLf(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t c : s) {
+        if (c != L'\r') out.push_back(c);
+    }
+    return out;
+}
+
+void syncTranslateEditTexts(SettingsWinState* st) {
+    if (!st) return;
+    st->transEditUpdating = true;
+    if (st->edtTransUrl) {
+        SetWindowTextW(st->edtTransUrl, st->settings.translateBaseUrl.c_str());
+        SendMessageW(st->edtTransUrl, 0x1501 /*EM_SETCUEBANNER*/, TRUE,
+                     reinterpret_cast<LPARAM>(tr(StrId::TransUrlPlaceholder)));
+    }
+    if (st->edtTransModel) {
+        SetWindowTextW(st->edtTransModel, st->settings.translateModel.c_str());
+        SendMessageW(st->edtTransModel, 0x1501 /*EM_SETCUEBANNER*/, TRUE,
+                     reinterpret_cast<LPARAM>(tr(StrId::TransModelPlaceholder)));
+    }
+    if (st->edtTransKey) {
+        SetWindowTextW(st->edtTransKey, st->settings.translateApiKey.c_str());
+        const wchar_t* keyHint = (st->settings.translateProvider == TranslateBilibili)
+            ? tr(StrId::TransKeyPlaceholderOpt) : tr(StrId::TransKeyPlaceholderReq);
+        SendMessageW(st->edtTransKey, 0x1501 /*EM_SETCUEBANNER*/, TRUE,
+                     reinterpret_cast<LPARAM>(keyHint));
+    }
+    if (st->edtTransPrompt) {
+        const std::wstring effective = st->settings.translatePrompt.empty()
+            ? defaultTranslatePrompt() : st->settings.translatePrompt;
+        SetWindowTextW(st->edtTransPrompt, lfToCrLf(effective).c_str());
+    }
+    st->transEditUpdating = false;
 }
 
 void reloadCollectionEntries(SettingsWinState* st) {
@@ -1005,7 +1100,7 @@ void computeLayout(SettingsWinState* st) {
 
     float ny = 74.0f * d;
     float nh = 34.0f * d;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         st->navRects[i] = D2D1::RectF(pad, ny, sideW - pad, ny + nh);
         ny += nh + 5.0f * d;
     }
@@ -1119,6 +1214,50 @@ void computeLayout(SettingsWinState* st) {
 
         y += 4.0f * d;
         st->rcHkResetAll = D2D1::RectF(innerL, y, innerL + 168.0f * d, y + resetAllH);
+    }
+
+    // Page 2: 翻译（引擎 4 选 1 + 在线接口配置 + 自定义多行提示词 + 测试连接）
+    {
+        const float provCardT = innerT + 30.0f * d;
+        const float provCardH = 88.0f * d;
+        const float segL = innerL + 14.0f * d;
+        const float segR = innerR - 14.0f * d;
+        const float segGap = 8.0f * d;
+        const float segW = std::max(60.0f * d, (segR - segL - segGap * 3.0f) / 4.0f);
+        const float segT = provCardT + 48.0f * d;
+        const float segB = segT + 28.0f * d;
+        for (int i = 0; i < 4; ++i) {
+            float x0 = segL + i * (segW + segGap);
+            st->rcTransProvBtns[i] = D2D1::RectF(x0, segT, x0 + segW, segB);
+        }
+
+        const float cfgCardT = provCardT + provCardH + 8.0f * d;
+        const float lblW = 78.0f * d;
+        const float editL = innerL + 14.0f * d + lblW;
+        const float editR = innerR - 14.0f * d;
+        const float rowH = 28.0f * d;
+        const float rowGap = 8.0f * d;
+        float ry = cfgCardT + 10.0f * d;
+        st->rcTransUrlBox = D2D1::RectF(editL, ry, editR, ry + rowH);
+        ry += rowH + rowGap;
+        st->rcTransModelBox = D2D1::RectF(editL, ry, editR, ry + rowH);
+        ry += rowH + rowGap;
+        st->rcTransKeyBox = D2D1::RectF(editL, ry, editR, ry + rowH);
+
+        const float cfgCardB = st->rcTransKeyBox.bottom + 10.0f * d;
+        const float promptCardT = cfgCardB + 8.0f * d;
+        const float actH = 30.0f * d;
+        const float actT = std::max(promptCardT + 86.0f * d, innerB - actH - 2.0f * d);
+        const float promptCardB = actT - 8.0f * d;
+
+        const float rstW = 98.0f * d;
+        st->rcTransResetPrompt = D2D1::RectF(innerR - 12.0f * d - rstW, promptCardT + 6.0f * d,
+                                             innerR - 12.0f * d, promptCardT + 26.0f * d);
+        st->rcTransPromptBox = D2D1::RectF(innerL + 12.0f * d, promptCardT + 30.0f * d,
+                                           innerR - 12.0f * d, std::max(promptCardT + 72.0f * d, promptCardB - 8.0f * d));
+
+        st->rcTransTestBtn = D2D1::RectF(innerL, actT, innerL + 104.0f * d, actT + actH);
+        st->rcTransTestMsg = D2D1::RectF(st->rcTransTestBtn.right + 10.0f * d, actT, innerR, actT + actH);
     }
 
     // Page 2: 截图收藏夹（方案 A：顶部固定单行 32px + 溢出收进 >> 下拉 + 达上限隐藏 +）
@@ -1452,9 +1591,9 @@ void renderSettingsWindow(SettingsWinState* st) {
                      D2D1::RectF(lx + ls + 9.0f * d, ly + 17.0f * d, 158.0f * d, ly + 32.0f * d), kColTextSecond);
     }
 
-    // 2. 左侧 4 个导航项
-    const StrId navIds[4] = { StrId::NavGeneral, StrId::NavHotkeys, StrId::NavCollection, StrId::NavAbout };
-    for (int i = 0; i < 4; ++i) {
+    // 2. 左侧 5 个导航项（常规 / 快捷键 / 翻译 / 收藏夹 / 关于）
+    const StrId navIds[5] = { StrId::NavGeneral, StrId::NavHotkeys, StrId::NavTranslate, StrId::NavCollection, StrId::NavAbout };
+    for (int i = 0; i < 5; ++i) {
         bool sel = (static_cast<int>(st->page) == i);
         bool hov = (st->hoverNav == i);
         if (sel) {
@@ -1712,6 +1851,98 @@ void renderSettingsWindow(SettingsWinState* st) {
             rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcScrollTrack, 2.5f * d, 2.5f * d), setBrush(st, 0xF1F5F9));
             rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcScrollThumb, 2.5f * d, 2.5f * d),
                                      setBrush(st, st->draggingScroll ? 0x94A3B8 : 0xCBD5E1));
+        }
+    }
+
+    // ==================== Page 2: 翻译 ====================
+    else if (st->page == SettingsPage::Translate) {
+        drawTextFast(st, st->fmtTitle.Get(), tr(StrId::SecTranslate),
+                     D2D1::RectF(innerL, innerT, innerR, innerT + 22.0f * d), kColTextPrimary);
+
+        const float provCardT = innerT + 30.0f * d;
+        const float provCardH = 88.0f * d;
+        D2D1_RECT_F rcProvCard = D2D1::RectF(innerL, provCardT, innerR, provCardT + provCardH);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(rcProvCard, 9.0f * d, 9.0f * d), setBrush(st, kColBorder), 1.0f * d);
+        drawTextFast(st, st->fmtHead.Get(), tr(StrId::OptTransProvider),
+                     D2D1::RectF(innerL + 14.0f * d, provCardT + 8.0f * d, innerR - 14.0f * d, provCardT + 25.0f * d), kColTextPrimary);
+        drawTextFast(st, st->fmtSmall.Get(), tr(StrId::OptTransProviderDesc),
+                     D2D1::RectF(innerL + 14.0f * d, provCardT + 25.0f * d, innerR - 14.0f * d, provCardT + 42.0f * d), kColTextSecond);
+
+        const StrId provIds[4] = {
+            StrId::TransProvOffline, StrId::TransProvBilibili, StrId::TransProvDoubao, StrId::TransProvCustom
+        };
+        for (int i = 0; i < 4; ++i) {
+            bool active = (st->settings.translateProvider == i);
+            bool hov = (st->hoverTransProv == i);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcTransProvBtns[i], 7.0f * d, 7.0f * d),
+                                     setBrush(st, active ? kColAccentBg : (hov ? 0xF1F5F9 : 0xF9FAFB)));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(st->rcTransProvBtns[i], 7.0f * d, 7.0f * d),
+                                     setBrush(st, active ? kColAccent : (hov ? kColBorderHover : 0xCBD5E1)),
+                                     active ? 1.5f * d : 1.0f * d);
+            drawTextFast(st, active ? st->fmtBodyBold.Get() : st->fmtBody.Get(), tr(provIds[i]),
+                         st->rcTransProvBtns[i], active ? kColAccent : kColTextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+
+        const float cfgCardT = provCardT + provCardH + 8.0f * d;
+        if (st->settings.translateProvider == TranslateOffline) {
+            D2D1_RECT_F rcNote = D2D1::RectF(innerL, cfgCardT, innerR, cfgCardT + 82.0f * d);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(rcNote, 9.0f * d, 9.0f * d), setBrush(st, 0xF8FAFC));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(rcNote, 9.0f * d, 9.0f * d), setBrush(st, kColBorder), 1.0f * d);
+            if (st->fmtSmall) {
+                st->fmtSmall->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                D2D1_RECT_F trc = D2D1::RectF(rcNote.left + 14.0f * d, rcNote.top + 12.0f * d,
+                                              rcNote.right - 14.0f * d, rcNote.bottom - 12.0f * d);
+                const wchar_t* note = tr(StrId::TransOfflineNote);
+                rt->DrawTextW(note, static_cast<UINT32>(wcslen(note)), st->fmtSmall.Get(), trc, setBrush(st, kColTextSecond));
+                st->fmtSmall->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+        } else {
+            const float cfgCardB = st->rcTransKeyBox.bottom + 10.0f * d;
+            D2D1_RECT_F rcCfg = D2D1::RectF(innerL, cfgCardT, innerR, cfgCardB);
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(rcCfg, 9.0f * d, 9.0f * d), setBrush(st, kColBorder), 1.0f * d);
+
+            auto drawFieldRow = [&](const wchar_t* label, const D2D1_RECT_F& box) {
+                drawTextFast(st, st->fmtBodyBold.Get(), label,
+                             D2D1::RectF(innerL + 14.0f * d, box.top, box.left - 8.0f * d, box.bottom), kColTextPrimary);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(box, 6.0f * d, 6.0f * d), setBrush(st, 0xFFFFFF));
+                rt->DrawRoundedRectangle(D2D1::RoundedRect(box, 6.0f * d, 6.0f * d), setBrush(st, 0xCBD5E1), 1.0f * d);
+            };
+            drawFieldRow(tr(StrId::OptTransUrl), st->rcTransUrlBox);
+            drawFieldRow(tr(StrId::OptTransModel), st->rcTransModelBox);
+            drawFieldRow(tr(StrId::OptTransKey), st->rcTransKeyBox);
+
+            // 自定义提示词卡片（内含多行可滚动文本框 + 恢复默认提示词按钮）
+            const float promptCardT = cfgCardB + 8.0f * d;
+            const float promptCardB = st->rcTransPromptBox.bottom + 8.0f * d;
+            D2D1_RECT_F rcPromptCard = D2D1::RectF(innerL, promptCardT, innerR, promptCardB);
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(rcPromptCard, 9.0f * d, 9.0f * d), setBrush(st, kColBorder), 1.0f * d);
+            drawTextFast(st, st->fmtSmallBold.Get(), tr(StrId::OptTransPrompt),
+                         D2D1::RectF(innerL + 12.0f * d, promptCardT + 6.0f * d, st->rcTransResetPrompt.left - 8.0f * d, promptCardT + 26.0f * d),
+                         kColTextPrimary);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcTransResetPrompt, 5.0f * d, 5.0f * d),
+                                     setBrush(st, st->hoverTransResetPrompt ? 0xF1F5F9 : 0xFFFFFF));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(st->rcTransResetPrompt, 5.0f * d, 5.0f * d),
+                                     setBrush(st, 0xCBD5E1), 1.0f * d);
+            drawTextFast(st, st->fmtSmall.Get(), tr(StrId::BtnResetPrompt), st->rcTransResetPrompt,
+                         kColTextSecond, DWRITE_TEXT_ALIGNMENT_CENTER);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcTransPromptBox, 6.0f * d, 6.0f * d), setBrush(st, 0xFFFFFF));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(st->rcTransPromptBox, 6.0f * d, 6.0f * d), setBrush(st, 0xCBD5E1), 1.0f * d);
+
+            // 测试连接按钮 + 结果提示
+            const bool hovTest = st->hoverTransTest && !st->transTesting;
+            rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcTransTestBtn, 7.0f * d, 7.0f * d),
+                                     setBrush(st, hovTest ? kColAccentBg : 0xFFFFFF));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(st->rcTransTestBtn, 7.0f * d, 7.0f * d),
+                                     setBrush(st, st->transTesting ? 0xCBD5E1 : kColAccent), 1.2f * d);
+            drawTextFast(st, st->fmtBodyBold.Get(), tr(StrId::BtnTestConnect), st->rcTransTestBtn,
+                         st->transTesting ? kColTextMuted : kColAccent, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+            if (st->transTesting) {
+                drawTextFast(st, st->fmtSmall.Get(), tr(StrId::TransTesting), st->rcTransTestMsg, kColTextSecond);
+            } else if (!st->transTestMsg.empty()) {
+                drawTextFast(st, st->fmtSmall.Get(), st->transTestMsg, st->rcTransTestMsg,
+                             st->transTestOk ? kColSuccess : kColDanger);
+            }
         }
     }
 
@@ -2559,6 +2790,8 @@ void switchPage(SettingsWinState* st, SettingsPage p) {
     st->hoverCardAct = -1;
     if (p == SettingsPage::General) {
         st->autoStart = isAutoStartEnabled();
+    } else if (p == SettingsPage::Translate) {
+        syncTranslateEditTexts(st);
     } else if (p == SettingsPage::Collection) {
         reloadCollectionEntries(st);
     }
@@ -2631,7 +2864,11 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_CTLCOLOREDIT:
         if (st && (reinterpret_cast<HWND>(lp) == st->edtSearch ||
-                   reinterpret_cast<HWND>(lp) == st->edtTagInput)) {
+                   reinterpret_cast<HWND>(lp) == st->edtTagInput ||
+                   reinterpret_cast<HWND>(lp) == st->edtTransUrl ||
+                   reinterpret_cast<HWND>(lp) == st->edtTransModel ||
+                   reinterpret_cast<HWND>(lp) == st->edtTransKey ||
+                   reinterpret_cast<HWND>(lp) == st->edtTransPrompt)) {
             HDC dc = reinterpret_cast<HDC>(wp);
             SetTextColor(dc, RGB(23, 23, 23));
             SetBkColor(dc, RGB(255, 255, 255));
@@ -2655,6 +2892,27 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (st && LOWORD(wp) == IDC_TAG_MODAL_EDIT && HIWORD(wp) == EN_CHANGE &&
             st->tagModalOpen && !st->tagInputUpdating) {
             flushTagInputText(st, false);
+            return 0;
+        }
+        if (st && !st->transEditUpdating && HIWORD(wp) == EN_CHANGE &&
+            (LOWORD(wp) == IDC_TRANS_URL_EDIT || LOWORD(wp) == IDC_TRANS_MODEL_EDIT ||
+             LOWORD(wp) == IDC_TRANS_KEY_EDIT || LOWORD(wp) == IDC_TRANS_PROMPT_EDIT)) {
+            auto readEdit = [](HWND h) -> std::wstring {
+                if (!h) return {};
+                int len = GetWindowTextLengthW(h);
+                std::wstring s(static_cast<size_t>(std::max(0, len)) + 1, L'\0');
+                if (len > 0) GetWindowTextW(h, s.data(), len + 1);
+                s.resize(static_cast<size_t>(std::max(0, len)));
+                return s;
+            };
+            if (LOWORD(wp) == IDC_TRANS_URL_EDIT) st->settings.translateBaseUrl = readEdit(st->edtTransUrl);
+            else if (LOWORD(wp) == IDC_TRANS_MODEL_EDIT) st->settings.translateModel = readEdit(st->edtTransModel);
+            else if (LOWORD(wp) == IDC_TRANS_KEY_EDIT) st->settings.translateApiKey = readEdit(st->edtTransKey);
+            else if (LOWORD(wp) == IDC_TRANS_PROMPT_EDIT) {
+                std::wstring txt = crLfToLf(readEdit(st->edtTransPrompt));
+                st->settings.translatePrompt = (txt == defaultTranslatePrompt()) ? std::wstring() : txt;
+            }
+            applyAndSaveSettings(st);
             return 0;
         }
         break;
@@ -2812,17 +3070,22 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
 
             int oldNav = st->hoverNav, oldGen = st->hoverGeneral, oldHk = st->hoverHotkey;
+            int oldTp = st->hoverTransProv;
+            bool oldTt = st->hoverTransTest, oldTr = st->hoverTransResetPrompt;
             int oldGp = st->hoverGroupPill, oldPill = st->hoverTimePill, oldFoot = st->hoverFooterBtn;
             int oldCard = st->hoverCardIdx, oldAct = st->hoverCardAct, oldTagIdx = st->hoverCardTagIdx;
             bool oldFlt = st->hoverFilterBtn, oldClr = st->hoverSearchClear, oldGh = st->hoverAboutGithub;
 
             st->hoverNav = -1;
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 5; ++i) {
                 if (ptInF(pt, st->navRects[i])) { st->hoverNav = i; break; }
             }
 
             st->hoverGeneral = -1;
             st->hoverHotkey = -1;
+            st->hoverTransProv = -1;
+            st->hoverTransTest = false;
+            st->hoverTransResetPrompt = false;
             st->hoverGroupPill = -1;
             st->hoverFilterBtn = false;
             st->hoverTimePill = -1;
@@ -2855,6 +3118,14 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     else if (ptInF(pt, st->rcHkColBox)) st->hoverHotkey = 10;
                     else if (ptInF(pt, st->rcHkColReset)) st->hoverHotkey = 11;
                     else if (ptInF(pt, st->rcHkResetAll)) st->hoverHotkey = 12;
+                }
+            } else if (st->page == SettingsPage::Translate) {
+                for (int i = 0; i < 4; ++i) {
+                    if (ptInF(pt, st->rcTransProvBtns[i])) { st->hoverTransProv = i; break; }
+                }
+                if (st->settings.translateProvider != TranslateOffline) {
+                    if (ptInF(pt, st->rcTransTestBtn)) st->hoverTransTest = true;
+                    else if (ptInF(pt, st->rcTransResetPrompt)) st->hoverTransResetPrompt = true;
                 }
             } else if (st->page == SettingsPage::Collection) {
                 for (int i = 0; i < static_cast<int>(st->groupPills.size()); ++i) {
@@ -2917,12 +3188,14 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
 
             bool hand = (st->hoverNav >= 0 || st->hoverGeneral >= 0 || st->hoverHotkey >= 0 ||
+                         st->hoverTransProv >= 0 || st->hoverTransTest || st->hoverTransResetPrompt ||
                          st->hoverGroupPill >= 0 || st->hoverFilterBtn || st->hoverTimePill >= 0 ||
                          st->hoverFooterBtn >= 0 || st->hoverSearchClear || st->hoverCardIdx >= 0 ||
                          st->hoverAboutGithub);
             SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
 
             if (oldNav != st->hoverNav || oldGen != st->hoverGeneral || oldHk != st->hoverHotkey ||
+                oldTp != st->hoverTransProv || oldTt != st->hoverTransTest || oldTr != st->hoverTransResetPrompt ||
                 oldGp != st->hoverGroupPill || oldFlt != st->hoverFilterBtn ||
                 oldPill != st->hoverTimePill || oldFoot != st->hoverFooterBtn ||
                 oldCard != st->hoverCardIdx || oldAct != st->hoverCardAct ||
@@ -2987,6 +3260,26 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             repaintNow(st);
         }
         return 0;
+
+    case WM_APP_TRANS_TEST_DONE: {
+        auto* trRes = reinterpret_cast<TranslateBatchResult*>(lp);
+        if (trRes) {
+            if (st && static_cast<uint32_t>(wp) == st->transTestSeq) {
+                st->transTesting = false;
+                st->transTestOk = trRes->ok;
+                if (trRes->ok && !trRes->lines.empty()) {
+                    wchar_t buf[256]{};
+                    swprintf_s(buf, tr(StrId::TransTestOkFmt), trRes->elapsedMs, trRes->lines[0].c_str());
+                    st->transTestMsg = buf;
+                } else {
+                    st->transTestMsg = trRes->error.empty() ? L"测试失败" : trRes->error;
+                }
+                repaintNow(st);
+            }
+            delete trRes;
+        }
+        return 0;
+    }
 
     case WM_RBUTTONDOWN:
         if (st && st->recordingSlot >= 0) {
@@ -3124,7 +3417,7 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             SetFocus(hwnd);
 
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 5; ++i) {
                 if (ptInF(pt, st->navRects[i])) {
                     switchPage(st, static_cast<SettingsPage>(i));
                     return 0;
@@ -3276,6 +3569,57 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (st->recordingSlot >= 0) {
                     cancelRecording(st);
                     repaintNow(st);
+                }
+            } else if (st->page == SettingsPage::Translate) {
+                for (int i = 0; i < 4; ++i) {
+                    if (ptInF(pt, st->rcTransProvBtns[i])) {
+                        if (st->settings.translateProvider != i) {
+                            st->settings.translateProvider = i;
+                            if (i == TranslateBilibili) {
+                                st->settings.translateBaseUrl = defaultTranslateBaseUrl(TranslateBilibili);
+                                st->settings.translateModel = defaultTranslateModel(TranslateBilibili);
+                            } else if (i == TranslateDoubao) {
+                                st->settings.translateBaseUrl = defaultTranslateBaseUrl(TranslateDoubao);
+                                if (st->settings.translateModel.empty() ||
+                                    st->settings.translateModel == defaultTranslateModel(TranslateBilibili)) {
+                                    st->settings.translateModel = defaultTranslateModel(TranslateDoubao);
+                                }
+                            }
+                            ++st->transTestSeq;
+                            st->transTesting = false;
+                            st->transTestMsg.clear();
+                            syncTranslateEditTexts(st);
+                            applyAndSaveSettings(st);
+                            computeLayout(st);
+                            repaintNow(st);
+                        }
+                        return 0;
+                    }
+                }
+                if (st->settings.translateProvider != TranslateOffline && ptInF(pt, st->rcTransResetPrompt)) {
+                    st->settings.translatePrompt.clear();
+                    syncTranslateEditTexts(st);
+                    applyAndSaveSettings(st);
+                    repaintNow(st);
+                    return 0;
+                }
+                if (st->settings.translateProvider != TranslateOffline &&
+                    !st->transTesting && ptInF(pt, st->rcTransTestBtn)) {
+                    st->transTesting = true;
+                    st->transTestMsg.clear();
+                    const uint32_t seq = ++st->transTestSeq;
+                    AppSettings snap = st->settings;
+                    HWND hTarget = hwnd;
+                    repaintNow(st);
+                    std::thread([hTarget, snap, seq]() {
+                        auto* res = new TranslateBatchResult(
+                            translateOnlineBatch(snap, { L"Hello, world!" }, L"en", L"zh"));
+                        if (!PostMessageW(hTarget, WM_APP_TRANS_TEST_DONE, static_cast<WPARAM>(seq),
+                                          reinterpret_cast<LPARAM>(res))) {
+                            delete res;
+                        }
+                    }).detach();
+                    return 0;
                 }
             } else if (st->page == SettingsPage::Collection) {
                 // 顶部分组胶囊、溢出更多(>>)与新建分组(+)
@@ -3638,6 +3982,20 @@ void showSettingsWindow(HINSTANCE hInst, HWND owner, SettingsPage initialPage,
         st->origTagEditProc = reinterpret_cast<WNDPROC>(
             SetWindowLongPtrW(st->edtTagInput, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(tagEditSubProc)));
     }
+
+    auto createTransEdit = [&](int id, DWORD extraStyle) -> HWND {
+        HWND h = CreateWindowExW(0, L"EDIT", L"",
+                                 WS_CHILD | extraStyle,
+                                 0, 0, 100, 22, st->hwnd,
+                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst, nullptr);
+        if (h) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(st->searchFont), FALSE);
+        return h;
+    };
+    st->edtTransUrl = createTransEdit(IDC_TRANS_URL_EDIT, ES_AUTOHSCROLL);
+    st->edtTransModel = createTransEdit(IDC_TRANS_MODEL_EDIT, ES_AUTOHSCROLL);
+    st->edtTransKey = createTransEdit(IDC_TRANS_KEY_EDIT, ES_AUTOHSCROLL | ES_PASSWORD);
+    st->edtTransPrompt = createTransEdit(IDC_TRANS_PROMPT_EDIT, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL);
+    syncTranslateEditTexts(st);
 
     RECT cli{};
     GetClientRect(st->hwnd, &cli);

@@ -1,5 +1,7 @@
 #include "translate_worker.h"
+#include "translate_online.h"
 #include "overlay_pack.h"
+#include "settings.h"
 
 namespace yg {
 
@@ -237,12 +239,26 @@ int runTranslateTestCli(const std::wstring& cmdLine) {
     }
 
     TranslateBatchResult res;
-    std::wstring packDir, packErr;
-    if (!ensurePackReady("translate", packDir, &packErr)) {
-        res.error = packErr.empty() ? L"未找到离线翻译包" : packErr;
+    std::wstring onlineMode = extractArgValue(cmdLine, L"--online=");
+    if (!onlineMode.empty()) {
+        AppSettings onlineCfg = loadAppSettings();
+        if (_wcsicmp(onlineMode.c_str(), L"bilibili") == 0) {
+            onlineCfg.translateProvider = TranslateBilibili;
+            onlineCfg.translateBaseUrl = defaultTranslateBaseUrl(TranslateBilibili);
+            onlineCfg.translateModel = defaultTranslateModel(TranslateBilibili);
+            onlineCfg.translateApiKey.clear();
+        } else if (_wcsicmp(onlineMode.c_str(), L"doubao") == 0) {
+            onlineCfg.translateProvider = TranslateDoubao;
+        }
+        res = translateOnlineBatch(onlineCfg, lines, src, tgt);
     } else {
-        TranslateEngine engine;
-        res = engine.translateBatch(packDir, lines, src, tgt);
+        std::wstring packDir, packErr;
+        if (!ensurePackReady("translate", packDir, &packErr)) {
+            res.error = packErr.empty() ? L"未找到离线翻译包" : packErr;
+        } else {
+            TranslateEngine engine;
+            res = engine.translateBatch(packDir, lines, src, tgt);
+        }
     }
 
     std::wstring report;
@@ -325,6 +341,12 @@ TranslateBatchResult TranslateClient::translateLines(const std::vector<std::wstr
     if (lines.empty()) {
         res.error = L"待翻译文本为空";
         return res;
+    }
+
+    // 若用户已在「设置 → 翻译」切换到在线引擎，直接走 WinHTTP 在线接口（零 Worker 进程开销）
+    const AppSettings curSettings = getActiveAppSettings();
+    if (curSettings.translateProvider != TranslateOffline) {
+        return translateOnlineBatch(curSettings, lines, srcLang, tgtLang);
     }
 
     std::wstring err;

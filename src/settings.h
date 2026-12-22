@@ -81,6 +81,13 @@ struct AppSettings {
     bool editorKeyOsd = false;       // 剪辑叠加：快捷键 OSD 提示
 
     std::vector<std::wstring> customGroups; // 收藏夹顶部自定义分组
+
+    // 翻译引擎配置：0=离线翻译（默认）, 1=B站在线 (Index-Translate), 2=豆包在线 (火山方舟), 3=自定义 OpenAI 兼容
+    int translateProvider = 0;
+    std::wstring translateBaseUrl;
+    std::wstring translateModel;
+    std::wstring translateApiKey;
+    std::wstring translatePrompt; // 空=使用内置默认专业翻译提示词（支持 {{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}}）
 };
 
 // 获取同目录配置文件路径：<exeDir>\settings.ini

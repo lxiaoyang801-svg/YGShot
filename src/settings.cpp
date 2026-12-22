@@ -474,6 +474,26 @@ AppSettings loadAppSettings() {
             s.editorClickRipples = (_wcsicmp(v.c_str(), L"1") == 0 || _wcsicmp(v.c_str(), L"true") == 0);
         } else if (_wcsicmp(k.c_str(), L"editor_key_osd") == 0) {
             s.editorKeyOsd = (_wcsicmp(v.c_str(), L"1") == 0 || _wcsicmp(v.c_str(), L"true") == 0);
+        } else if (_wcsicmp(k.c_str(), L"translate_provider") == 0) {
+            s.translateProvider = std::clamp(_wtoi(v.c_str()), 0, 3);
+        } else if (_wcsicmp(k.c_str(), L"translate_base_url") == 0) {
+            s.translateBaseUrl = v;
+        } else if (_wcsicmp(k.c_str(), L"translate_model") == 0) {
+            s.translateModel = v;
+        } else if (_wcsicmp(k.c_str(), L"translate_api_key") == 0) {
+            s.translateApiKey = v;
+        } else if (_wcsicmp(k.c_str(), L"translate_prompt") == 0) {
+            // 还原 INI 中转义的 \n 与 \\ 
+            std::wstring decoded;
+            decoded.reserve(v.size());
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (v[i] == L'\\' && i + 1 < v.size()) {
+                    if (v[i + 1] == L'n') { decoded.push_back(L'\n'); ++i; continue; }
+                    if (v[i + 1] == L'\\') { decoded.push_back(L'\\'); ++i; continue; }
+                }
+                decoded.push_back(v[i]);
+            }
+            s.translatePrompt = std::move(decoded);
         } else if (_wcsicmp(k.c_str(), L"groups") == 0) {
             s.customGroups.clear();
             auto pushGroup = [&](const std::wstring& raw) {
@@ -524,6 +544,15 @@ bool saveAppSettings(const AppSettings& s) {
         }
     }
 
+    std::wstring promptEsc;
+    promptEsc.reserve(s.translatePrompt.size() + 16);
+    for (wchar_t ch : s.translatePrompt) {
+        if (ch == L'\r') continue;
+        if (ch == L'\n') promptEsc += L"\\n";
+        else if (ch == L'\\') promptEsc += L"\\\\";
+        else promptEsc.push_back(ch);
+    }
+
     std::wstring body =
         L"[YGShot]\r\n"
         L"lang=" + (s.langCode.empty() ? std::wstring(L"auto") : s.langCode) + L"\r\n"
@@ -563,6 +592,11 @@ bool saveAppSettings(const AppSettings& s) {
         L"zoom_motion_blur=" + std::to_wstring(s.zoomMotionBlur) + L"\r\n"
         L"editor_click_ripples=" + std::wstring(s.editorClickRipples ? L"1" : L"0") + L"\r\n"
         L"editor_key_osd=" + std::wstring(s.editorKeyOsd ? L"1" : L"0") + L"\r\n"
+        L"translate_provider=" + std::to_wstring(std::clamp(s.translateProvider, 0, 3)) + L"\r\n"
+        L"translate_base_url=" + s.translateBaseUrl + L"\r\n"
+        L"translate_model=" + s.translateModel + L"\r\n"
+        L"translate_api_key=" + s.translateApiKey + L"\r\n"
+        L"translate_prompt=" + promptEsc + L"\r\n"
         L"groups=" + groupsJoined + L"\r\n";
 
     std::string u8 = "\xEF\xBB\xBF" + wideToUtf8Local(body);

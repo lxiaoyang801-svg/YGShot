@@ -39,6 +39,7 @@ add_executable(YGShot WIN32
     src/ocr_panel.cpp
     src/ocr_overlay_layer.cpp
     src/translate_engine.cpp
+    src/translate_online.cpp
     src/translate_worker.cpp
     src/scroll_capture.cpp
     src/scroll_simd.cpp
@@ -128,6 +129,7 @@ target_link_libraries(YGShot PRIVATE
     oleacc
     uuid
     shlwapi
+    winhttp
     imm32
     uxtheme
     psapi

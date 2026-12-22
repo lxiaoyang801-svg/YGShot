@@ -468,6 +468,29 @@ enum class StrId : int {
     OptHkCollection,
     OptHkCollectionDesc,
 
+    // 翻译设置页（左侧导航「翻译」与引擎/配置/测试连接文案）
+    NavTranslate,
+    SecTranslate,
+    OptTransProvider,
+    OptTransProviderDesc,
+    TransProvOffline,
+    TransProvBilibili,
+    TransProvDoubao,
+    TransProvCustom,
+    TransOfflineNote,
+    OptTransUrl,
+    OptTransModel,
+    OptTransKey,
+    TransUrlPlaceholder,
+    TransModelPlaceholder,
+    TransKeyPlaceholderOpt,
+    TransKeyPlaceholderReq,
+    BtnTestConnect,
+    TransTesting,
+    TransTestOkFmt,
+    OptTransPrompt,
+    BtnResetPrompt,
+
     Count
 };
 

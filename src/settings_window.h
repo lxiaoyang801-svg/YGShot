@@ -7,8 +7,9 @@ namespace yg {
 enum class SettingsPage : int {
     General = 0,
     Hotkeys = 1,
-    Collection = 2,
-    About = 3,
+    Translate = 2,
+    Collection = 3,
+    About = 4,
 };
 
 struct SettingsWindowCallbacks {
