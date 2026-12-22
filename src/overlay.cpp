@@ -2762,7 +2762,10 @@ void OverlayWindow::render() {
                                                       DWRITE_FONT_STYLE_NORMAL, 13.0f * dpi, L"zh-CN",
                                                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         if (fmt) {
-            const wchar_t* msg = translateBusy_ ? tr(StrId::StatusTransBusy) : tr(StrId::StatusOcrBusy);
+            const bool isOnlineTrans = (getActiveAppSettings().translateProvider != TranslateOffline);
+            const wchar_t* msg = translateBusy_
+                ? (isOnlineTrans ? tr(StrId::StatusTransOnlineRunning) : tr(StrId::StatusTransBusy))
+                : tr(StrId::StatusOcrBusy);
             rt_->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), fmt.Get(), br, fg.Get());
         }
     }
