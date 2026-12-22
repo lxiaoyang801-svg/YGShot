@@ -3213,6 +3213,9 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSELEAVE:
         if (st && !st->draggingScroll) {
             st->hoverNav = st->hoverGeneral = st->hoverHotkey = st->hoverGroupPill = -1;
+            st->hoverTransProv = -1;
+            st->hoverTransTest = false;
+            st->hoverTransResetPrompt = false;
             st->hoverTimePill = st->hoverFooterBtn = st->hoverCardIdx = st->hoverCardAct = st->hoverCardTagIdx = -1;
             st->hoverTagPopoverIdx = -1;
             st->hoverLangItem = -1;
@@ -3584,6 +3587,12 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                     st->settings.translateModel == defaultTranslateModel(TranslateBilibili)) {
                                     st->settings.translateModel = defaultTranslateModel(TranslateDoubao);
                                 }
+                            } else if (i == TranslateCustom) {
+                                if (st->settings.translateBaseUrl == defaultTranslateBaseUrl(TranslateBilibili) ||
+                                    st->settings.translateBaseUrl == defaultTranslateBaseUrl(TranslateDoubao)) {
+                                    st->settings.translateBaseUrl.clear();
+                                    st->settings.translateModel.clear();
+                                }
                             }
                             ++st->transTestSeq;
                             st->transTesting = false;
@@ -3905,6 +3914,7 @@ void showSettingsWindow(HINSTANCE hInst, HWND owner, SettingsPage initialPage,
         gSettingsWin->pinClipHkOk = pinClipHkOk;
         gSettingsWin->colHkOk = colHkOk;
         gSettingsWin->cb = std::move(cb);
+        syncTranslateEditTexts(gSettingsWin);
         switchPage(gSettingsWin, initialPage);
         ShowWindow(gSettingsWin->hwnd, IsIconic(gSettingsWin->hwnd) ? SW_RESTORE : SW_SHOW);
         SetForegroundWindow(gSettingsWin->hwnd);

@@ -490,6 +490,10 @@ enum class StrId : int {
     TransTestOkFmt,
     OptTransPrompt,
     BtnResetPrompt,
+    ToolTranslateOnline,
+    StatusTransOnlineRunning,
+    ErrTransOnlineFail,
+    PinMenuTranslateOnlineFmt,
 
     Count
 };

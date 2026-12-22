@@ -6,6 +6,7 @@
 #include "ocr_panel.h"
 #include "ocr_overlay_layer.h"
 #include "translate_worker.h"
+#include "translate_online.h"
 #include "qr_scanner.h"
 #include <windowsx.h>
 #include <thread>
@@ -1183,7 +1184,19 @@ private:
         AppendMenuW(menu, MF_STRING, IDM_PIN_COPY,          tr(StrId::PinMenuCopy));
         AppendMenuW(menu, MF_STRING, IDM_PIN_SAVE,          tr(StrId::PinMenuSave));
         AppendMenuW(menu, MF_STRING, IDM_PIN_OCR,           tr(StrId::PinMenuOcr));
-        AppendMenuW(menu, MF_STRING, IDM_PIN_TRANSLATE,     tr(StrId::PinMenuTranslate));
+        const AppSettings curTransSettings = getActiveAppSettings();
+        std::wstring transMenuLbl;
+        if (curTransSettings.translateProvider == TranslateOffline) {
+            transMenuLbl = tr(StrId::PinMenuTranslate);
+        } else {
+            const StrId provNameId = (curTransSettings.translateProvider == TranslateBilibili) ? StrId::TransProvBilibili
+                                   : (curTransSettings.translateProvider == TranslateDoubao)   ? StrId::TransProvDoubao
+                                                                                               : StrId::TransProvCustom;
+            wchar_t mbuf[128]{};
+            swprintf_s(mbuf, tr(StrId::PinMenuTranslateOnlineFmt), tr(provNameId));
+            transMenuLbl = mbuf;
+        }
+        AppendMenuW(menu, MF_STRING, IDM_PIN_TRANSLATE,     transMenuLbl.c_str());
         AppendMenuW(menu, MF_STRING, IDM_PIN_QR,            tr(StrId::PinMenuQr));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, IDM_PIN_RESET_SCALE,   tr(StrId::PinMenuResetScale));
@@ -1232,7 +1245,17 @@ private:
             break;
         }
         case IDM_PIN_TRANSLATE: {
-            transUseOverlay_ = getActiveAppSettings().ocrOverlayMode;
+            const AppSettings transCfg = getActiveAppSettings();
+            const bool isOnlineTrans = (transCfg.translateProvider != TranslateOffline);
+            std::wstring transErr;
+            if (!validateTranslateReady(transCfg, transErr)) {
+                RECT wr{};
+                GetWindowRect(hwnd_, &wr);
+                showTranslateResultPanel(hInst_, hwnd_, L"en-zh", transErr, L"", 0, 0.0, wr, true, nullptr);
+                if (onNotify_) onNotify_(kAppName, isOnlineTrans ? transErr.c_str() : tr(StrId::ErrTransMissing));
+                break;
+            }
+            transUseOverlay_ = transCfg.ocrOverlayMode;
             if (!transUseOverlay_) {
                 ocrOverlay_.clear();
                 ocrOverlayDragging_ = false;
@@ -1243,7 +1266,7 @@ private:
             float dpi = getDpiScaleForWindow(hwnd_);
             const wchar_t* errOcrFail    = tr(StrId::ErrOcrFail);
             const wchar_t* errNoTransTxt = tr(StrId::ErrNoTransText);
-            const wchar_t* errTransFail  = tr(StrId::ErrTransFail);
+            const wchar_t* errTransFail  = isOnlineTrans ? tr(StrId::ErrTransOnlineFail) : tr(StrId::ErrTransFail);
             std::thread([img = std::move(imgCopy), dpi, target, errOcrFail, errNoTransTxt, errTransFail]() mutable {
                 auto* out = new PinTranslatePayload();
                 OcrResult ocr = OcrClient::instance().recognize(img, dpi);

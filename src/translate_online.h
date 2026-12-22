@@ -17,6 +17,11 @@ std::wstring defaultTranslateBaseUrl(int provider);
 std::wstring defaultTranslateModel(int provider);
 std::wstring defaultTranslatePrompt();
 
+// 触发翻译前统一前置校验：
+// - 离线模式（TranslateOffline）：校验本地 translate 离线包是否就绪；
+// - 在线模式（B站/豆包/自定义）：不检查本地 translate 文件夹，仅校验 Base URL / Model / 豆包 API Key 等配置。
+bool validateTranslateReady(const AppSettings& settings, std::wstring& outErr);
+
 // 通过 Windows 原生 WinHTTP 调用 OpenAI 兼容 Chat Completions 接口执行批量翻译
 // 严格保持返回行数与 inputLines 等长，避免 OCR 译文覆盖错位
 TranslateBatchResult translateOnlineBatch(const AppSettings& settings,

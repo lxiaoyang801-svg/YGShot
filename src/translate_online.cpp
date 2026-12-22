@@ -1,4 +1,5 @@
 #include "translate_online.h"
+#include "overlay_pack.h"
 #include <winhttp.h>
 #include <algorithm>
 #include <chrono>
@@ -269,6 +270,36 @@ std::wstring defaultTranslatePrompt() {
            L"输出：[T_0]Hello.[/T_0][T_1]Thank you.[/T_1]";
 }
 
+bool validateTranslateReady(const AppSettings& settings, std::wstring& outErr) {
+    if (settings.translateProvider == TranslateOffline) {
+        std::wstring dir, err;
+        if (!ensurePackReady("translate", dir, &err)) {
+            outErr = err.empty() ? getTranslateMissingHint() : err;
+            return false;
+        }
+        return true;
+    }
+    std::wstring baseUrl = trimW(settings.translateBaseUrl);
+    if (baseUrl.empty()) baseUrl = defaultTranslateBaseUrl(settings.translateProvider);
+    std::wstring model = trimW(settings.translateModel);
+    if (model.empty()) model = defaultTranslateModel(settings.translateProvider);
+    std::wstring apiKey = trimW(settings.translateApiKey);
+
+    if (buildChatCompletionsUrl(baseUrl).empty()) {
+        outErr = L"请先在「设置 → 翻译」中填写接口地址（Base URL）";
+        return false;
+    }
+    if (model.empty()) {
+        outErr = L"请先在「设置 → 翻译」中填写模型名称（Model）";
+        return false;
+    }
+    if (settings.translateProvider == TranslateDoubao && apiKey.empty()) {
+        outErr = L"豆包在线翻译需要填写火山方舟 API Key，请前往「设置 → 翻译」配置";
+        return false;
+    }
+    return true;
+}
+
 TranslateBatchResult translateOnlineBatch(const AppSettings& settings,
                                           const std::vector<std::wstring>& inputLines,
                                           const std::wstring& reqSrc,
@@ -462,6 +493,12 @@ TranslateBatchResult translateOnlineBatch(const AppSettings& settings,
 
     std::wstring contentW = utf8ToWide(contentUtf8);
     res.lines = parseTaggedLines(contentW, inputLines.size());
+    // 若大模型偶发漏掉某行标签，自动回填原文兜底，绝不将原图文字涂白丢失
+    for (size_t i = 0; i < inputLines.size() && i < res.lines.size(); ++i) {
+        if (res.lines[i].empty() && !inputLines[i].empty()) {
+            res.lines[i] = inputLines[i];
+        }
+    }
     res.ok = true;
     return res;
 }

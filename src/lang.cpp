@@ -884,6 +884,14 @@ constexpr const wchar_t* kStrings[][LG_COUNT] = {
     { L"翻译提示词（支持 {{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}}）", L"翻譯提示詞（支援 {{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}}）", L"System Prompt (supports {{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}})", L"プロンプト（{{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}} 対応）", L"프롬프트 ({{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}} 지원)", L"Prompt système ({{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}})", L"System-Prompt ({{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}})", L"Prompt del sistema ({{SOURCE_LANGUAGE}} / {{TARGET_LANGUAGE}})" },
     // BtnResetPrompt
     { L"恢复默认提示词", L"恢復預設提示詞", L"Reset Prompt", L"既定に戻す", L"기본값 복원", L"Réinitialiser", L"Zurücksetzen", L"Restablecer" },
+    // ToolTranslateOnline
+    { L"在线翻译", L"線上翻譯", L"Online Translate", L"オンライン翻訳", L"온라인 번역", L"Traduction en ligne", L"Online-Übersetzung", L"Traducir en línea" },
+    // StatusTransOnlineRunning
+    { L"正在在线翻译...", L"正在線上翻譯...", L"Translating online...", L"オンライン翻訳中...", L"온라인 번역 중...", L"Traduction en ligne...", L"Online-Übersetzung...", L"Traduciendo en línea..." },
+    // ErrTransOnlineFail
+    { L"在线翻译失败", L"線上翻譯失敗", L"Online translation failed", L"オンライン翻訳に失敗しました", L"온라인 번역 실패", L"Échec de la traduction en ligne", L"Online-Übersetzung fehlgeschlagen", L"Error en traducción en línea" },
+    // PinMenuTranslateOnlineFmt
+    { L"在线翻译 (%s)", L"線上翻譯 (%s)", L"Online Translate (%s)", L"オンライン翻訳 (%s)", L"온라인 번역 (%s)", L"Traduction en ligne (%s)", L"Online-Übersetzung (%s)", L"Traducir en línea (%s)" },
 };
 
 static_assert(std::size(kStrings) == static_cast<size_t>(StrId::Count), "kStrings must match StrId::Count");

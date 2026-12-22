@@ -6,6 +6,7 @@
 #include "ocr_worker.h"
 #include "ocr_panel.h"
 #include "translate_worker.h"
+#include "translate_online.h"
 #include "qr_scanner.h"
 #include <imm.h>
 #include <thread>
@@ -964,7 +965,9 @@ void OverlayWindow::layoutToolbars(float dpi) {
         { ActionId::Undo,            tr(StrId::ToolUndo),          false },
         { ActionId::Redo,            tr(StrId::ToolRedo),          true  },
         { ActionId::Ocr,             tr(StrId::ToolOcr),           false },
-        { ActionId::Translate,       tr(StrId::ToolTranslate),     false },
+        { ActionId::Translate,
+          (getActiveAppSettings().translateProvider == TranslateOffline) ? tr(StrId::ToolTranslate) : tr(StrId::ToolTranslateOnline),
+          false },
         { ActionId::QrScan,          tr(StrId::ToolQrScan),        false },
         { ActionId::AddRegion,       tr(StrId::ToolAddRegion),     false },
         { ActionId::ScrollCapture,   tr(StrId::ToolScrollCapture), false },
@@ -4448,12 +4451,15 @@ void OverlayWindow::triggerTranslate(bool fromFollow) {
             return;
         }
     }
-    // 提前校验外置翻译依赖：缺失时直接提示路径，不浪费时间跑 OCR
-    std::wstring transDir, transErr;
-    if (!ensurePackReady("translate", transDir, &transErr)) {
-        std::wstring hint = transErr.empty() ? getTranslateMissingHint() : transErr;
-        showTranslateResultPanel(hInst_, hwnd_, L"en-zh", hint, L"", 0, 0.0, selRectScreen(), false, nullptr);
-        if (cb_.onNotify) cb_.onNotify(kAppName, tr(StrId::ErrTransMissing));
+    // 按当前翻译引擎做前置校验：离线模式才检查 translate 文件夹；在线模式仅校验接口地址/模型/API Key，不要求离线文件夹！
+    const AppSettings curTransSettings = getActiveAppSettings();
+    const bool isOnlineTrans = (curTransSettings.translateProvider != TranslateOffline);
+    std::wstring transErr;
+    if (!validateTranslateReady(curTransSettings, transErr)) {
+        showTranslateResultPanel(hInst_, hwnd_, L"en-zh", transErr, L"", 0, 0.0, selRectScreen(), false, nullptr);
+        if (cb_.onNotify) {
+            cb_.onNotify(kAppName, isOnlineTrans ? transErr.c_str() : tr(StrId::ErrTransMissing));
+        }
         return;
     }
     commitTextEdit(true);
@@ -4476,7 +4482,8 @@ void OverlayWindow::triggerTranslate(bool fromFollow) {
     } else {
         ocrOverlay_.clear();
         ocrOverlayDragging_ = false;
-        placeOcrPanelForRect(hInst_, hwnd_, selRectScreen(), true, tr(StrId::StatusTransRunning), [this]() {
+        placeOcrPanelForRect(hInst_, hwnd_, selRectScreen(), true,
+                             isOnlineTrans ? tr(StrId::StatusTransOnlineRunning) : tr(StrId::StatusTransRunning), [this]() {
             if (cb_.onNotify) cb_.onNotify(kAppName, tr(StrId::ToastTransCopied));
             close();
         });
@@ -4487,7 +4494,7 @@ void OverlayWindow::triggerTranslate(bool fromFollow) {
     HWND targetHwnd = hwnd_;
     const wchar_t* errOcrFail    = tr(StrId::ErrOcrFail);
     const wchar_t* errNoTransTxt = tr(StrId::ErrNoTransText);
-    const wchar_t* errTransFail  = tr(StrId::ErrTransFail);
+    const wchar_t* errTransFail  = isOnlineTrans ? tr(StrId::ErrTransOnlineFail) : tr(StrId::ErrTransFail);
 
     InvalidateRect(hwnd_, nullptr, FALSE);
     std::thread([img = std::move(cropped), dpi, seq, targetHwnd, errOcrFail, errNoTransTxt, errTransFail]() mutable {
