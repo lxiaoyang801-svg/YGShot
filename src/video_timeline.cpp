@@ -466,20 +466,17 @@ CameraViewRect evaluateCameraAtSourceMs(const VideoEditProject& proj, int64_t sr
     float focusX = crop.left + baseW * 0.5f;
     float focusY = crop.top + baseH * 0.5f;
 
-    // 1) 平滑衔接（相邻缩放块间隔 <= kZoomConnectMaxGapMs 时，直接直连平移过渡，不再先缩回 1.0x）
+    // 1) 平滑衔接（相邻缩放块间隔 > 0 且 <= kZoomConnectMaxGapMs 时，直接在两块之间的黑色空档内直连平移过渡，
+    //    既不再先缩回 1.0x，也不侵占前/后效果轴内部的满倍率区间）
     if (proj.zoomSmoothConnect) {
         for (size_t i = 0; i + 1 < zCount; ++i) {
             const auto& a = zData[i];
             const auto& b = zData[i + 1];
             const int64_t gap = b.startMs - a.endMs;
-            if (gap < -200 || gap > kZoomConnectMaxGapMs) continue;
+            if (gap <= 0 || gap > kZoomConnectMaxGapMs) continue;
 
-            const int64_t halfBlend = std::max<int64_t>(180, (gap > 0 ? gap / 2 : 0) + 220);
-            const int64_t mid = (a.endMs + b.startMs) / 2;
-            const int64_t blendStart = std::max(a.startMs + (a.endMs - a.startMs) / 2, mid - halfBlend);
-            const int64_t blendEnd   = std::min(b.endMs - (b.endMs - b.startMs) / 2, mid + halfBlend);
-            if (srcMs >= blendStart && srcMs <= blendEnd && blendEnd > blendStart) {
-                float p = static_cast<float>(srcMs - blendStart) / static_cast<float>(blendEnd - blendStart);
+            if (srcMs > a.endMs && srcMs < b.startMs) {
+                float p = static_cast<float>(srcMs - a.endMs) / static_cast<float>(gap);
                 float sp = sampleZoomCurve(p, b.easing); // blend 终点是 b，用 b 自己的缓动曲线收尾
                 float ax = 0.5f, ay = 0.5f, bx = 0.5f, by = 0.5f;
                 resolveFocus(a, srcMs, ax, ay);
@@ -492,30 +489,51 @@ CameraViewRect evaluateCameraAtSourceMs(const VideoEditProject& proj, int64_t sr
         }
     }
 
-    // 2) 常规单块缩放计算（若前/后与邻块平滑衔接则抑制对应侧回弹）
+    // 2) 常规单块缩放计算：
+    //    - 效果轴内部 [z.startMs, z.endMs] 全程保持 100% 满倍率放大
+    //    - 放大过渡在左外侧黑色空档 [z.startMs - transIn, z.startMs) 完成
+    //    - 缩小过渡在右外侧黑色空档 (z.endMs, z.endMs + transOut] 完成
     for (size_t i = 0; i < zCount; ++i) {
         const auto& z = zData[i];
-        if (srcMs < z.startMs || srcMs > z.endMs) continue;
+        const bool connectedPrev = proj.zoomSmoothConnect && i > 0 &&
+                                   (z.startMs - zData[i - 1].endMs >= -200) &&
+                                   (z.startMs - zData[i - 1].endMs <= kZoomConnectMaxGapMs);
+        const bool connectedNext = proj.zoomSmoothConnect && (i + 1 < zCount) &&
+                                   (zData[i + 1].startMs - z.endMs >= -200) &&
+                                   (zData[i + 1].startMs - z.endMs <= kZoomConnectMaxGapMs);
 
-        bool connectedPrev = proj.zoomSmoothConnect && i > 0 &&
-                             (z.startMs - zData[i - 1].endMs >= -200) &&
-                             (z.startMs - zData[i - 1].endMs <= kZoomConnectMaxGapMs);
-        bool connectedNext = proj.zoomSmoothConnect && (i + 1 < zCount) &&
-                             (zData[i + 1].startMs - z.endMs >= -200) &&
-                             (zData[i + 1].startMs - z.endMs <= kZoomConnectMaxGapMs);
-
-        const int64_t dur = z.endMs - z.startMs;
-        const int64_t trans = std::min<int64_t>(kZoomTransitionMs, dur / 2);
-        float strength = 1.0f;
-        if (trans > 0) {
-            if (!connectedPrev && (srcMs - z.startMs < trans)) {
-                float p = static_cast<float>(srcMs - z.startMs) / static_cast<float>(trans);
-                strength = sampleZoomCurve(p, z.easing);
-            } else if (!connectedNext && (z.endMs - srcMs < trans)) {
-                float p = static_cast<float>(z.endMs - srcMs) / static_cast<float>(trans);
-                strength = sampleZoomCurve(p, z.easing);
-            }
+        int64_t transIn = 0;
+        if (!connectedPrev) {
+            const int64_t leftSpace = (i > 0)
+                ? std::max<int64_t>(0, (z.startMs - zData[i - 1].endMs) / 2)
+                : std::max<int64_t>(0, z.startMs);
+            transIn = std::min<int64_t>(kZoomTransitionMs, leftSpace);
         }
+
+        int64_t transOut = 0;
+        if (!connectedNext) {
+            int64_t rightSpace = kZoomTransitionMs;
+            if (i + 1 < zCount) {
+                rightSpace = std::max<int64_t>(0, (zData[i + 1].startMs - z.endMs) / 2);
+            } else if (proj.sourceDurationMs > 0) {
+                rightSpace = std::max<int64_t>(0, proj.sourceDurationMs - z.endMs);
+            }
+            transOut = std::min<int64_t>(kZoomTransitionMs, rightSpace);
+        }
+
+        float strength = 0.0f;
+        if (srcMs >= z.startMs && srcMs <= z.endMs) {
+            strength = 1.0f;
+        } else if (transIn > 0 && srcMs >= z.startMs - transIn && srcMs < z.startMs) {
+            float p = static_cast<float>(srcMs - (z.startMs - transIn)) / static_cast<float>(transIn);
+            strength = sampleZoomCurve(p, z.easing);
+        } else if (transOut > 0 && srcMs > z.endMs && srcMs <= z.endMs + transOut) {
+            float p = static_cast<float>((z.endMs + transOut) - srcMs) / static_cast<float>(transOut);
+            strength = sampleZoomCurve(p, z.easing);
+        } else {
+            continue;
+        }
+
         float curScale = 1.0f + (std::clamp(z.scale, 1.0f, 4.0f) - 1.0f) * strength;
         if (curScale > bestScale) {
             bestScale = curScale;
@@ -2794,6 +2812,17 @@ int runRecordSelfTestCli() {
         // 两者间隔 400ms <= 900ms，开启平滑衔接后在中点 2200ms 应保持 ~2.0x 平移而非回弹到 1.0x
         CameraViewRect midCam = evaluateCameraAtSourceMs(proj, 2200);
         if (midCam.scale < 1.85f) return 90;
+        // 块外放大/块内满倍率/块外缩小验证（z1: [500, 2000], z2: [2400, 4500]）
+        CameraViewRect preInCam = evaluateCameraAtSourceMs(proj, 260);   // 左外侧放大中
+        if (preInCam.scale <= 1.05f || preInCam.scale >= 1.95f) return 105;
+        CameraViewRect edgeInCam = evaluateCameraAtSourceMs(proj, 500);  // 刚进块左边界即满倍率
+        if (std::fabs(edgeInCam.scale - 2.0f) > 0.01f) return 106;
+        CameraViewRect edgeOutCam = evaluateCameraAtSourceMs(proj, 4500);// 块右边界仍为满倍率
+        if (std::fabs(edgeOutCam.scale - 2.0f) > 0.01f) return 107;
+        CameraViewRect postOutCam = evaluateCameraAtSourceMs(proj, 4740);// 右外侧缩小中
+        if (postOutCam.scale <= 1.05f || postOutCam.scale >= 1.95f) return 108;
+        CameraViewRect afterOutCam = evaluateCameraAtSourceMs(proj, 5000);// 缩小结束后回到 1.0x
+        if (afterOutCam.scale > 1.01f) return 109;
         // 关闭平滑衔接后，中点 2200ms 应回到 1.0x
         proj.zoomSmoothConnect = false;
         CameraViewRect gapCam = evaluateCameraAtSourceMs(proj, 2200);
