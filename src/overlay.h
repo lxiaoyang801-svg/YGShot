@@ -283,6 +283,8 @@ private:
     AngleUnit activeAngleUnit_ = AngleUnit::Degree;
     int activeAngleDecimals_ = 0;
     bool angleWaitingSecondArm_ = false;
+    bool lastClickAddedItem_ = false;        // 上一次左键单击是否直接添加了单点标注（双击复制时需撤销误添项）
+    bool lastClickStartedEmptyText_ = false; // 上一次左键单击是否刚新开了空白文本框（双击复制时需关闭空框）
     int angleDragHandle_ = -1;
     int distDragHandle_ = -1;      // 测量端点拖拽：0=start 1=end；-1=无
     int triAnchorIdx_ = -1;         // 三角形：正在拖的顶点索引（0..n-1）；-1=无

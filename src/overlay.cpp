@@ -170,6 +170,8 @@ bool OverlayWindow::start(HINSTANCE hInst, HWND ownerMsgHwnd, OverlayCallbacks c
     hoverItem_ = -1;
     pendingSelectIdx_ = -1;
     movedAnnotation_ = false;
+    lastClickAddedItem_ = false;
+    lastClickStartedEmptyText_ = false;
     hoverBtnIdx_ = -1;
     subSliderTrack_ = {};
     subSliderHit_ = {};
@@ -5287,6 +5289,8 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_LBUTTONDOWN: {
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         lastMousePt_ = pt;
+        lastClickAddedItem_ = false;
+        lastClickStartedEmptyText_ = false;
 
         // 先检查工具栏与粗细/字号/描边拖动条（打字时操作样式不打断输入）
         if (hasSelection_ && !addingRegion_) {
@@ -5750,6 +5754,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 selectedItem_ = -1;
                 hoverItem_ = -1;
                 beginTextEdit(pt, -1);
+                lastClickStartedEmptyText_ = true;
                 return 0;
             }
             if (activeTool_ == ToolType::Step) {
@@ -5762,6 +5767,7 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 a.start = D2D1::Point2F((float)pt.x, (float)pt.y);
                 a.end = a.start;
                 doc_.add(std::move(a));
+                lastClickAddedItem_ = true;
                 selectedItem_ = -1;
                 hoverItem_ = -1;
                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -6475,7 +6481,9 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 shiftLineActive_ = false;
                 shiftAnchorIdx_ = 0;
             } else {
+                bool magDefaultClick = false;
                 if (draftItem_.type == ToolType::Magnifier && span < 8.0f) {
+                    magDefaultClick = true;
                     D2D1_POINT_2F c = draftItem_.start;
                     if (draftItem_.magnifierRect) {
                         draftItem_.start = D2D1::Point2F(c.x - 75.0f, c.y - 45.0f);
@@ -6490,12 +6498,16 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
                 bool isMaskBrushDraft = (draftItem_.type == ToolType::Mosaic || draftItem_.type == ToolType::Blur || draftItem_.type == ToolType::SmartErase) &&
                                         !draftItem_.points.empty();
+                bool singleDotMaskClick = isMaskBrushDraft && span < 3.0f && draftItem_.points.size() < 2;
                 if (span >= 3.0f || draftItem_.points.size() >= 2 || isMaskBrushDraft) {
                     if (draftItem_.type == ToolType::SmartErase) {
                         bakeSmartEraseForActiveCanvas(draftItem_);
                     }
                     doc_.pushUndoSnapshot();
                     doc_.add(std::move(draftItem_));
+                    if (magDefaultClick || singleDotMaskClick) {
+                        lastClickAddedItem_ = true;
+                    }
                 }
                 selectedItem_ = -1;
                 hoverItem_ = -1;
@@ -6577,6 +6589,23 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
     case WM_LBUTTONDBLCLK: {
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        // 工具条可能悬浮在选区内部（如全屏截图时），先拦截工具条/滑块/原图浮窗，避免连点按钮误触发双击复制
+        if (hasSelection_ && !addingRegion_) {
+            if (const auto* btn = hitTestToolbar(pt)) {
+                handleButtonClick(btn->id);
+                return 0;
+            }
+            if ((subSliderHit_.right > subSliderHit_.left && pointInRectF(pt, subSliderHit_)) ||
+                (outlineSliderHit_.right > outlineSliderHit_.left && pointInRectF(pt, outlineSliderHit_)) ||
+                (wmAngleHit_.right > wmAngleHit_.left && pointInRectF(pt, wmAngleHit_)) ||
+                (wmOpacityHit_.right > wmOpacityHit_.left && pointInRectF(pt, wmOpacityHit_)) ||
+                pointInRectF(pt, mainBarRect_) ||
+                (subBarRect_.right > subBarRect_.left && pointInRectF(pt, subBarRect_)) ||
+                (outlineBarRect_.right > outlineBarRect_.left && pointInRectF(pt, outlineBarRect_)) ||
+                (origPreviewVisible_ && pointInRectF(pt, origPreviewCardRect_))) {
+                return 0;
+            }
+        }
         if (hasSelection_ && ocrOverlay_.active()) {
             D2D1_RECT_F selF = D2D1::RectF((float)selRect_.left, (float)selRect_.top,
                                            (float)selRect_.right, (float)selRect_.bottom);
@@ -6600,7 +6629,26 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 return 0;
             }
         }
+        if (wmEditing_ || distEditing_ || angleWaitingSecondArm_) {
+            return 0;
+        }
+        if (textEditing_) {
+            // 仅当本次双击的第 1 下才刚在空白处点出空文本框时，视为双击复制到剪贴板；正在打字或编辑已有文字绝不误关
+            if (lastClickStartedEmptyText_ && textBuf_.empty() && imeCompStr_.empty() &&
+                !addingRegion_ && hasSelection_ && pointInSelection(pt)) {
+                lastClickStartedEmptyText_ = false;
+                commitTextEdit(false);
+                finishCopyAndClose();
+            }
+            return 0;
+        }
         if (!addingRegion_ && hasSelection_ && pointInSelection(pt)) {
+            if (lastClickAddedItem_) {
+                doc_.undo();
+                lastClickAddedItem_ = false;
+                selectedItem_ = -1;
+                hoverItem_ = -1;
+            }
             int hit = doc_.hitTest(D2D1::Point2F((float)pt.x, (float)pt.y));
             if (hit >= 0 && doc_.items()[hit].type == ToolType::Text) {
                 beginTextEdit(pt, hit);
@@ -6610,10 +6658,8 @@ LRESULT OverlayWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 beginDistEdit(hit, false);
                 return 0;
             }
-            if (activeTool_ == ToolType::None) {
-                finishCopyAndClose();
-                return 0;
-            }
+            finishCopyAndClose();
+            return 0;
         }
         return 0;
     }
